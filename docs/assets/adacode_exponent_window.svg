@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="430" viewBox="0 0 980 430">
+  <title>AdaCode contiguous exponent window</title>
+  <style>
+    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="36" y="40" class="title">Contiguous exponent window</text>
+<text x="36" y="64" class="subtitle">For k=3, seven consecutive exponent values receive codes 001..111 and code 000 marks escapes.</text>
+<line x1="75" y1="238" x2="895" y2="238" class="axis"/>
+<rect x="75.0" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="99.1" y="161" text-anchor="middle" class="label">116</text>
+<text x="99.1" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="123.2" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="147.4" y="161" text-anchor="middle" class="label">117</text>
+<text x="147.4" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="171.5" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="195.6" y="161" text-anchor="middle" class="label">118</text>
+<text x="195.6" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="219.7" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="243.8" y="161" text-anchor="middle" class="label">119</text>
+<text x="243.8" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="267.9" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="292.1" y="161" text-anchor="middle" class="label">120</text>
+<text x="292.1" y="188" text-anchor="middle" class="mono">001</text>
+<rect x="316.2" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="340.3" y="161" text-anchor="middle" class="label">121</text>
+<text x="340.3" y="188" text-anchor="middle" class="mono">002</text>
+<rect x="364.4" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="388.5" y="161" text-anchor="middle" class="label">122</text>
+<text x="388.5" y="188" text-anchor="middle" class="mono">003</text>
+<rect x="412.6" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="436.8" y="161" text-anchor="middle" class="label">123</text>
+<text x="436.8" y="188" text-anchor="middle" class="mono">004</text>
+<rect x="460.9" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="485.0" y="161" text-anchor="middle" class="label">124</text>
+<text x="485.0" y="188" text-anchor="middle" class="mono">005</text>
+<rect x="509.1" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="533.2" y="161" text-anchor="middle" class="label">125</text>
+<text x="533.2" y="188" text-anchor="middle" class="mono">006</text>
+<rect x="557.4" y="130" width="46.2" height="90" rx="4" fill="#78a6d8" stroke="#ffffff"/>
+<text x="581.5" y="161" text-anchor="middle" class="label">126</text>
+<text x="581.5" y="188" text-anchor="middle" class="mono">007</text>
+<rect x="605.6" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="629.7" y="161" text-anchor="middle" class="label">127</text>
+<text x="629.7" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="653.8" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="677.9" y="161" text-anchor="middle" class="label">128</text>
+<text x="677.9" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="702.1" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="726.2" y="161" text-anchor="middle" class="label">129</text>
+<text x="726.2" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="750.3" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="774.4" y="161" text-anchor="middle" class="label">130</text>
+<text x="774.4" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="798.5" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="822.6" y="161" text-anchor="middle" class="label">131</text>
+<text x="822.6" y="188" text-anchor="middle" class="mono">000</text>
+<rect x="846.8" y="130" width="46.2" height="90" rx="4" fill="#f3c7c7" stroke="#ffffff"/>
+<text x="870.9" y="161" text-anchor="middle" class="label">132</text>
+<text x="870.9" y="188" text-anchor="middle" class="mono">000</text>
+<text x="75" y="255" class="small">Outside window</text>
+<text x="405" y="255" class="small">Normal continuous window [120, 126]</text>
+<text x="75" y="292" class="label">Normal value</text>
+<text x="190" y="292" class="small">code = exponent − offset, with offset = 119</text>
+<text x="75" y="323" class="label">Exception value</text>
+<text x="190" y="323" class="small">code = 000, then append the full 8-bit exponent to the outlier stream</text>
+<rect x="75" y="350" width="820" height="42" rx="8" fill="#eef2f8" stroke="#c9d2df"/>
+<text x="485" y="377" text-anchor="middle" class="small">The window is an implicit codebook. Only offset, k and the exception stream are required.</text>
+</svg>

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="370" viewBox="0 0 860 370">
+  <title>BF16 bit layout</title>
+  <style>
+    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="40" y="42" class="title">BF16 bit layout used by AdaCode</text>
+<text x="40" y="66" class="subtitle">AdaCode keeps sign and mantissa byte-exact and compresses only the exponent field.</text>
+<rect x="80" y="120" width="54" height="76" rx="8" fill="#f3b562" stroke="#ffffff" stroke-width="3"/>
+<text x="107.0" y="153" text-anchor="middle" class="label">S</text>
+<text x="107.0" y="177" text-anchor="middle" class="mono">1 bits</text>
+<rect x="134" y="120" width="300" height="76" rx="8" fill="#78a6d8" stroke="#ffffff" stroke-width="3"/>
+<text x="284.0" y="153" text-anchor="middle" class="label">Exponent</text>
+<text x="284.0" y="177" text-anchor="middle" class="mono">8 bits</text>
+<rect x="434" y="120" width="262" height="76" rx="8" fill="#8bc7a5" stroke="#ffffff" stroke-width="3"/>
+<text x="565.0" y="153" text-anchor="middle" class="label">Mantissa</text>
+<text x="565.0" y="177" text-anchor="middle" class="mono">6 bits</text>
+<text x="80" y="112" class="small">bit 15</text>
+<text x="375" y="112" class="small">bits 14..7</text>
+<text x="650" y="112" class="small">bits 6..0</text>
+<path d="M107 225 C107 265, 160 275, 220 275" fill="none" stroke="#c27a1a" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M525 225 C525 265, 480 275, 420 275" fill="none" stroke="#2b7a55" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="180" y="278" width="210" height="52" rx="10" fill="#fff3df" stroke="#e0a64b"/>
+<text x="285" y="300" text-anchor="middle" class="label">sign_mass stream</text>
+<text x="285" y="319" text-anchor="middle" class="small">1 byte per value</text>
+<rect x="410" y="278" width="290" height="52" rx="10" fill="#e9f5ee" stroke="#70ad8d"/>
+<text x="555" y="300" text-anchor="middle" class="label">exponent short-code stream</text>
+<text x="555" y="319" text-anchor="middle" class="small">1..4 bits per value before lane packing</text>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#526078"/></marker></defs>
+</svg>

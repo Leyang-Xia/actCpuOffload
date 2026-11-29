@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="700" viewBox="0 0 1120 700">
+  <title>Qwen3 operator compression ratios</title>
+  <style>
+    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="36" y="40" class="title">Qwen3-0.6B AdaCode ratio by operator</text>
+<text x="36" y="63" class="subtitle">Blue is the measured fixed-window AdaCode ratio. Gray is the entropy-only BF16 bound.</text>
+<text x="248" y="114.9" text-anchor="end" class="small">attention_out</text>
+<rect x="260" y="101.9" width="682.4" height="18" rx="4" fill="#5f91c6"/>
+<line x1="983.3" y1="97.9" x2="983.3" y2="123.9" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="114.9" class="small">1.410x</text>
+<text x="248" y="146.8" text-anchor="end" class="small">down_proj</text>
+<rect x="260" y="133.8" width="663.0" height="18" rx="4" fill="#5f91c6"/>
+<line x1="972.4" y1="129.8" x2="972.4" y2="155.8" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="146.8" class="small">1.370x</text>
+<text x="248" y="178.7" text-anchor="end" class="small">gate_proj</text>
+<rect x="260" y="165.7" width="681.1" height="18" rx="4" fill="#5f91c6"/>
+<line x1="983.8" y1="161.7" x2="983.8" y2="187.7" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="178.7" class="small">1.408x</text>
+<text x="248" y="210.6" text-anchor="end" class="small">input_layernorm</text>
+<rect x="260" y="197.6" width="653.6" height="18" rx="4" fill="#5f91c6"/>
+<line x1="964.9" y1="193.6" x2="964.9" y2="219.6" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="210.6" class="small">1.351x</text>
+<text x="248" y="242.4" text-anchor="end" class="small">k_norm</text>
+<rect x="260" y="229.4" width="636.5" height="18" rx="4" fill="#5f91c6"/>
+<line x1="938.8" y1="225.4" x2="938.8" y2="251.4" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="242.4" class="small">1.315x</text>
+<text x="248" y="274.3" text-anchor="end" class="small">k_proj</text>
+<rect x="260" y="261.3" width="654.3" height="18" rx="4" fill="#5f91c6"/>
+<line x1="961.0" y1="257.3" x2="961.0" y2="283.3" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="274.3" class="small">1.352x</text>
+<text x="248" y="306.2" text-anchor="end" class="small">mlp_act</text>
+<rect x="260" y="293.2" width="641.4" height="18" rx="4" fill="#5f91c6"/>
+<line x1="946.9" y1="289.2" x2="946.9" y2="315.2" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="306.2" class="small">1.326x</text>
+<text x="248" y="338.1" text-anchor="end" class="small">mlp_out</text>
+<rect x="260" y="325.1" width="663.0" height="18" rx="4" fill="#5f91c6"/>
+<line x1="972.4" y1="321.1" x2="972.4" y2="347.1" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="338.1" class="small">1.370x</text>
+<text x="248" y="369.9" text-anchor="end" class="small">post_attention_layernorm</text>
+<rect x="260" y="356.9" width="659.1" height="18" rx="4" fill="#5f91c6"/>
+<line x1="968.1" y1="352.9" x2="968.1" y2="378.9" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="369.9" class="small">1.362x</text>
+<text x="248" y="401.8" text-anchor="end" class="small">q_norm</text>
+<rect x="260" y="388.8" width="665.8" height="18" rx="4" fill="#5f91c6"/>
+<line x1="966.7" y1="384.8" x2="966.7" y2="410.8" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="401.8" class="small">1.376x</text>
+<text x="248" y="433.7" text-anchor="end" class="small">q_proj</text>
+<rect x="260" y="420.7" width="667.7" height="18" rx="4" fill="#5f91c6"/>
+<line x1="969.0" y1="416.7" x2="969.0" y2="442.7" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="433.7" class="small">1.380x</text>
+<text x="248" y="465.6" text-anchor="end" class="small">resid_mid</text>
+<rect x="260" y="452.6" width="675.8" height="18" rx="4" fill="#5f91c6"/>
+<line x1="976.7" y1="448.6" x2="976.7" y2="474.6" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="465.6" class="small">1.397x</text>
+<text x="248" y="497.4" text-anchor="end" class="small">resid_post</text>
+<rect x="260" y="484.4" width="675.5" height="18" rx="4" fill="#5f91c6"/>
+<line x1="976.5" y1="480.4" x2="976.5" y2="506.4" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="497.4" class="small">1.396x</text>
+<text x="248" y="529.3" text-anchor="end" class="small">resid_pre</text>
+<rect x="260" y="516.3" width="676.1" height="18" rx="4" fill="#5f91c6"/>
+<line x1="977.2" y1="512.3" x2="977.2" y2="538.3" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="529.3" class="small">1.397x</text>
+<text x="248" y="561.2" text-anchor="end" class="small">up_proj</text>
+<rect x="260" y="548.2" width="672.3" height="18" rx="4" fill="#5f91c6"/>
+<line x1="976.4" y1="544.2" x2="976.4" y2="570.2" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="561.2" class="small">1.389x</text>
+<text x="248" y="593.1" text-anchor="end" class="small">v_proj</text>
+<rect x="260" y="580.1" width="666.5" height="18" rx="4" fill="#5f91c6"/>
+<line x1="971.9" y1="576.1" x2="971.9" y2="602.1" stroke="#db8f36" stroke-width="3"/>
+<text x="1022" y="593.1" class="small">1.378x</text>
+<line x1="743.9" y1="85" x2="743.9" y2="605" class="grid"/>
+<text x="743.9" y="629" text-anchor="middle" class="small">1.0x</text>
+<line x1="840.6" y1="85" x2="840.6" y2="605" class="grid"/>
+<text x="840.6" y="629" text-anchor="middle" class="small">1.2x</text>
+<line x1="937.4" y1="85" x2="937.4" y2="605" class="grid"/>
+<text x="937.4" y="629" text-anchor="middle" class="small">1.4x</text>
+<line x1="1034.2" y1="85" x2="1034.2" y2="605" class="grid"/>
+<text x="1034.2" y="629" text-anchor="middle" class="small">1.6x</text>
+<rect x="420" y="650" width="14" height="14" fill="#5f91c6"/><text x="442" y="662" class="small">measured AdaCode</text>
+<line x1="610" y1="657" x2="630" y2="657" stroke="#db8f36" stroke-width="3"/><text x="640" y="662" class="small">entropy-only bound</text>
+</svg>

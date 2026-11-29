@@ -1,0 +1,13 @@
+{
+  "name": "h100_8gpu_host_example",
+  "num_gpus": 8,
+  "pcie_d2h_gbps": 48.0,
+  "pcie_h2d_gbps": 48.0,
+  "cpu_cores": 32,
+  "enc_gbps_per_core": 2.5,
+  "dec_gbps_per_core": 3.5,
+  "dram_capacity_gb": 512.0,
+  "dram_bw_gbps": 320.0,
+  "staging_budget_gb": 4.0,
+  "pool_metadata_ratio": 0.05
+}

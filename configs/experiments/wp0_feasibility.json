@@ -1,0 +1,26 @@
+{
+  "name": "wp0_system_feasibility",
+  "server_memory": {
+    "total_dram_gb_list": [256.0, 512.0, 1024.0, 2048.0],
+    "activation_share": 0.5,
+    "codec_cr": 1.45,
+    "staging_buffer_gb": 4.0,
+    "pool_overhead_ratio": 0.05
+  },
+  "target_cr_case": {
+    "raw_act_gb": 128.0,
+    "target_act_reduction": 0.25,
+    "staging_buffer_gb": 4.0,
+    "pool_overhead_ratio": 0.05
+  },
+  "dram_traffic_crs": [1.2, 1.35, 1.4, 1.45, 1.6, 2.0],
+  "throughput_sweep": {
+    "num_gpus": 8,
+    "offload_gbps_per_gpu_list": [2.0, 5.0, 10.0, 20.0],
+    "codec_cr": 1.45,
+    "enc_gbps_per_core": 2.5,
+    "dec_gbps_per_core": 3.5,
+    "available_cores": 32,
+    "available_dram_bw_gbps": 320.0
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "adacode_priority_verification",
+  "tensor_elements": 65536,
+  "seed": 42,
+  "selectors": ["adacode_topk", "contiguous_opt", "zero_aware"],
+  "operators": [
+    "rmsnorm",
+    "qkv_proj",
+    "mlp_up",
+    "swiglu",
+    "residual_add",
+    "relu_sparse",
+    "moe_expert",
+    "incompressible_noise"
+  ],
+  "drift_test": {
+    "operator": "swiglu",
+    "steps": 10,
+    "jump_at_step": 5,
+    "update_interval": 4,
+    "outlier_trigger_ratio": 0.15
+  }
+}

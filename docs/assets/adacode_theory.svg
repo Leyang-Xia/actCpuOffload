@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="480" viewBox="0 0 900 480">
+  <title>Theoretical BF16 compression ceiling</title>
+  <style>
+    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="36" y="40" class="title">Theoretical BF16 compression ceiling</text>
+<text x="36" y="63" class="subtitle">Header, block metadata and alignment are excluded from this idealized bit budget.</text>
+<line x1="95" y1="380.0" x2="815" y2="380.0" class="grid"/>
+<text x="83" y="384.0" text-anchor="end" class="small">1.0x</text>
+<line x1="95" y1="310.0" x2="815" y2="310.0" class="grid"/>
+<text x="83" y="314.0" text-anchor="end" class="small">1.2x</text>
+<line x1="95" y1="240.0" x2="815" y2="240.0" class="grid"/>
+<text x="83" y="244.0" text-anchor="end" class="small">1.4x</text>
+<line x1="95" y1="170.0" x2="815" y2="170.0" class="grid"/>
+<text x="83" y="174.0" text-anchor="end" class="small">1.6x</text>
+<line x1="95" y1="100.0" x2="815" y2="100.0" class="grid"/>
+<text x="83" y="104.0" text-anchor="end" class="small">1.8x</text>
+<line x1="95" y1="100" x2="95" y2="380" class="axis"/>
+<line x1="95" y1="380" x2="815" y2="380" class="axis"/>
+<rect x="133.0" y="107.8" width="48" height="272.2" rx="5" fill="#6b9ed2"/>
+<rect x="189.0" y="139.3" width="48" height="240.7" rx="5" fill="#e7a857"/>
+<text x="185.0" y="404" text-anchor="middle" class="label">k=1</text>
+<text x="157.0" y="99.8" text-anchor="middle" class="small">1.778</text>
+<text x="213.0" y="131.3" text-anchor="middle" class="small">1.688</text>
+<rect x="313.0" y="170.0" width="48" height="210.0" rx="5" fill="#6b9ed2"/>
+<rect x="369.0" y="195.6" width="48" height="184.4" rx="5" fill="#e7a857"/>
+<text x="365.0" y="404" text-anchor="middle" class="label">k=2</text>
+<text x="337.0" y="162.0" text-anchor="middle" class="small">1.600</text>
+<text x="393.0" y="187.6" text-anchor="middle" class="small">1.527</text>
+<rect x="493.0" y="220.9" width="48" height="159.1" rx="5" fill="#6b9ed2"/>
+<rect x="549.0" y="242.2" width="48" height="137.8" rx="5" fill="#e7a857"/>
+<text x="545.0" y="404" text-anchor="middle" class="label">k=3</text>
+<text x="517.0" y="212.9" text-anchor="middle" class="small">1.455</text>
+<text x="573.0" y="234.2" text-anchor="middle" class="small">1.394</text>
+<rect x="673.0" y="263.3" width="48" height="116.7" rx="5" fill="#6b9ed2"/>
+<rect x="729.0" y="281.3" width="48" height="98.7" rx="5" fill="#e7a857"/>
+<text x="725.0" y="404" text-anchor="middle" class="label">k=4</text>
+<text x="697.0" y="255.3" text-anchor="middle" class="small">1.333</text>
+<text x="753.0" y="273.3" text-anchor="middle" class="small">1.282</text>
+<rect x="130" y="415" width="14" height="14" fill="#6b9ed2"/><text x="152" y="427" class="small">q=0%: 16/(8+k)</text>
+<rect x="330" y="415" width="14" height="14" fill="#e7a857"/><text x="352" y="427" class="small">q=6%: 16/(8+k+8q)</text>
+<text x="36" y="455" class="small">For k=3, the no-exception ceiling is 1.455×. At q=6%, it falls to 1.394×.</text>
+</svg>

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "act-cpu-offload"
+version = "0.1.0"
+description = "CPU-side lossless compression, AdaCode analysis, and lifecycle-aware memory management simulation for LLM training activation offload."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+scientific = [
+  "numpy>=1.26",
+  "scipy>=1.12",
+  "pandas>=2.2",
+  "matplotlib>=3.8",
+]
+trace = [
+  "torch>=2.3",
+]
+codecs = [
+  "lz4>=4.3",
+  "zstandard>=0.22",
+]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+all = [
+  "act-cpu-offload[scientific,trace,codecs,dev]",
+]
+
+[project.scripts]
+act-offload = "act_cpu_offload.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
