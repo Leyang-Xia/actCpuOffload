@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="620" viewBox="0 0 1140 620">
+  <title>Activation memory breakdown by operator</title>
+  <style>
+    .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .section { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1e2a44; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .tiny { font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #62708a; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1.2; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="36" y="40" class="title">Training activation memory breakdown: analytical models vs. RTX 5070 Ti saved_tensors_hooks</text>
+<text x="36" y="63" class="subtitle">FlashAttention shifts bytes into MLP/MoE intermediates; real autograd also retains FP32 norms, logits, and scan states.</text>
+<text x="238" y="133" text-anchor="end" class="label">Classic GPT (s=4096, a=32, h=4096)</text>
+<rect x="250.0" y="114" width="12.8" height="28" fill="#7ea8d8" stroke="#ffffff" stroke-width="1"/>
+<rect x="262.8" y="114" width="35.2" height="28" fill="#4e7db3" stroke="#ffffff" stroke-width="1"/>
+<rect x="297.9" y="114" width="511.3" height="28" fill="#d97b7b" stroke="#ffffff" stroke-width="1"/>
+<text x="553.6" y="132" text-anchor="middle" class="tiny">82%</text>
+<rect x="809.3" y="114" width="60.7" height="28" fill="#e7a857" stroke="#ffffff" stroke-width="1"/>
+<text x="839.6" y="132" text-anchor="middle" class="tiny">10%</text>
+<text x="884" y="133" class="small">194 sbh (recompute O(s^2) first)</text>
+<text x="238" y="195" text-anchor="end" class="label">Modern FlashAttn+SwiGLU (g=2, a=3)</text>
+<rect x="250.0" y="176" width="172.6" height="28" fill="#4e7db3" stroke="#ffffff" stroke-width="1"/>
+<text x="336.3" y="194" text-anchor="middle" class="tiny">28%</text>
+<rect x="422.6" y="176" width="447.4" height="28" fill="#e7a857" stroke="#ffffff" stroke-width="1"/>
+<text x="646.3" y="194" text-anchor="middle" class="tiny">72%</text>
+<text x="884" y="195" class="small">36.03 sbh (MLP = 72.2%)</text>
+<line x1="36" y1="222" x2="1104" y2="222" stroke="#d5dde9" stroke-dasharray="5 4"/>
+<text x="238" y="257" text-anchor="end" class="label">Qwen3-1.7B (measured)</text>
+<rect x="250.0" y="238" width="66.5" height="28" fill="#7ea8d8" stroke="#ffffff" stroke-width="1"/>
+<text x="283.2" y="256" text-anchor="middle" class="tiny">11%</text>
+<rect x="316.5" y="238" width="133.4" height="28" fill="#b8cde6" stroke="#ffffff" stroke-width="1"/>
+<text x="383.2" y="256" text-anchor="middle" class="tiny">22%</text>
+<rect x="449.9" y="238" width="75.5" height="28" fill="#4e7db3" stroke="#ffffff" stroke-width="1"/>
+<text x="487.6" y="256" text-anchor="middle" class="tiny">12%</text>
+<rect x="525.4" y="238" width="244.4" height="28" fill="#e7a857" stroke="#ffffff" stroke-width="1"/>
+<text x="647.5" y="256" text-anchor="middle" class="tiny">39%</text>
+<rect x="769.7" y="238" width="99.6" height="28" fill="#c8ced8" stroke="#ffffff" stroke-width="1"/>
+<text x="819.5" y="256" text-anchor="middle" class="tiny">16%</text>
+<rect x="869.3" y="238" width="1.5" height="28" fill="#e2b2b2" stroke="#ffffff" stroke-width="1"/>
+<text x="884" y="257" class="small">15,495 MB uniq | BF16 62.4%</text>
+<text x="238" y="319" text-anchor="end" class="label">OPT-1.3B (measured)</text>
+<rect x="250.0" y="300" width="83.5" height="28" fill="#7ea8d8" stroke="#ffffff" stroke-width="1"/>
+<text x="291.7" y="318" text-anchor="middle" class="tiny">13%</text>
+<rect x="333.5" y="300" width="1.5" height="28" fill="#b8cde6" stroke="#ffffff" stroke-width="1"/>
+<rect x="333.6" y="300" width="205.7" height="28" fill="#4e7db3" stroke="#ffffff" stroke-width="1"/>
+<text x="436.5" y="318" text-anchor="middle" class="tiny">33%</text>
+<rect x="539.3" y="300" width="204.4" height="28" fill="#e7a857" stroke="#ffffff" stroke-width="1"/>
+<text x="641.6" y="318" text-anchor="middle" class="tiny">33%</text>
+<rect x="743.8" y="300" width="83.6" height="28" fill="#c8ced8" stroke="#ffffff" stroke-width="1"/>
+<text x="785.6" y="318" text-anchor="middle" class="tiny">13%</text>
+<rect x="827.4" y="300" width="42.6" height="28" fill="#e2b2b2" stroke="#ffffff" stroke-width="1"/>
+<text x="884" y="319" class="small">6,106 MB uniq | BF16 79.7%</text>
+<text x="238" y="381" text-anchor="end" class="label">Granite-MoE-1B (measured)</text>
+<rect x="250.0" y="362" width="26.7" height="28" fill="#7ea8d8" stroke="#ffffff" stroke-width="1"/>
+<rect x="276.7" y="362" width="53.5" height="28" fill="#b8cde6" stroke="#ffffff" stroke-width="1"/>
+<text x="303.5" y="380" text-anchor="middle" class="tiny">9%</text>
+<rect x="330.2" y="362" width="13.1" height="28" fill="#4e7db3" stroke="#ffffff" stroke-width="1"/>
+<rect x="343.3" y="362" width="52.4" height="28" fill="#e7a857" stroke="#ffffff" stroke-width="1"/>
+<text x="369.5" y="380" text-anchor="middle" class="tiny">8%</text>
+<rect x="395.7" y="362" width="421.4" height="28" fill="#8bc7a5" stroke="#ffffff" stroke-width="1"/>
+<text x="606.4" y="380" text-anchor="middle" class="tiny">68%</text>
+<rect x="817.1" y="362" width="52.4" height="28" fill="#c8ced8" stroke="#ffffff" stroke-width="1"/>
+<text x="843.3" y="380" text-anchor="middle" class="tiny">8%</text>
+<rect x="869.5" y="362" width="1.5" height="28" fill="#e2b2b2" stroke="#ffffff" stroke-width="1"/>
+<text x="884" y="381" class="small">9,534 MB uniq | BF16 82.6%</text>
+<text x="238" y="443" text-anchor="end" class="label">Mamba-1.4B (measured)</text>
+<rect x="250.0" y="424" width="1.9" height="28" fill="#7ea8d8" stroke="#ffffff" stroke-width="1"/>
+<rect x="251.9" y="424" width="4.1" height="28" fill="#b8cde6" stroke="#ffffff" stroke-width="1"/>
+<rect x="256.0" y="424" width="100.3" height="28" fill="#9b87c9" stroke="#ffffff" stroke-width="1"/>
+<text x="306.2" y="442" text-anchor="middle" class="tiny">16%</text>
+<rect x="356.3" y="424" width="511.7" height="28" fill="#d2c7ec" stroke="#ffffff" stroke-width="1"/>
+<text x="612.2" y="442" text-anchor="middle" class="tiny">83%</text>
+<rect x="868.0" y="424" width="2.0" height="28" fill="#c8ced8" stroke="#ffffff" stroke-width="1"/>
+<rect x="870.0" y="424" width="1.5" height="28" fill="#e2b2b2" stroke="#ffffff" stroke-width="1"/>
+<text x="884" y="443" class="small">48,127 MB uniq | BF16 16.5%</text>
+<rect x="48" y="515" width="13" height="13" rx="2" fill="#7ea8d8"/>
+<text x="67" y="526" class="small">Norm (BF16)</text>
+<rect x="262" y="515" width="13" height="13" rx="2" fill="#b8cde6"/>
+<text x="281" y="526" class="small">Norm (FP32)</text>
+<rect x="476" y="515" width="13" height="13" rx="2" fill="#4e7db3"/>
+<text x="495" y="526" class="small">Attention (QKV+Core)</text>
+<rect x="690" y="515" width="13" height="13" rx="2" fill="#d97b7b"/>
+<text x="709" y="526" class="small">Attn O(s^2) [Classic]</text>
+<rect x="904" y="515" width="13" height="13" rx="2" fill="#e7a857"/>
+<text x="923" y="526" class="small">MLP / SwiGLU / ReLU</text>
+<rect x="48" y="541" width="13" height="13" rx="2" fill="#8bc7a5"/>
+<text x="67" y="552" class="small">MoE Experts &amp; Router</text>
+<rect x="262" y="541" width="13" height="13" rx="2" fill="#9b87c9"/>
+<text x="281" y="552" class="small">SSM Scan/Proj (BF16)</text>
+<rect x="476" y="541" width="13" height="13" rx="2" fill="#d2c7ec"/>
+<text x="495" y="552" class="small">SSM Scan (FP32)</text>
+<rect x="690" y="541" width="13" height="13" rx="2" fill="#c8ced8"/>
+<text x="709" y="552" class="small">Loss Logits (FP32)</text>
+<rect x="904" y="541" width="13" height="13" rx="2" fill="#e2b2b2"/>
+<text x="923" y="552" class="small">Residual/Bool/Embed</text>
+<text x="36" y="592" class="small">Takeaway: Recomputing Norm/Elementwise leaves heavy GEMM, MoE expert, or SSM scan tensors for CPU offload.</text>
+</svg>

@@ -2,12 +2,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="390" viewBox="0 0 1000 390">
   <title>AdaCode calibration and adaptation</title>
   <style>
-    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
     .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .section { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1e2a44; }
     .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
     .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .tiny { font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #62708a; }
     .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
-    .axis { stroke: #9aa7ba; stroke-width: 1; }
+    .axis { stroke: #9aa7ba; stroke-width: 1.2; }
     .grid { stroke: #e5e9f0; stroke-width: 1; }
   </style>
   <rect width="100%" height="100%" fill="#fbfcfe"/>

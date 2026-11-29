@@ -1,0 +1,157 @@
+{
+  "cpu_model": "AMD Ryzen 7 9800X3D 8-Core Processor",
+  "buffer_mib": 8,
+  "iters": 10,
+  "rows": [
+    {
+      "workload": "rmsnorm",
+      "selector": "adacode_topk",
+      "mode": "2b",
+      "cr": 1.455,
+      "enc_1t_gbps": 1.1,
+      "dec_1t_gbps": 1.53,
+      "dec_4t_gbps": 5.48,
+      "bit_exact": true
+    },
+    {
+      "workload": "rmsnorm",
+      "selector": "contiguous_opt",
+      "mode": "2b",
+      "cr": 1.455,
+      "enc_1t_gbps": 1.11,
+      "dec_1t_gbps": 1.54,
+      "dec_4t_gbps": 5.25,
+      "bit_exact": true
+    },
+    {
+      "workload": "rmsnorm",
+      "selector": "zero_aware",
+      "mode": "2b",
+      "cr": 1.455,
+      "enc_1t_gbps": 1.11,
+      "dec_1t_gbps": 1.55,
+      "dec_4t_gbps": 5.24,
+      "bit_exact": true
+    },
+    {
+      "workload": "swiglu",
+      "selector": "adacode_topk",
+      "mode": "3b",
+      "cr": 1.352,
+      "enc_1t_gbps": 1.21,
+      "dec_1t_gbps": 1.65,
+      "dec_4t_gbps": 5.72,
+      "bit_exact": true
+    },
+    {
+      "workload": "swiglu",
+      "selector": "contiguous_opt",
+      "mode": "3b",
+      "cr": 1.394,
+      "enc_1t_gbps": 1.51,
+      "dec_1t_gbps": 1.97,
+      "dec_4t_gbps": 7.08,
+      "bit_exact": true
+    },
+    {
+      "workload": "swiglu",
+      "selector": "zero_aware",
+      "mode": "3b",
+      "cr": 1.394,
+      "enc_1t_gbps": 1.51,
+      "dec_1t_gbps": 2.0,
+      "dec_4t_gbps": 7.06,
+      "bit_exact": true
+    },
+    {
+      "workload": "relu_sparse",
+      "selector": "adacode_topk",
+      "mode": "RAW",
+      "cr": 0.999,
+      "enc_1t_gbps": 0.49,
+      "dec_1t_gbps": 53.09,
+      "dec_4t_gbps": 61.22,
+      "bit_exact": true
+    },
+    {
+      "workload": "relu_sparse",
+      "selector": "contiguous_opt",
+      "mode": "1b",
+      "cr": 1.243,
+      "enc_1t_gbps": 0.43,
+      "dec_1t_gbps": 0.63,
+      "dec_4t_gbps": 2.32,
+      "bit_exact": true
+    },
+    {
+      "workload": "relu_sparse",
+      "selector": "zero_aware",
+      "mode": "3b+Z",
+      "cr": 1.429,
+      "enc_1t_gbps": 1.92,
+      "dec_1t_gbps": 2.56,
+      "dec_4t_gbps": 8.48,
+      "bit_exact": true
+    },
+    {
+      "workload": "moe_expert",
+      "selector": "adacode_topk",
+      "mode": "RAW",
+      "cr": 0.999,
+      "enc_1t_gbps": 1.16,
+      "dec_1t_gbps": 56.06,
+      "dec_4t_gbps": 61.34,
+      "bit_exact": true
+    },
+    {
+      "workload": "moe_expert",
+      "selector": "contiguous_opt",
+      "mode": "3b",
+      "cr": 1.375,
+      "enc_1t_gbps": 1.36,
+      "dec_1t_gbps": 1.84,
+      "dec_4t_gbps": 6.39,
+      "bit_exact": true
+    },
+    {
+      "workload": "moe_expert",
+      "selector": "zero_aware",
+      "mode": "3b",
+      "cr": 1.375,
+      "enc_1t_gbps": 1.19,
+      "dec_1t_gbps": 1.75,
+      "dec_4t_gbps": 6.61,
+      "bit_exact": true
+    },
+    {
+      "workload": "random_noise",
+      "selector": "adacode_topk",
+      "mode": "RAW",
+      "cr": 0.999,
+      "enc_1t_gbps": 1.55,
+      "dec_1t_gbps": 54.08,
+      "dec_4t_gbps": 59.58,
+      "bit_exact": true
+    },
+    {
+      "workload": "random_noise",
+      "selector": "contiguous_opt",
+      "mode": "RAW",
+      "cr": 0.999,
+      "enc_1t_gbps": 1.56,
+      "dec_1t_gbps": 53.98,
+      "dec_4t_gbps": 60.92,
+      "bit_exact": true
+    },
+    {
+      "workload": "random_noise",
+      "selector": "zero_aware",
+      "mode": "RAW",
+      "cr": 0.999,
+      "enc_1t_gbps": 1.59,
+      "dec_1t_gbps": 33.54,
+      "dec_4t_gbps": 50.36,
+      "bit_exact": true
+    }
+  ]
+}

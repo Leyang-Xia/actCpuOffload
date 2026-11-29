@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="520" viewBox="0 0 1140 520">
+  <title>OPT-1.3B ReLU ablation</title>
+  <style>
+    .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .section { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1e2a44; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .tiny { font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #62708a; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1.2; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="36" y="40" class="title">OPT-1.3B ReLU bimodal exponent distribution &amp; selector ablation</text>
+<text x="36" y="63" class="subtitle">96.32% exact zeros sit at exp=0 (120+ bins away from nonzero peak exp=120..127), breaking Top-K contiguous window selection.</text>
+<text x="75" y="98" class="section">A. OPT-1.3B mlp_act_fn exponent distribution (x-axis break)</text>
+<line x1="75" y1="405.0" x2="555" y2="405.0" class="grid"/>
+<text x="67" y="409.0" text-anchor="end" class="small">0%</text>
+<line x1="75" y1="332.5" x2="555" y2="332.5" class="grid"/>
+<text x="67" y="336.5" text-anchor="end" class="small">25%</text>
+<line x1="75" y1="260.0" x2="555" y2="260.0" class="grid"/>
+<text x="67" y="264.0" text-anchor="end" class="small">50%</text>
+<line x1="75" y1="187.5" x2="555" y2="187.5" class="grid"/>
+<text x="67" y="191.5" text-anchor="end" class="small">75%</text>
+<line x1="75" y1="115.0" x2="555" y2="115.0" class="grid"/>
+<text x="67" y="119.0" text-anchor="end" class="small">100%</text>
+<line x1="75" y1="115" x2="75" y2="405" class="axis"/>
+<line x1="75" y1="405" x2="555" y2="405" class="axis"/>
+<rect x="78.0" y="125.7" width="24.0" height="279.3" rx="2" fill="#2b7a55"/>
+<text x="90.0" y="423" text-anchor="middle" class="tiny">0</text>
+<text x="104.0" y="141.7" class="label" fill="#2b7a55">exp=0: 96.32%</text>
+<rect x="108.0" y="405.0" width="24.0" height="1.0" rx="2" fill="#db8f36"/>
+<rect x="138.0" y="405.0" width="24.0" height="1.0" rx="2" fill="#db8f36"/>
+<rect x="168.0" y="405.0" width="24.0" height="1.0" rx="2" fill="#db8f36"/>
+<rect x="198.0" y="405.0" width="24.0" height="1.0" rx="2" fill="#db8f36"/>
+<text x="210.0" y="423" text-anchor="middle" class="tiny">118</text>
+<rect x="228.0" y="404.9" width="24.0" height="1.0" rx="2" fill="#5f91c6"/>
+<rect x="258.0" y="404.8" width="24.0" height="1.0" rx="2" fill="#5f91c6"/>
+<rect x="288.0" y="404.7" width="24.0" height="1.0" rx="2" fill="#5f91c6"/>
+<text x="300.0" y="423" text-anchor="middle" class="tiny">121</text>
+<rect x="318.0" y="404.4" width="24.0" height="1.0" rx="2" fill="#5f91c6"/>
+<rect x="348.0" y="403.9" width="24.0" height="1.1" rx="2" fill="#5f91c6"/>
+<rect x="378.0" y="403.2" width="24.0" height="1.8" rx="2" fill="#5f91c6"/>
+<text x="390.0" y="423" text-anchor="middle" class="tiny">124</text>
+<rect x="408.0" y="402.5" width="24.0" height="2.5" rx="2" fill="#5f91c6"/>
+<rect x="438.0" y="402.5" width="24.0" height="2.5" rx="2" fill="#5f91c6"/>
+<rect x="468.0" y="403.7" width="24.0" height="1.3" rx="2" fill="#db8f36"/>
+<text x="480.0" y="423" text-anchor="middle" class="tiny">127</text>
+<rect x="498.0" y="404.7" width="24.0" height="1.0" rx="2" fill="#db8f36"/>
+<rect x="528.0" y="405.0" width="24.0" height="1.0" rx="2" fill="#db8f36"/>
+<rect x="109.0" y="359" width="440.0" height="40" rx="6" fill="#eef4fb" stroke="#9bb8d8"/>
+<text x="119.0" y="376" class="small">Nonzero tail (exp 115..129): 3.68%</text>
+<text x="119.0" y="392" class="tiny">adacode_topk picks [120..126], missing 96.3% zeros at exp=0!</text>
+<text x="105.0" y="423" text-anchor="middle" class="tiny">gap</text>
+<text x="315.0" y="443" text-anchor="middle" class="small">BF16 Exponent Bin (e=0 vs e=115..129)</text>
+<text x="640" y="98" class="section">B. Selector CR on bimodal ReLU workloads</text>
+<line x1="640" y1="349.8" x2="1090" y2="349.8" class="grid"/>
+<text x="632" y="353.8" text-anchor="end" class="small">1.0x</text>
+<line x1="640" y1="294.5" x2="1090" y2="294.5" class="grid"/>
+<text x="632" y="298.5" text-anchor="end" class="small">1.2x</text>
+<line x1="640" y1="239.3" x2="1090" y2="239.3" class="grid"/>
+<text x="632" y="243.3" text-anchor="end" class="small">1.4x</text>
+<line x1="640" y1="184.0" x2="1090" y2="184.0" class="grid"/>
+<text x="632" y="188.0" text-anchor="end" class="small">1.6x</text>
+<line x1="640" y1="128.8" x2="1090" y2="128.8" class="grid"/>
+<text x="632" y="132.8" text-anchor="end" class="small">1.8x</text>
+<line x1="640" y1="115" x2="640" y2="405" class="axis"/>
+<line x1="640" y1="405" x2="1090" y2="405" class="axis"/>
+<rect x="666.0" y="349.8" width="30" height="55.2" rx="3" fill="#c77d7d"/>
+<text x="681.0" y="343.8" text-anchor="middle" class="tiny">1.000</text>
+<rect x="700.0" y="152.6" width="30" height="252.4" rx="3" fill="#5f91c6"/>
+<text x="715.0" y="146.6" text-anchor="middle" class="tiny">1.714</text>
+<rect x="734.0" y="152.6" width="30" height="252.4" rx="3" fill="#2b7a55"/>
+<text x="749.0" y="146.6" text-anchor="middle" class="tiny">1.714</text>
+<text x="715.0" y="423" text-anchor="middle" class="label">OPT relu_act</text>
+<text x="715.0" y="439" text-anchor="middle" class="small">(96.3% zero)</text>
+<rect x="816.0" y="290.6" width="30" height="114.4" rx="3" fill="#c77d7d"/>
+<text x="831.0" y="284.6" text-anchor="middle" class="tiny">1.214</text>
+<rect x="850.0" y="223.8" width="30" height="181.2" rx="3" fill="#5f91c6"/>
+<text x="865.0" y="217.8" text-anchor="middle" class="tiny">1.456</text>
+<rect x="884.0" y="223.8" width="30" height="181.2" rx="3" fill="#2b7a55"/>
+<text x="899.0" y="217.8" text-anchor="middle" class="tiny">1.456</text>
+<text x="865.0" y="423" text-anchor="middle" class="label">OPT Saved BF16</text>
+<text x="865.0" y="439" text-anchor="middle" class="small">(all ops)</text>
+<rect x="966.0" y="350.0" width="30" height="55.0" rx="3" fill="#c77d7d"/>
+<text x="981.0" y="344.0" text-anchor="middle" class="tiny">0.999</text>
+<rect x="1000.0" y="282.6" width="30" height="122.4" rx="3" fill="#5f91c6"/>
+<text x="1015.0" y="276.6" text-anchor="middle" class="tiny">1.243</text>
+<rect x="1034.0" y="231.3" width="30" height="173.7" rx="3" fill="#2b7a55"/>
+<text x="1049.0" y="225.3" text-anchor="middle" class="tiny">1.429</text>
+<text x="1015.0" y="423" text-anchor="middle" class="label">C++ relu_sparse</text>
+<text x="1015.0" y="439" text-anchor="middle" class="small">(52.0% zero)</text>
+<rect x="650" y="472" width="14" height="14" rx="2" fill="#c77d7d"/><text x="670" y="483" class="small">adacode_topk (paper heuristic)</text>
+<rect x="855" y="472" width="14" height="14" rx="2" fill="#5f91c6"/><text x="875" y="483" class="small">contiguous_opt</text>
+<rect x="985" y="472" width="14" height="14" rx="2" fill="#2b7a55"/><text x="1005" y="483" class="small">zero_aware</text>
+</svg>

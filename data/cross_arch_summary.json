@@ -1,0 +1,4566 @@
+{
+  "baseline_qwen3_0p6b": {
+    "model_id": "Qwen/Qwen3-0.6B",
+    "model_type": "qwen3",
+    "mode": "cpu_forward_baseline",
+    "num_layers": 28,
+    "hidden_size": 1024,
+    "intermediate_size": 3072,
+    "device": "cpu",
+    "dtype": "bfloat16",
+    "use_cache": false,
+    "n_prompts": 8,
+    "max_prompt_tokens": 96,
+    "sample_cap_per_key": 32768,
+    "n_operators": 16,
+    "n_combinations": 448,
+    "raw_sample_mib": 28.0,
+    "compressed_mib": 20.39,
+    "compressed_over_raw_pct": 72.83,
+    "adacode_topk_cr": 1.3728,
+    "contiguous_opt_cr": 1.3731,
+    "zero_aware_cr": 1.3731,
+    "bit_exact_passed": 448,
+    "bit_exact_total": 448,
+    "raw_fallback_count": 0,
+    "nbits_3_count": 400,
+    "nbits_4_count": 48,
+    "paper_models": [
+      {
+        "model": "Qwen3-4B",
+        "compressed_pct": 71.83,
+        "cr": 1.392,
+        "reduction_pct": 28.17
+      },
+      {
+        "model": "Mistral-7B-Instruct-v0.3",
+        "compressed_pct": 71.22,
+        "cr": 1.404,
+        "reduction_pct": 28.78
+      },
+      {
+        "model": "Qwen1.5-MoE-A2.7B-Chat",
+        "compressed_pct": 71.85,
+        "cr": 1.392,
+        "reduction_pct": 28.15
+      },
+      {
+        "model": "Huihui-MoE-1.2B-A0.6B",
+        "compressed_pct": 72.21,
+        "cr": 1.385,
+        "reduction_pct": 27.79
+      },
+      {
+        "model": "DeepSeek-V2-Lite MLA",
+        "compressed_pct": 71.94,
+        "cr": 1.39,
+        "reduction_pct": 28.06
+      },
+      {
+        "model": "Qwen3-VL-8B",
+        "compressed_pct": 70.26,
+        "cr": 1.423,
+        "reduction_pct": 29.74
+      }
+    ],
+    "by_operator": [
+      {
+        "operator": "attention_out",
+        "exp_entropy_bits": 2.703,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.96,
+        "adjacent_cosine_mean": 0.586,
+        "adjacent_delta_mean": 0.957,
+        "adacode_cr": 1.41,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "down_proj",
+        "exp_entropy_bits": 2.868,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.921,
+        "adjacent_cosine_mean": 0.363,
+        "adjacent_delta_mean": 4.605,
+        "adacode_cr": 1.37,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "gate_proj",
+        "exp_entropy_bits": 2.696,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.962,
+        "adjacent_cosine_mean": 0.703,
+        "adjacent_delta_mean": 1.277,
+        "adacode_cr": 1.408,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "input_layernorm",
+        "exp_entropy_bits": 2.982,
+        "zero_ratio": 0.000698,
+        "range7_coverage": 0.901,
+        "adjacent_cosine_mean": 0.587,
+        "adjacent_delta_mean": 0.987,
+        "adacode_cr": 1.351,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "k_norm",
+        "exp_entropy_bits": 3.405,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.827,
+        "adjacent_cosine_mean": 0.823,
+        "adjacent_delta_mean": 0.591,
+        "adacode_cr": 1.315,
+        "mean_nbits": 3.821
+      },
+      {
+        "operator": "k_proj",
+        "exp_entropy_bits": 3.044,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.903,
+        "adjacent_cosine_mean": 0.695,
+        "adjacent_delta_mean": 0.979,
+        "adacode_cr": 1.352,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "mlp_act",
+        "exp_entropy_bits": 3.271,
+        "zero_ratio": 7e-06,
+        "range7_coverage": 0.859,
+        "adjacent_cosine_mean": 0.306,
+        "adjacent_delta_mean": 4.984,
+        "adacode_cr": 1.326,
+        "mean_nbits": 3.857
+      },
+      {
+        "operator": "mlp_out",
+        "exp_entropy_bits": 2.868,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.921,
+        "adjacent_cosine_mean": 0.363,
+        "adjacent_delta_mean": 4.605,
+        "adacode_cr": 1.37,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "post_attention_layernorm",
+        "exp_entropy_bits": 2.933,
+        "zero_ratio": 0.000489,
+        "range7_coverage": 0.912,
+        "adjacent_cosine_mean": 0.548,
+        "adjacent_delta_mean": 1.497,
+        "adacode_cr": 1.362,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "q_norm",
+        "exp_entropy_bits": 2.956,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.927,
+        "adjacent_cosine_mean": 0.743,
+        "adjacent_delta_mean": 0.689,
+        "adacode_cr": 1.376,
+        "mean_nbits": 3.036
+      },
+      {
+        "operator": "q_proj",
+        "exp_entropy_bits": 2.92,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.93,
+        "adjacent_cosine_mean": 0.778,
+        "adjacent_delta_mean": 1.168,
+        "adacode_cr": 1.38,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "resid_mid",
+        "exp_entropy_bits": 2.802,
+        "zero_ratio": 0.000489,
+        "range7_coverage": 0.947,
+        "adjacent_cosine_mean": 0.588,
+        "adjacent_delta_mean": 0.886,
+        "adacode_cr": 1.397,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "resid_post",
+        "exp_entropy_bits": 2.806,
+        "zero_ratio": 0.000715,
+        "range7_coverage": 0.947,
+        "adjacent_cosine_mean": 0.597,
+        "adjacent_delta_mean": 0.879,
+        "adacode_cr": 1.396,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "resid_pre",
+        "exp_entropy_bits": 2.795,
+        "zero_ratio": 0.000698,
+        "range7_coverage": 0.948,
+        "adjacent_cosine_mean": 0.569,
+        "adjacent_delta_mean": 0.907,
+        "adacode_cr": 1.397,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "up_proj",
+        "exp_entropy_bits": 2.806,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.945,
+        "adjacent_cosine_mean": 0.489,
+        "adjacent_delta_mean": 1.859,
+        "adacode_cr": 1.389,
+        "mean_nbits": 3.0
+      },
+      {
+        "operator": "v_proj",
+        "exp_entropy_bits": 2.874,
+        "zero_ratio": 0.0,
+        "range7_coverage": 0.93,
+        "adjacent_cosine_mean": 0.297,
+        "adjacent_delta_mean": 1.774,
+        "adacode_cr": 1.378,
+        "mean_nbits": 3.0
+      }
+    ],
+    "by_layer": [
+      {
+        "layer": 0,
+        "exp_entropy_bits": 2.767,
+        "zero_ratio": 7.5e-05,
+        "adjacent_cosine_mean": 0.393,
+        "adacode_cr": 1.404,
+        "mean_nbits": 3.0
+      },
+      {
+        "layer": 1,
+        "exp_entropy_bits": 2.709,
+        "zero_ratio": 0.000178,
+        "adjacent_cosine_mean": 0.501,
+        "adacode_cr": 1.406,
+        "mean_nbits": 3.0
+      },
+      {
+        "layer": 2,
+        "exp_entropy_bits": 2.783,
+        "zero_ratio": 0.000166,
+        "adjacent_cosine_mean": 0.47,
+        "adacode_cr": 1.393,
+        "mean_nbits": 3.0
+      },
+      {
+        "layer": 3,
+        "exp_entropy_bits": 2.899,
+        "zero_ratio": 0.000154,
+        "adjacent_cosine_mean": 0.48,
+        "adacode_cr": 1.366,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 4,
+        "exp_entropy_bits": 2.894,
+        "zero_ratio": 0.000168,
+        "adjacent_cosine_mean": 0.485,
+        "adacode_cr": 1.367,
+        "mean_nbits": 3.0
+      },
+      {
+        "layer": 5,
+        "exp_entropy_bits": 2.93,
+        "zero_ratio": 0.000171,
+        "adjacent_cosine_mean": 0.478,
+        "adacode_cr": 1.366,
+        "mean_nbits": 3.125
+      },
+      {
+        "layer": 6,
+        "exp_entropy_bits": 2.92,
+        "zero_ratio": 0.000156,
+        "adjacent_cosine_mean": 0.503,
+        "adacode_cr": 1.368,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 7,
+        "exp_entropy_bits": 2.915,
+        "zero_ratio": 0.00017,
+        "adjacent_cosine_mean": 0.528,
+        "adacode_cr": 1.37,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 8,
+        "exp_entropy_bits": 2.939,
+        "zero_ratio": 0.000121,
+        "adjacent_cosine_mean": 0.534,
+        "adacode_cr": 1.368,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 9,
+        "exp_entropy_bits": 2.939,
+        "zero_ratio": 0.000147,
+        "adjacent_cosine_mean": 0.558,
+        "adacode_cr": 1.37,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 10,
+        "exp_entropy_bits": 2.942,
+        "zero_ratio": 0.000136,
+        "adjacent_cosine_mean": 0.58,
+        "adacode_cr": 1.37,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 11,
+        "exp_entropy_bits": 2.967,
+        "zero_ratio": 0.000135,
+        "adjacent_cosine_mean": 0.568,
+        "adacode_cr": 1.366,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 12,
+        "exp_entropy_bits": 2.963,
+        "zero_ratio": 0.000133,
+        "adjacent_cosine_mean": 0.559,
+        "adacode_cr": 1.366,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 13,
+        "exp_entropy_bits": 2.968,
+        "zero_ratio": 0.000121,
+        "adjacent_cosine_mean": 0.577,
+        "adacode_cr": 1.367,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 14,
+        "exp_entropy_bits": 2.985,
+        "zero_ratio": 0.00013,
+        "adjacent_cosine_mean": 0.563,
+        "adacode_cr": 1.365,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 15,
+        "exp_entropy_bits": 2.969,
+        "zero_ratio": 0.000117,
+        "adjacent_cosine_mean": 0.607,
+        "adacode_cr": 1.37,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 16,
+        "exp_entropy_bits": 2.993,
+        "zero_ratio": 0.00012,
+        "adjacent_cosine_mean": 0.596,
+        "adacode_cr": 1.369,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 17,
+        "exp_entropy_bits": 2.962,
+        "zero_ratio": 0.000145,
+        "adjacent_cosine_mean": 0.609,
+        "adacode_cr": 1.373,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 18,
+        "exp_entropy_bits": 2.948,
+        "zero_ratio": 0.000133,
+        "adjacent_cosine_mean": 0.599,
+        "adacode_cr": 1.375,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 19,
+        "exp_entropy_bits": 2.942,
+        "zero_ratio": 0.000122,
+        "adjacent_cosine_mean": 0.594,
+        "adacode_cr": 1.376,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 20,
+        "exp_entropy_bits": 2.963,
+        "zero_ratio": 0.000117,
+        "adjacent_cosine_mean": 0.588,
+        "adacode_cr": 1.369,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 21,
+        "exp_entropy_bits": 2.965,
+        "zero_ratio": 9.5e-05,
+        "adjacent_cosine_mean": 0.597,
+        "adacode_cr": 1.368,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 22,
+        "exp_entropy_bits": 2.952,
+        "zero_ratio": 9.7e-05,
+        "adjacent_cosine_mean": 0.601,
+        "adacode_cr": 1.368,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 23,
+        "exp_entropy_bits": 2.917,
+        "zero_ratio": 9.3e-05,
+        "adjacent_cosine_mean": 0.591,
+        "adacode_cr": 1.372,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 24,
+        "exp_entropy_bits": 2.932,
+        "zero_ratio": 8.5e-05,
+        "adjacent_cosine_mean": 0.62,
+        "adacode_cr": 1.372,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 25,
+        "exp_entropy_bits": 2.941,
+        "zero_ratio": 8.5e-05,
+        "adjacent_cosine_mean": 0.624,
+        "adacode_cr": 1.371,
+        "mean_nbits": 3.167
+      },
+      {
+        "layer": 26,
+        "exp_entropy_bits": 2.94,
+        "zero_ratio": 0.000123,
+        "adjacent_cosine_mean": 0.637,
+        "adacode_cr": 1.377,
+        "mean_nbits": 3.25
+      },
+      {
+        "layer": 27,
+        "exp_entropy_bits": 2.896,
+        "zero_ratio": 0.000135,
+        "adjacent_cosine_mean": 0.769,
+        "adacode_cr": 1.376,
+        "mean_nbits": 3.167
+      }
+    ]
+  },
+  "experiments": [
+    {
+      "label": "Qwen3-1.7B",
+      "arch": "qwen3",
+      "model_id": "Qwen/Qwen3-1.7B",
+      "source_json": "results/exp_qwen3_1p7b.json",
+      "param_count": 1720574976,
+      "num_layers": 28,
+      "hidden_size": 2048,
+      "intermediate_size": 6144,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "peak_vram_gib": 7.77821159362793,
+      "loss_start": 4.521543502807617,
+      "loss_end": 3.9153411388397217,
+      "forward_hook_summary": {
+        "n_combinations": 448,
+        "raw_sample_bytes": 29360128,
+        "adacode_topk": {
+          "compressed_bytes": 21015951,
+          "compression_ratio": 1.3970401815268794,
+          "compressed_over_raw_pct": 71.57990251268659,
+          "bit_exact_passed": 448,
+          "raw_fallback_count": 0
+        },
+        "contiguous_opt": {
+          "compressed_bytes": 21015951,
+          "compression_ratio": 1.3970401815268794,
+          "compressed_over_raw_pct": 71.57990251268659,
+          "bit_exact_passed": 448,
+          "raw_fallback_count": 0
+        },
+        "zero_aware": {
+          "compressed_bytes": 21015951,
+          "compression_ratio": 1.3970401815268794,
+          "compressed_over_raw_pct": 71.57990251268659,
+          "bit_exact_passed": 448,
+          "raw_fallback_count": 0
+        }
+      },
+      "saved_tensors_summary": {
+        "logical_saved_count": 9272,
+        "logical_saved_bytes": 23255160096,
+        "skipped_param_count": 2480,
+        "skipped_param_bytes": 27529199616,
+        "unique_activation_count": 5680,
+        "unique_activation_bytes": 15495288096,
+        "unique_storage_bytes": 15495288096,
+        "dedup_ratio": 1.5007891400227116,
+        "offloaded_cpu_bytes": 23255160096,
+        "reloaded_gpu_bytes": 23255160096,
+        "dtype_unique_bytes": {
+          "int64": 65536,
+          "float32": 5830492192,
+          "bfloat16": 9664724992,
+          "uint64": 5376
+        },
+        "total_unique_bf16_bytes": 9664724992,
+        "bf16_share_of_unique_activation": 0.6237202517386483,
+        "multi_codec_byte_weighted_cr": {
+          "adacode_topk": 1.3489186300554319,
+          "contiguous_opt": 1.3489186300554319,
+          "zero_aware": 1.3489186300554319,
+          "huffman_exp": 1.4190619845964108,
+          "bitplane": 1.192797189152843,
+          "ideal_entropy_bound": 1.439212229938667
+        }
+      },
+      "saved_categories": [
+        {
+          "op_category": "attn_core",
+          "logical_bytes_all_dtypes": 1475351808,
+          "unique_bytes_all_dtypes": 1417680128,
+          "unique_bf16_bytes": 1410334720,
+          "exp_entropy_bits": 3.369544917965924,
+          "zero_ratio": 0.0001320183055551522,
+          "range7_coverage": 0.8399886957331661,
+          "ideal_entropy_cr": 1.4072682869405901,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49422,
+              "compressed_over_raw": 0.754119873046875,
+              "compression_ratio": 1.3260491279187407,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 118,
+              "outlier_ratio": 0.00372314453125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49422,
+              "compressed_over_raw": 0.754119873046875,
+              "compression_ratio": 1.3260491279187407,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 118,
+              "outlier_ratio": 0.00372314453125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49422,
+              "compressed_over_raw": 0.754119873046875,
+              "compression_ratio": 1.3260491279187407,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 118,
+              "outlier_ratio": 0.00372314453125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24729,
+              "compression_ratio": 1.3250839095798455,
+              "compressed_over_raw": 0.754669189453125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 4,
+                "base_exp": 118,
+                "zero_aware": false,
+                "num_exceptions": 69,
+                "outlier_ratio": 0.00421142578125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24729,
+              "compression_ratio": 1.3250839095798455,
+              "compressed_over_raw": 0.754669189453125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 4,
+                "base_exp": 118,
+                "zero_aware": false,
+                "num_exceptions": 69,
+                "outlier_ratio": 0.00421142578125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24729,
+              "compression_ratio": 1.3250839095798455,
+              "compressed_over_raw": 0.754669189453125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 4,
+                "base_exp": 118,
+                "zero_aware": false,
+                "num_exceptions": 69,
+                "outlier_ratio": 0.00421142578125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23451,
+              "compression_ratio": 1.3972964905547738,
+              "compressed_over_raw": 0.715667724609375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 23
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27004,
+              "compression_ratio": 1.2134498592801066,
+              "compressed_over_raw": 0.8240966796875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 662,
+                  "3": 252,
+                  "4": 3182
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "attn_qkv_proj",
+          "logical_bytes_all_dtypes": 1409286144,
+          "unique_bytes_all_dtypes": 469762048,
+          "unique_bf16_bytes": 469762048,
+          "exp_entropy_bits": 3.5332962221054136,
+          "zero_ratio": 0.0007604914052145821,
+          "range7_coverage": 0.7886983667101178,
+          "ideal_entropy_cr": 1.3872877009205253,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49502,
+              "compressed_over_raw": 0.755340576171875,
+              "compression_ratio": 1.3239061048038463,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 119,
+              "outlier_ratio": 0.00616455078125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49502,
+              "compressed_over_raw": 0.755340576171875,
+              "compression_ratio": 1.3239061048038463,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 119,
+              "outlier_ratio": 0.00616455078125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49502,
+              "compressed_over_raw": 0.755340576171875,
+              "compression_ratio": 1.3239061048038463,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 119,
+              "outlier_ratio": 0.00616455078125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24758,
+              "compression_ratio": 1.3235317877049841,
+              "compressed_over_raw": 0.75555419921875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 4,
+                "base_exp": 119,
+                "zero_aware": false,
+                "num_exceptions": 98,
+                "outlier_ratio": 0.0059814453125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24758,
+              "compression_ratio": 1.3235317877049841,
+              "compressed_over_raw": 0.75555419921875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 4,
+                "base_exp": 118,
+                "zero_aware": false,
+                "num_exceptions": 98,
+                "outlier_ratio": 0.0059814453125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24758,
+              "compression_ratio": 1.3235317877049841,
+              "compressed_over_raw": 0.75555419921875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 4,
+                "base_exp": 118,
+                "zero_aware": false,
+                "num_exceptions": 98,
+                "outlier_ratio": 0.0059814453125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23536,
+              "compression_ratio": 1.3922501699524132,
+              "compressed_over_raw": 0.71826171875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 23
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27164,
+              "compression_ratio": 1.2063024591370932,
+              "compressed_over_raw": 0.8289794921875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 649,
+                  "3": 245,
+                  "4": 3202
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "embed_lm_head",
+          "logical_bytes_all_dtypes": 16809984,
+          "unique_bytes_all_dtypes": 16809984,
+          "unique_bf16_bytes": 16777216,
+          "exp_entropy_bits": 2.752132341482663,
+          "zero_ratio": 0.0007662773132324219,
+          "range7_coverage": 0.9508625268936157,
+          "ideal_entropy_cr": 1.4880769220325354,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46819,
+              "compressed_over_raw": 0.7144012451171875,
+              "compression_ratio": 1.3997735961895812,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.049285888671875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46819,
+              "compressed_over_raw": 0.7144012451171875,
+              "compression_ratio": 1.3997735961895812,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.049285888671875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46819,
+              "compressed_over_raw": 0.7144012451171875,
+              "compression_ratio": 1.3997735961895812,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.049285888671875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23404,
+              "compression_ratio": 1.4001025465732353,
+              "compressed_over_raw": 0.7142333984375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 792,
+                "outlier_ratio": 0.04833984375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23404,
+              "compression_ratio": 1.4001025465732353,
+              "compressed_over_raw": 0.7142333984375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 792,
+                "outlier_ratio": 0.04833984375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23404,
+              "compression_ratio": 1.4001025465732353,
+              "compressed_over_raw": 0.7142333984375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 792,
+                "outlier_ratio": 0.04833984375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22155,
+              "compression_ratio": 1.4790340780862108,
+              "compressed_over_raw": 0.676116943359375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 20
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26844,
+              "compression_ratio": 1.2206824616301595,
+              "compressed_over_raw": 0.8192138671875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 1,
+                  "1": 4,
+                  "2": 686,
+                  "3": 243,
+                  "4": 3162
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "loss_logits",
+          "logical_bytes_all_dtypes": 4978671648,
+          "unique_bytes_all_dtypes": 2489352224,
+          "unique_bf16_bytes": 0,
+          "exp_entropy_bits": null,
+          "zero_ratio": null,
+          "range7_coverage": null,
+          "ideal_entropy_cr": null,
+          "adacode": {},
+          "multi_codec": {}
+        },
+        {
+          "op_category": "mlp_act_fn",
+          "logical_bytes_all_dtypes": 1409286144,
+          "unique_bytes_all_dtypes": 1409286144,
+          "unique_bf16_bytes": 1409286144,
+          "exp_entropy_bits": 2.8034152223000905,
+          "zero_ratio": 0.0,
+          "range7_coverage": 0.9553869352454231,
+          "ideal_entropy_cr": 1.4810131491542853,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46528,
+              "compressed_over_raw": 0.7099609375,
+              "compression_ratio": 1.4085281980742779,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.0404052734375,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46528,
+              "compressed_over_raw": 0.7099609375,
+              "compression_ratio": 1.4085281980742779,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.0404052734375,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46528,
+              "compressed_over_raw": 0.7099609375,
+              "compression_ratio": 1.4085281980742779,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.0404052734375,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23299,
+              "compression_ratio": 1.4064122923730633,
+              "compressed_over_raw": 0.711029052734375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 687,
+                "outlier_ratio": 0.04193115234375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23299,
+              "compression_ratio": 1.4064122923730633,
+              "compressed_over_raw": 0.711029052734375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 687,
+                "outlier_ratio": 0.04193115234375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23299,
+              "compression_ratio": 1.4064122923730633,
+              "compressed_over_raw": 0.711029052734375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 687,
+                "outlier_ratio": 0.04193115234375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22193,
+              "compression_ratio": 1.4765015996034785,
+              "compressed_over_raw": 0.677276611328125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 20
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26260,
+              "compression_ratio": 1.2478293983244477,
+              "compressed_over_raw": 0.8013916015625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 751,
+                  "3": 256,
+                  "4": 3089
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "mlp_down",
+          "logical_bytes_all_dtypes": 1409286144,
+          "unique_bytes_all_dtypes": 1409286144,
+          "unique_bf16_bytes": 1409286144,
+          "exp_entropy_bits": 3.4439906417416783,
+          "zero_ratio": 4.257474626813616e-09,
+          "range7_coverage": 0.832500525883266,
+          "ideal_entropy_cr": 1.3981136913587109,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49876,
+              "compressed_over_raw": 0.76104736328125,
+              "compression_ratio": 1.313978667094394,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.017578125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49876,
+              "compressed_over_raw": 0.76104736328125,
+              "compression_ratio": 1.313978667094394,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.017578125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49876,
+              "compressed_over_raw": 0.76104736328125,
+              "compression_ratio": 1.313978667094394,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.017578125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24955,
+              "compression_ratio": 1.3130835503907032,
+              "compressed_over_raw": 0.761566162109375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 295,
+                "outlier_ratio": 0.01800537109375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24955,
+              "compression_ratio": 1.3130835503907032,
+              "compressed_over_raw": 0.761566162109375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 295,
+                "outlier_ratio": 0.01800537109375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24955,
+              "compression_ratio": 1.3130835503907032,
+              "compressed_over_raw": 0.761566162109375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 295,
+                "outlier_ratio": 0.01800537109375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23763,
+              "compression_ratio": 1.3789504692168497,
+              "compressed_over_raw": 0.725189208984375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 35
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 28276,
+              "compression_ratio": 1.1588626396944406,
+              "compressed_over_raw": 0.8629150390625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 16,
+                  "1": 46,
+                  "2": 453,
+                  "3": 240,
+                  "4": 3341
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "mlp_gate_mul",
+          "logical_bytes_all_dtypes": 2818572288,
+          "unique_bytes_all_dtypes": 2818572288,
+          "unique_bf16_bytes": 2818572288,
+          "exp_entropy_bits": 3.1504364363424653,
+          "zero_ratio": 2.128737313406808e-09,
+          "range7_coverage": 0.8925664914505822,
+          "ideal_entropy_cr": 1.4349214123898701,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49529,
+              "compressed_over_raw": 0.7557525634765625,
+              "compression_ratio": 1.3231843970199277,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.006988525390625,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49529,
+              "compressed_over_raw": 0.7557525634765625,
+              "compression_ratio": 1.3231843970199277,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.006988525390625,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49529,
+              "compressed_over_raw": 0.7557525634765625,
+              "compression_ratio": 1.3231843970199277,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.006988525390625,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24781,
+              "compression_ratio": 1.322303377587668,
+              "compressed_over_raw": 0.756256103515625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 121,
+                "outlier_ratio": 0.00738525390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24781,
+              "compression_ratio": 1.322303377587668,
+              "compressed_over_raw": 0.756256103515625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 121,
+                "outlier_ratio": 0.00738525390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24781,
+              "compression_ratio": 1.322303377587668,
+              "compressed_over_raw": 0.756256103515625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 121,
+                "outlier_ratio": 0.00738525390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23581,
+              "compression_ratio": 1.3895933166532377,
+              "compressed_over_raw": 0.719635009765625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 32
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 28260,
+              "compression_ratio": 1.159518754423213,
+              "compressed_over_raw": 0.8624267578125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 501,
+                  "3": 256,
+                  "4": 3339
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "mlp_gate_up",
+          "logical_bytes_all_dtypes": 939524096,
+          "unique_bytes_all_dtypes": 469762048,
+          "unique_bf16_bytes": 469762048,
+          "exp_entropy_bits": 2.906462920613766,
+          "zero_ratio": 0.0005259088107517787,
+          "range7_coverage": 0.9351457698004586,
+          "ideal_entropy_cr": 1.467020070252033,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46957,
+              "compressed_over_raw": 0.7165069580078125,
+              "compression_ratio": 1.3956598590199545,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.053497314453125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46957,
+              "compressed_over_raw": 0.7165069580078125,
+              "compression_ratio": 1.3956598590199545,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.053497314453125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46957,
+              "compressed_over_raw": 0.7165069580078125,
+              "compression_ratio": 1.3956598590199545,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.053497314453125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23495,
+              "compression_ratio": 1.394679719089168,
+              "compressed_over_raw": 0.717010498046875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 883,
+                "outlier_ratio": 0.05389404296875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23495,
+              "compression_ratio": 1.394679719089168,
+              "compressed_over_raw": 0.717010498046875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 883,
+                "outlier_ratio": 0.05389404296875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23495,
+              "compression_ratio": 1.394679719089168,
+              "compressed_over_raw": 0.717010498046875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 883,
+                "outlier_ratio": 0.05389404296875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22412,
+              "compression_ratio": 1.462073888988042,
+              "compressed_over_raw": 0.6839599609375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 22
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27236,
+              "compression_ratio": 1.2031135262153032,
+              "compressed_over_raw": 0.8311767578125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 1,
+                  "1": 4,
+                  "2": 632,
+                  "3": 248,
+                  "4": 3211
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "norm",
+          "logical_bytes_all_dtypes": 8328609792,
+          "unique_bytes_all_dtypes": 4994777088,
+          "unique_bf16_bytes": 1660944384,
+          "exp_entropy_bits": 2.7810582764068594,
+          "zero_ratio": 0.0003715705389928336,
+          "range7_coverage": 0.9504967410155017,
+          "ideal_entropy_cr": 1.4840843625726623,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46912,
+              "compressed_over_raw": 0.7158203125,
+              "compression_ratio": 1.3969986357435198,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.0521240234375,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46912,
+              "compressed_over_raw": 0.7158203125,
+              "compression_ratio": 1.3969986357435198,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.0521240234375,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46912,
+              "compressed_over_raw": 0.7158203125,
+              "compression_ratio": 1.3969986357435198,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.0521240234375,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23474,
+              "compression_ratio": 1.3959274090483087,
+              "compressed_over_raw": 0.71636962890625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 862,
+                "outlier_ratio": 0.0526123046875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23474,
+              "compression_ratio": 1.3959274090483087,
+              "compressed_over_raw": 0.71636962890625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 862,
+                "outlier_ratio": 0.0526123046875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23474,
+              "compression_ratio": 1.3959274090483087,
+              "compressed_over_raw": 0.71636962890625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 862,
+                "outlier_ratio": 0.0526123046875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22223,
+              "compression_ratio": 1.4745083922062727,
+              "compressed_over_raw": 0.678192138671875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 20
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27036,
+              "compression_ratio": 1.2120136114809883,
+              "compressed_over_raw": 0.8250732421875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 24,
+                  "1": 86,
+                  "2": 572,
+                  "3": 228,
+                  "4": 3186
+                }
+              }
+            }
+          }
+        }
+      ],
+      "offload_policies": [
+        {
+          "policy": "all_saved_bf16",
+          "description": "PyTorch save_on_cpu: offload all unique autograd-saved BF16 activation storages",
+          "categories": [
+            "attn_core",
+            "attn_qkv_proj",
+            "embed_lm_head",
+            "mlp_act_fn",
+            "mlp_down",
+            "mlp_gate_mul",
+            "mlp_gate_up",
+            "norm"
+          ],
+          "unique_bf16_bytes": 9664724992,
+          "share_of_saved_bf16": 1.0,
+          "adacode_topk_cr": 1.3499882629113753,
+          "contiguous_opt_cr": 1.3499882629113753,
+          "zero_aware_cr": 1.3499882629113753,
+          "best_selector_cr": 1.3499882629113753
+        },
+        {
+          "policy": "layer_boundary_only",
+          "description": "DeepSpeed cpu_checkpointing: offload only layer boundary inputs (resid_pre); recompute intra-layer",
+          "categories": [
+            "resid_pre"
+          ],
+          "unique_bf16_bytes": 469762048,
+          "share_of_saved_bf16": 0.04860583704025171,
+          "adacode_topk_cr": 1.406770253570191,
+          "contiguous_opt_cr": 1.406770253570191,
+          "zero_aware_cr": 1.406770253570191,
+          "best_selector_cr": 1.406770253570191
+        },
+        {
+          "policy": "megatron_fine_grained",
+          "description": "Megatron-Core fine-grained offload: transformer submodule activations (norm/attn/mlp/moe/ssm)",
+          "categories": [
+            "attn_core",
+            "attn_qkv_proj",
+            "mlp_act_fn",
+            "mlp_down",
+            "mlp_gate_mul",
+            "mlp_gate_up",
+            "norm"
+          ],
+          "unique_bf16_bytes": 9647947776,
+          "share_of_saved_bf16": 0.9982640772485625,
+          "adacode_topk_cr": 1.3499047734408975,
+          "contiguous_opt_cr": 1.3499047734408975,
+          "zero_aware_cr": 1.3499047734408975,
+          "best_selector_cr": 1.3499047734408975
+        },
+        {
+          "policy": "selective_recompute_heavy_offload",
+          "description": "Hybrid SAC + offload: recompute cheap norms/elementwise/core_attn, offload heavy GEMM/MoE/SSM inputs",
+          "categories": [
+            "attn_qkv_proj",
+            "mlp_down",
+            "mlp_gate_mul",
+            "mlp_gate_up"
+          ],
+          "unique_bf16_bytes": 5167382528,
+          "share_of_saved_bf16": 0.5346642074427688,
+          "adacode_topk_cr": 1.326979113170281,
+          "contiguous_opt_cr": 1.326979113170281,
+          "zero_aware_cr": 1.326979113170281,
+          "best_selector_cr": 1.326979113170281
+        }
+      ],
+      "drift_analysis": {
+        "categories_tracked": [
+          "mlp_gate_mul",
+          "norm",
+          "attn_core",
+          "mlp_act_fn",
+          "mlp_down",
+          "attn_qkv_proj",
+          "mlp_gate_up",
+          "embed_lm_head"
+        ],
+        "steps": [
+          {
+            "step": 0,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.3527220186800144,
+            "online_adjuster_cr": 1.3527220186800144,
+            "per_step_oracle_cr": 1.3527220186800144,
+            "mean_kl_vs_step0_bits": 3.749612378539222e-17,
+            "online_updates": 8,
+            "online_spikes": 0
+          },
+          {
+            "step": 1,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.353518246969165,
+            "online_adjuster_cr": 1.353518246969165,
+            "per_step_oracle_cr": 1.3536021150033046,
+            "mean_kl_vs_step0_bits": 0.00018914839952858267,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 2,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.3512438016102928,
+            "online_adjuster_cr": 1.3512438016102928,
+            "per_step_oracle_cr": 1.351397051242396,
+            "mean_kl_vs_step0_bits": 0.0005568019000370427,
+            "online_updates": 2,
+            "online_spikes": 0
+          },
+          {
+            "step": 3,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.3532806773011203,
+            "online_adjuster_cr": 1.3533225953000454,
+            "per_step_oracle_cr": 1.3533505420753742,
+            "mean_kl_vs_step0_bits": 6.20312434326371e-05,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 4,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.3526522187822498,
+            "online_adjuster_cr": 1.352638259667083,
+            "per_step_oracle_cr": 1.3528197506399142,
+            "mean_kl_vs_step0_bits": 0.0003390943151361892,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 5,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.3532247906751051,
+            "online_adjuster_cr": 1.3534483648792375,
+            "per_step_oracle_cr": 1.3534763168492683,
+            "mean_kl_vs_step0_bits": 0.0003597333514748491,
+            "online_updates": 1,
+            "online_spikes": 0
+          },
+          {
+            "step": 6,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.3524009987824759,
+            "online_adjuster_cr": 1.3524707727549452,
+            "per_step_oracle_cr": 1.3524707727549452,
+            "mean_kl_vs_step0_bits": 0.0006882714023766371,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 7,
+            "raw_sample_bytes": 131072,
+            "frozen_step0_cr": 1.352484728413406,
+            "online_adjuster_cr": 1.3525405539274364,
+            "per_step_oracle_cr": 1.3525405539274364,
+            "mean_kl_vs_step0_bits": 7.537919823075214e-05,
+            "online_updates": 0,
+            "online_spikes": 0
+          }
+        ],
+        "final_frozen_cr": 1.352484728413406,
+        "final_online_cr": 1.3525405539274364,
+        "final_oracle_cr": 1.3525405539274364,
+        "total_online_updates": 11
+      }
+    },
+    {
+      "label": "OPT-1.3B",
+      "arch": "opt",
+      "model_id": "facebook/opt-1.3b",
+      "source_json": "results/exp_opt_1p3b.json",
+      "param_count": 1315758080,
+      "num_layers": 24,
+      "hidden_size": 2048,
+      "intermediate_size": 8192,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "peak_vram_gib": 5.396466255187988,
+      "loss_start": 4.612525939941406,
+      "loss_end": 3.74870228767395,
+      "forward_hook_summary": {
+        "n_combinations": 288,
+        "raw_sample_bytes": 18874368,
+        "adacode_topk": {
+          "compressed_bytes": 13763797,
+          "compression_ratio": 1.3713053164036058,
+          "compressed_over_raw_pct": 72.92322052849663,
+          "bit_exact_passed": 288,
+          "raw_fallback_count": 24
+        },
+        "contiguous_opt": {
+          "compressed_bytes": 13108247,
+          "compression_ratio": 1.4398849823321151,
+          "compressed_over_raw_pct": 69.44999165005154,
+          "bit_exact_passed": 288,
+          "raw_fallback_count": 0
+        },
+        "zero_aware": {
+          "compressed_bytes": 13108247,
+          "compression_ratio": 1.4398849823321151,
+          "compressed_over_raw_pct": 69.44999165005154,
+          "bit_exact_passed": 288,
+          "raw_fallback_count": 0
+        }
+      },
+      "saved_tensors_summary": {
+        "logical_saved_count": 4304,
+        "logical_saved_bytes": 9748222496,
+        "skipped_param_count": 1944,
+        "skipped_param_bytes": 20977876992,
+        "unique_activation_count": 3528,
+        "unique_activation_bytes": 6105993760,
+        "unique_storage_bytes": 6105993760,
+        "dedup_ratio": 1.5965005663549843,
+        "offloaded_cpu_bytes": 9748222496,
+        "reloaded_gpu_bytes": 9748222496,
+        "dtype_unique_bytes": {
+          "int64": 98304,
+          "bfloat16": 4865392640,
+          "float32": 837845024,
+          "uint64": 4608,
+          "bool": 402653184
+        },
+        "total_unique_bf16_bytes": 4865392640,
+        "bf16_share_of_unique_activation": 0.7968224061860162,
+        "multi_codec_byte_weighted_cr": {
+          "adacode_topk": 1.2142944674817489,
+          "contiguous_opt": 1.4559251372276303,
+          "zero_aware": 1.4559251372276303,
+          "huffman_exp": 1.5147839651654778,
+          "bitplane": 1.3783644222679934,
+          "ideal_entropy_bound": 1.5543756913468525
+        }
+      },
+      "saved_categories": [
+        {
+          "op_category": "attn_core",
+          "logical_bytes_all_dtypes": 1623200256,
+          "unique_bytes_all_dtypes": 1623200256,
+          "unique_bf16_bytes": 1610612736,
+          "exp_entropy_bits": 3.538977315646493,
+          "zero_ratio": 1.7384688059488933e-08,
+          "range7_coverage": 0.7651876819630464,
+          "ideal_entropy_cr": 1.3866046844813968,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49401,
+              "compressed_over_raw": 0.7537994384765625,
+              "compression_ratio": 1.3266128216028015,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.003082275390625,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49401,
+              "compressed_over_raw": 0.7537994384765625,
+              "compression_ratio": 1.3266128216028015,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.003082275390625,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49401,
+              "compressed_over_raw": 0.7537994384765625,
+              "compression_ratio": 1.3266128216028015,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 116,
+              "outlier_ratio": 0.003082275390625,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24713,
+              "compression_ratio": 1.3259418120017805,
+              "compressed_over_raw": 0.754180908203125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 53,
+                "outlier_ratio": 0.00323486328125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24713,
+              "compression_ratio": 1.3259418120017805,
+              "compressed_over_raw": 0.754180908203125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 53,
+                "outlier_ratio": 0.00323486328125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24713,
+              "compression_ratio": 1.3259418120017805,
+              "compressed_over_raw": 0.754180908203125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 4,
+                "base_exp": 116,
+                "zero_aware": false,
+                "num_exceptions": 53,
+                "outlier_ratio": 0.00323486328125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23691,
+              "compression_ratio": 1.3831412772782914,
+              "compressed_over_raw": 0.722991943359375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 24
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 28060,
+              "compression_ratio": 1.1677833214540272,
+              "compressed_over_raw": 0.8563232421875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 526,
+                  "3": 256,
+                  "4": 3314
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "attn_qkv_proj",
+          "logical_bytes_all_dtypes": 1207959552,
+          "unique_bytes_all_dtypes": 402653184,
+          "unique_bf16_bytes": 402653184,
+          "exp_entropy_bits": 2.8194228684708893,
+          "zero_ratio": 0.0,
+          "range7_coverage": 0.9525955766439438,
+          "ideal_entropy_cr": 1.4788219477608127,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46746,
+              "compressed_over_raw": 0.713287353515625,
+              "compression_ratio": 1.4019595259487443,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.04705810546875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46746,
+              "compressed_over_raw": 0.713287353515625,
+              "compression_ratio": 1.4019595259487443,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.04705810546875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46746,
+              "compressed_over_raw": 0.713287353515625,
+              "compression_ratio": 1.4019595259487443,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.04705810546875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23376,
+              "compression_ratio": 1.4017796030116358,
+              "compressed_over_raw": 0.71337890625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 764,
+                "outlier_ratio": 0.046630859375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23376,
+              "compression_ratio": 1.4017796030116358,
+              "compressed_over_raw": 0.71337890625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 764,
+                "outlier_ratio": 0.046630859375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23376,
+              "compression_ratio": 1.4017796030116358,
+              "compressed_over_raw": 0.71337890625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 764,
+                "outlier_ratio": 0.046630859375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22162,
+              "compression_ratio": 1.4785669163432904,
+              "compressed_over_raw": 0.67633056640625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 20
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26732,
+              "compression_ratio": 1.225796797845279,
+              "compressed_over_raw": 0.8157958984375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 58,
+                  "1": 199,
+                  "2": 493,
+                  "3": 198,
+                  "4": 3148
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "embed_lm_head",
+          "logical_bytes_all_dtypes": 16842752,
+          "unique_bytes_all_dtypes": 16842752,
+          "unique_bf16_bytes": 16777216,
+          "exp_entropy_bits": 2.619988153034204,
+          "zero_ratio": 0.0,
+          "range7_coverage": 0.9671350717544556,
+          "ideal_entropy_cr": 1.5065930177547977,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46269,
+              "compressed_over_raw": 0.7060089111328125,
+              "compression_ratio": 1.4164127169379066,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.032501220703125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46269,
+              "compressed_over_raw": 0.7060089111328125,
+              "compression_ratio": 1.4164127169379066,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.032501220703125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46269,
+              "compressed_over_raw": 0.7060089111328125,
+              "compression_ratio": 1.4164127169379066,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.032501220703125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23141,
+              "compression_ratio": 1.4160148653904325,
+              "compressed_over_raw": 0.706207275390625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 529,
+                "outlier_ratio": 0.03228759765625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23141,
+              "compression_ratio": 1.4160148653904325,
+              "compressed_over_raw": 0.706207275390625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 529,
+                "outlier_ratio": 0.03228759765625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23141,
+              "compression_ratio": 1.4160148653904325,
+              "compressed_over_raw": 0.706207275390625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 529,
+                "outlier_ratio": 0.03228759765625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22201,
+              "compression_ratio": 1.4759695509211297,
+              "compressed_over_raw": 0.677520751953125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 19
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26620,
+              "compression_ratio": 1.2309541697971451,
+              "compressed_over_raw": 0.8123779296875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 28,
+                  "1": 103,
+                  "2": 603,
+                  "3": 228,
+                  "4": 3134
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "layer_residual_other",
+          "logical_bytes_all_dtypes": 402653184,
+          "unique_bytes_all_dtypes": 402653184,
+          "unique_bf16_bytes": 0,
+          "exp_entropy_bits": null,
+          "zero_ratio": null,
+          "range7_coverage": null,
+          "ideal_entropy_cr": null,
+          "adacode": {},
+          "multi_codec": {}
+        },
+        {
+          "op_category": "loss_logits",
+          "logical_bytes_all_dtypes": 1647345696,
+          "unique_bytes_all_dtypes": 823689248,
+          "unique_bf16_bytes": 0,
+          "exp_entropy_bits": null,
+          "zero_ratio": null,
+          "range7_coverage": null,
+          "ideal_entropy_cr": null,
+          "adacode": {},
+          "multi_codec": {}
+        },
+        {
+          "op_category": "mlp_act_fn",
+          "logical_bytes_all_dtypes": 1610612736,
+          "unique_bytes_all_dtypes": 1610612736,
+          "unique_bf16_bytes": 1610612736,
+          "exp_entropy_bits": 0.33282934676875015,
+          "zero_ratio": 0.9631915725767612,
+          "range7_coverage": 0.9631915725767612,
+          "ideal_entropy_cr": 1.9201161255275645,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 65556,
+              "compressed_over_raw": 1.00030517578125,
+              "compression_ratio": 0.9996949173225944,
+              "raw_fallback": true,
+              "nbits": 0,
+              "base_exp": 0,
+              "outlier_ratio": 0.0,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 38494,
+              "compressed_over_raw": 0.587371826171875,
+              "compression_ratio": 1.7024990907673923,
+              "raw_fallback": false,
+              "nbits": 1,
+              "base_exp": 0,
+              "outlier_ratio": 0.04522705078125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 38494,
+              "compressed_over_raw": 0.587371826171875,
+              "compression_ratio": 1.7024990907673923,
+              "raw_fallback": false,
+              "nbits": 1,
+              "base_exp": 0,
+              "outlier_ratio": 0.04522705078125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 32788,
+              "compression_ratio": 0.9993900207392948,
+              "compressed_over_raw": 1.0006103515625,
+              "raw_fallback": true,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 0,
+                "base_exp": 0,
+                "zero_aware": false,
+                "num_exceptions": 0
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 19259,
+              "compression_ratio": 1.7014382885923465,
+              "compressed_over_raw": 0.587738037109375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 1,
+                "base_exp": 0,
+                "zero_aware": false,
+                "num_exceptions": 743,
+                "outlier_ratio": 0.04534912109375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 19259,
+              "compression_ratio": 1.7014382885923465,
+              "compressed_over_raw": 0.587738037109375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 1,
+                "base_exp": 0,
+                "zero_aware": false,
+                "num_exceptions": 743,
+                "outlier_ratio": 0.04534912109375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 18769,
+              "compression_ratio": 1.7458575310352176,
+              "compressed_over_raw": 0.572784423828125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 18
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 16244,
+              "compression_ratio": 2.0172371337109087,
+              "compressed_over_raw": 0.4957275390625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 1121,
+                  "1": 0,
+                  "2": 1138,
+                  "3": 0,
+                  "4": 1837
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "mlp_gate_up",
+          "logical_bytes_all_dtypes": 402653184,
+          "unique_bytes_all_dtypes": 402653184,
+          "unique_bf16_bytes": 402653184,
+          "exp_entropy_bits": 2.7733672337431483,
+          "zero_ratio": 4.967053731282552e-09,
+          "range7_coverage": 0.9565378079811732,
+          "ideal_entropy_cr": 1.485143841554623,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46643,
+              "compressed_over_raw": 0.7117156982421875,
+              "compression_ratio": 1.4050554209634887,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.043914794921875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46643,
+              "compressed_over_raw": 0.7117156982421875,
+              "compression_ratio": 1.4050554209634887,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.043914794921875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46643,
+              "compressed_over_raw": 0.7117156982421875,
+              "compression_ratio": 1.4050554209634887,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.043914794921875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23307,
+              "compression_ratio": 1.4059295490625134,
+              "compressed_over_raw": 0.711273193359375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 695,
+                "outlier_ratio": 0.04241943359375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23307,
+              "compression_ratio": 1.4059295490625134,
+              "compressed_over_raw": 0.711273193359375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 695,
+                "outlier_ratio": 0.04241943359375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23307,
+              "compression_ratio": 1.4059295490625134,
+              "compressed_over_raw": 0.711273193359375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 695,
+                "outlier_ratio": 0.04241943359375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22148,
+              "compression_ratio": 1.4795015351273253,
+              "compressed_over_raw": 0.6759033203125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 21
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26676,
+              "compression_ratio": 1.2283700704753335,
+              "compressed_over_raw": 0.8140869140625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 45,
+                  "1": 157,
+                  "2": 542,
+                  "3": 211,
+                  "4": 3141
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "norm",
+          "logical_bytes_all_dtypes": 823689216,
+          "unique_bytes_all_dtypes": 823689216,
+          "unique_bf16_bytes": 822083584,
+          "exp_entropy_bits": 3.1955289757410603,
+          "zero_ratio": 0.0004247499971973653,
+          "range7_coverage": 0.8865887680832221,
+          "ideal_entropy_cr": 1.4291419400252965,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 47478,
+              "compressed_over_raw": 0.724456787109375,
+              "compression_ratio": 1.3803445806478791,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.06939697265625,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 47478,
+              "compressed_over_raw": 0.724456787109375,
+              "compression_ratio": 1.3803445806478791,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.06939697265625,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 47478,
+              "compressed_over_raw": 0.724456787109375,
+              "compression_ratio": 1.3803445806478791,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.06939697265625,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23716,
+              "compression_ratio": 1.381683251813122,
+              "compressed_over_raw": 0.7237548828125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 1104,
+                "outlier_ratio": 0.0673828125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23716,
+              "compression_ratio": 1.381683251813122,
+              "compressed_over_raw": 0.7237548828125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 1104,
+                "outlier_ratio": 0.0673828125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23716,
+              "compression_ratio": 1.381683251813122,
+              "compressed_over_raw": 0.7237548828125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 1104,
+                "outlier_ratio": 0.0673828125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22684,
+              "compression_ratio": 1.4445424087462528,
+              "compressed_over_raw": 0.6922607421875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 20
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27196,
+              "compression_ratio": 1.2048830710398588,
+              "compressed_over_raw": 0.8299560546875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 639,
+                  "3": 251,
+                  "4": 3206
+                }
+              }
+            }
+          }
+        }
+      ],
+      "offload_policies": [
+        {
+          "policy": "all_saved_bf16",
+          "description": "PyTorch save_on_cpu: offload all unique autograd-saved BF16 activation storages",
+          "categories": [
+            "attn_core",
+            "attn_qkv_proj",
+            "embed_lm_head",
+            "mlp_act_fn",
+            "mlp_gate_up",
+            "norm"
+          ],
+          "unique_bf16_bytes": 4865392640,
+          "share_of_saved_bf16": 1.0,
+          "adacode_topk_cr": 1.2144129492465094,
+          "contiguous_opt_cr": 1.4561383064151272,
+          "zero_aware_cr": 1.4561383064151272,
+          "best_selector_cr": 1.4561383064151272
+        },
+        {
+          "policy": "layer_boundary_only",
+          "description": "DeepSpeed cpu_checkpointing: offload only layer boundary inputs (resid_pre); recompute intra-layer",
+          "categories": [
+            "resid_pre"
+          ],
+          "unique_bf16_bytes": 402653184,
+          "share_of_saved_bf16": 0.08275862068965517,
+          "adacode_topk_cr": 1.412623098788883,
+          "contiguous_opt_cr": 1.412623098788883,
+          "zero_aware_cr": 1.412623098788883,
+          "best_selector_cr": 1.412623098788883
+        },
+        {
+          "policy": "megatron_fine_grained",
+          "description": "Megatron-Core fine-grained offload: transformer submodule activations (norm/attn/mlp/moe/ssm)",
+          "categories": [
+            "attn_core",
+            "attn_qkv_proj",
+            "mlp_act_fn",
+            "mlp_gate_up",
+            "norm"
+          ],
+          "unique_bf16_bytes": 4848615424,
+          "share_of_saved_bf16": 0.996551724137931,
+          "adacode_topk_cr": 1.2138139650837658,
+          "contiguous_opt_cr": 1.45627963417209,
+          "zero_aware_cr": 1.45627963417209,
+          "best_selector_cr": 1.45627963417209
+        },
+        {
+          "policy": "selective_recompute_heavy_offload",
+          "description": "Hybrid SAC + offload: recompute cheap norms/elementwise/core_attn, offload heavy GEMM/MoE/SSM inputs",
+          "categories": [
+            "attn_qkv_proj",
+            "mlp_gate_up"
+          ],
+          "unique_bf16_bytes": 805306368,
+          "share_of_saved_bf16": 0.16551724137931034,
+          "adacode_topk_cr": 1.4035057662037285,
+          "contiguous_opt_cr": 1.4035057662037285,
+          "zero_aware_cr": 1.4035057662037285,
+          "best_selector_cr": 1.4035057662037285
+        }
+      ],
+      "drift_analysis": {
+        "categories_tracked": [
+          "attn_core",
+          "mlp_act_fn",
+          "norm",
+          "attn_qkv_proj",
+          "mlp_gate_up",
+          "embed_lm_head"
+        ],
+        "steps": [
+          {
+            "step": 0,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.4242415461736837,
+            "online_adjuster_cr": 1.4242415461736837,
+            "per_step_oracle_cr": 1.4242415461736837,
+            "mean_kl_vs_step0_bits": 5.011690544437093e-17,
+            "online_updates": 6,
+            "online_spikes": 0
+          },
+          {
+            "step": 1,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.424468562982713,
+            "online_adjuster_cr": 1.424468562982713,
+            "per_step_oracle_cr": 1.425956280189733,
+            "mean_kl_vs_step0_bits": 0.0021451986393392947,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 2,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.4237671084075603,
+            "online_adjuster_cr": 1.4237671084075603,
+            "per_step_oracle_cr": 1.4256254078747008,
+            "mean_kl_vs_step0_bits": 9.602903319850678e-05,
+            "online_updates": 1,
+            "online_spikes": 0
+          },
+          {
+            "step": 3,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.4237877295637564,
+            "online_adjuster_cr": 1.4246337115777574,
+            "per_step_oracle_cr": 1.4246337115777574,
+            "mean_kl_vs_step0_bits": 0.0005367914845916384,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 4,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.421255801176862,
+            "online_adjuster_cr": 1.421687443959159,
+            "per_step_oracle_cr": 1.421687443959159,
+            "mean_kl_vs_step0_bits": 0.0004678990618012094,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 5,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.4244479221005042,
+            "online_adjuster_cr": 1.4243034526724525,
+            "per_step_oracle_cr": 1.4244479221005042,
+            "mean_kl_vs_step0_bits": 0.00011537361146040097,
+            "online_updates": 1,
+            "online_spikes": 0
+          },
+          {
+            "step": 6,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.421050349104471,
+            "online_adjuster_cr": 1.421050349104471,
+            "per_step_oracle_cr": 1.4230869451923913,
+            "mean_kl_vs_step0_bits": 0.0022184427314615365,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 7,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.4257908248364686,
+            "online_adjuster_cr": 1.4257908248364686,
+            "per_step_oracle_cr": 1.4257908248364686,
+            "mean_kl_vs_step0_bits": 9.765108592497074e-05,
+            "online_updates": 0,
+            "online_spikes": 0
+          }
+        ],
+        "final_frozen_cr": 1.4257908248364686,
+        "final_online_cr": 1.4257908248364686,
+        "final_oracle_cr": 1.4257908248364686,
+        "total_online_updates": 8
+      }
+    },
+    {
+      "label": "Granite-MoE-1B",
+      "arch": "granite_moe",
+      "model_id": "ibm-granite/granite-3.1-1b-a400m-base",
+      "source_json": "results/exp_granite_moe_1b.json",
+      "param_count": 1334625280,
+      "num_layers": 24,
+      "hidden_size": 1024,
+      "intermediate_size": 512,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "peak_vram_gib": 5.268754959106445,
+      "loss_start": 5.211935043334961,
+      "loss_end": 5.8237690925598145,
+      "forward_hook_summary": {
+        "n_combinations": 336,
+        "raw_sample_bytes": 20840448,
+        "adacode_topk": {
+          "compressed_bytes": 14833502,
+          "compression_ratio": 1.4049580469938927,
+          "compressed_over_raw_pct": 71.17650253967669,
+          "bit_exact_passed": 336,
+          "raw_fallback_count": 0
+        },
+        "contiguous_opt": {
+          "compressed_bytes": 14833502,
+          "compression_ratio": 1.4049580469938927,
+          "compressed_over_raw_pct": 71.17650253967669,
+          "bit_exact_passed": 336,
+          "raw_fallback_count": 0
+        },
+        "zero_aware": {
+          "compressed_bytes": 14833502,
+          "compression_ratio": 1.4049580469938927,
+          "compressed_over_raw_pct": 71.17650253967669,
+          "bit_exact_passed": 336,
+          "raw_fallback_count": 0
+        }
+      },
+      "saved_tensors_summary": {
+        "logical_saved_count": 8152,
+        "logical_saved_bytes": 11791913504,
+        "skipped_param_count": 1744,
+        "skipped_param_bytes": 21354004480,
+        "unique_activation_count": 5648,
+        "unique_activation_bytes": 9534288416,
+        "unique_storage_bytes": 9534288416,
+        "dedup_ratio": 1.2367900979596294,
+        "offloaded_cpu_bytes": 11791913504,
+        "reloaded_gpu_bytes": 11791913504,
+        "dtype_unique_bytes": {
+          "int64": 25231360,
+          "float32": 1637629984,
+          "bfloat16": 7870611456,
+          "uint64": 4608,
+          "bool": 786432,
+          "int32": 24576
+        },
+        "total_unique_bf16_bytes": 7870611456,
+        "bf16_share_of_unique_activation": 0.825505912197066,
+        "multi_codec_byte_weighted_cr": {
+          "adacode_topk": 1.3484715996319667,
+          "contiguous_opt": 1.3484715996319667,
+          "zero_aware": 1.3484715996319667,
+          "huffman_exp": 1.4195885934425738,
+          "bitplane": 1.2011714718681137,
+          "ideal_entropy_bound": 1.436407972810829
+        }
+      },
+      "saved_categories": [
+        {
+          "op_category": "attn_qkv_proj",
+          "logical_bytes_all_dtypes": 603979776,
+          "unique_bytes_all_dtypes": 201326592,
+          "unique_bf16_bytes": 201326592,
+          "exp_entropy_bits": 2.8270014110751736,
+          "zero_ratio": 0.0007710655530293783,
+          "range7_coverage": 0.9409096936384836,
+          "ideal_entropy_cr": 1.4777868213477146,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 47062,
+              "compressed_over_raw": 0.718109130859375,
+              "compression_ratio": 1.3925460031447878,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.05670166015625,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 47062,
+              "compressed_over_raw": 0.718109130859375,
+              "compression_ratio": 1.3925460031447878,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.05670166015625,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 47062,
+              "compressed_over_raw": 0.718109130859375,
+              "compression_ratio": 1.3925460031447878,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.05670166015625,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23554,
+              "compression_ratio": 1.3911862104101214,
+              "compressed_over_raw": 0.71881103515625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 942,
+                "outlier_ratio": 0.0574951171875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23554,
+              "compression_ratio": 1.3911862104101214,
+              "compressed_over_raw": 0.71881103515625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 942,
+                "outlier_ratio": 0.0574951171875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23554,
+              "compression_ratio": 1.3911862104101214,
+              "compressed_over_raw": 0.71881103515625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 942,
+                "outlier_ratio": 0.0574951171875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22316,
+              "compression_ratio": 1.4683635060046603,
+              "compressed_over_raw": 0.6810302734375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 22
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26332,
+              "compression_ratio": 1.2444174388576636,
+              "compressed_over_raw": 0.8035888671875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 754,
+                  "3": 244,
+                  "4": 3098
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "embed_lm_head",
+          "logical_bytes_all_dtypes": 8421376,
+          "unique_bytes_all_dtypes": 8421376,
+          "unique_bf16_bytes": 8388608,
+          "exp_entropy_bits": 2.674626931618135,
+          "zero_ratio": 0.0008566379547119141,
+          "range7_coverage": 0.9589028358459473,
+          "ideal_entropy_cr": 1.498881422507438,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46612,
+              "compressed_over_raw": 0.71124267578125,
+              "compression_ratio": 1.405989873852227,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 126,
+              "outlier_ratio": 0.04296875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46612,
+              "compressed_over_raw": 0.71124267578125,
+              "compression_ratio": 1.405989873852227,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 126,
+              "outlier_ratio": 0.04296875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46612,
+              "compressed_over_raw": 0.71124267578125,
+              "compression_ratio": 1.405989873852227,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 126,
+              "outlier_ratio": 0.04296875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23265,
+              "compression_ratio": 1.408467655276166,
+              "compressed_over_raw": 0.709991455078125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 126,
+                "zero_aware": false,
+                "num_exceptions": 653,
+                "outlier_ratio": 0.03985595703125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23265,
+              "compression_ratio": 1.408467655276166,
+              "compressed_over_raw": 0.709991455078125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 126,
+                "zero_aware": false,
+                "num_exceptions": 653,
+                "outlier_ratio": 0.03985595703125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23265,
+              "compression_ratio": 1.408467655276166,
+              "compressed_over_raw": 0.709991455078125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 126,
+                "zero_aware": false,
+                "num_exceptions": 653,
+                "outlier_ratio": 0.03985595703125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 21978,
+              "compression_ratio": 1.490945490945491,
+              "compressed_over_raw": 0.67071533203125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 21
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26276,
+              "compression_ratio": 1.2470695691886131,
+              "compressed_over_raw": 0.8018798828125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 758,
+                  "3": 247,
+                  "4": 3091
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "loss_logits",
+          "logical_bytes_all_dtypes": 1610645536,
+          "unique_bytes_all_dtypes": 805339168,
+          "unique_bf16_bytes": 0,
+          "exp_entropy_bits": null,
+          "zero_ratio": null,
+          "range7_coverage": null,
+          "ideal_entropy_cr": null,
+          "adacode": {},
+          "multi_codec": {}
+        },
+        {
+          "op_category": "mlp_act_fn",
+          "logical_bytes_all_dtypes": 805306368,
+          "unique_bytes_all_dtypes": 805306368,
+          "unique_bf16_bytes": 805306368,
+          "exp_entropy_bits": 2.6424719494034163,
+          "zero_ratio": 7.450580596923828e-09,
+          "range7_coverage": 0.9688079655170441,
+          "ideal_entropy_cr": 1.5034101171294991,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46354,
+              "compressed_over_raw": 0.707305908203125,
+              "compression_ratio": 1.4138154204599387,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 123,
+              "outlier_ratio": 0.03509521484375,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46354,
+              "compressed_over_raw": 0.707305908203125,
+              "compression_ratio": 1.4138154204599387,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 123,
+              "outlier_ratio": 0.03509521484375,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46354,
+              "compressed_over_raw": 0.707305908203125,
+              "compression_ratio": 1.4138154204599387,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 123,
+              "outlier_ratio": 0.03509521484375,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23191,
+              "compression_ratio": 1.4129619248846534,
+              "compressed_over_raw": 0.707733154296875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 123,
+                "zero_aware": false,
+                "num_exceptions": 579,
+                "outlier_ratio": 0.03533935546875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23191,
+              "compression_ratio": 1.4129619248846534,
+              "compressed_over_raw": 0.707733154296875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 123,
+                "zero_aware": false,
+                "num_exceptions": 579,
+                "outlier_ratio": 0.03533935546875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23191,
+              "compression_ratio": 1.4129619248846534,
+              "compressed_over_raw": 0.707733154296875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 123,
+                "zero_aware": false,
+                "num_exceptions": 579,
+                "outlier_ratio": 0.03533935546875,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22002,
+              "compression_ratio": 1.4893191528042906,
+              "compressed_over_raw": 0.67144775390625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 19
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26468,
+              "compression_ratio": 1.2380232733867311,
+              "compressed_over_raw": 0.8077392578125,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 725,
+                  "3": 256,
+                  "4": 3115
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "moe_experts",
+          "logical_bytes_all_dtypes": 6294655488,
+          "unique_bytes_all_dtypes": 6269202944,
+          "unique_bf16_bytes": 6243221504,
+          "exp_entropy_bits": 3.2524943233670442,
+          "zero_ratio": 0.00020544489718620754,
+          "range7_coverage": 0.8820292566060459,
+          "ideal_entropy_cr": 1.4219069603771528,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49082,
+              "compressed_over_raw": 0.748931884765625,
+              "compression_ratio": 1.3352349130027301,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 123,
+              "outlier_ratio": 0.11834716796875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49082,
+              "compressed_over_raw": 0.748931884765625,
+              "compression_ratio": 1.3352349130027301,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 123,
+              "outlier_ratio": 0.11834716796875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49082,
+              "compressed_over_raw": 0.748931884765625,
+              "compression_ratio": 1.3352349130027301,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 123,
+              "outlier_ratio": 0.11834716796875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24558,
+              "compression_ratio": 1.3343106116133236,
+              "compressed_over_raw": 0.74945068359375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 123,
+                "zero_aware": false,
+                "num_exceptions": 1946,
+                "outlier_ratio": 0.1187744140625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24558,
+              "compression_ratio": 1.3343106116133236,
+              "compressed_over_raw": 0.74945068359375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 123,
+                "zero_aware": false,
+                "num_exceptions": 1946,
+                "outlier_ratio": 0.1187744140625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24558,
+              "compression_ratio": 1.3343106116133236,
+              "compressed_over_raw": 0.74945068359375,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 123,
+                "zero_aware": false,
+                "num_exceptions": 1946,
+                "outlier_ratio": 0.1187744140625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23342,
+              "compression_ratio": 1.4038214377516922,
+              "compressed_over_raw": 0.71234130859375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 32
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27476,
+              "compression_ratio": 1.1926044547969137,
+              "compressed_over_raw": 0.8385009765625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 602,
+                  "3": 253,
+                  "4": 3241
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "moe_router",
+          "logical_bytes_all_dtypes": 210763776,
+          "unique_bytes_all_dtypes": 210763776,
+          "unique_bf16_bytes": 201326592,
+          "exp_entropy_bits": 2.7155359857192294,
+          "zero_ratio": 0.0006670355796813965,
+          "range7_coverage": 0.9557892183462778,
+          "ideal_entropy_cr": 1.4931590936116925,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46628,
+              "compressed_over_raw": 0.71148681640625,
+              "compression_ratio": 1.4055074204340738,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.04345703125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46628,
+              "compressed_over_raw": 0.71148681640625,
+              "compression_ratio": 1.4055074204340738,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.04345703125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46628,
+              "compressed_over_raw": 0.71148681640625,
+              "compression_ratio": 1.4055074204340738,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 124,
+              "outlier_ratio": 0.04345703125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23366,
+              "compression_ratio": 1.4023795258067278,
+              "compressed_over_raw": 0.71307373046875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 754,
+                "outlier_ratio": 0.0460205078125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23366,
+              "compression_ratio": 1.4023795258067278,
+              "compressed_over_raw": 0.71307373046875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 754,
+                "outlier_ratio": 0.0460205078125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23366,
+              "compression_ratio": 1.4023795258067278,
+              "compressed_over_raw": 0.71307373046875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 124,
+                "zero_aware": false,
+                "num_exceptions": 754,
+                "outlier_ratio": 0.0460205078125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22171,
+              "compression_ratio": 1.4779667132740968,
+              "compressed_over_raw": 0.676605224609375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 22
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26364,
+              "compression_ratio": 1.2429069943862843,
+              "compressed_over_raw": 0.8045654296875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 0,
+                  "1": 0,
+                  "2": 748,
+                  "3": 246,
+                  "4": 3102
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "norm",
+          "logical_bytes_all_dtypes": 2056814592,
+          "unique_bytes_all_dtypes": 1233928192,
+          "unique_bf16_bytes": 411041792,
+          "exp_entropy_bits": 2.7556750733493267,
+          "zero_ratio": 0.0007218584722402144,
+          "range7_coverage": 0.949994082353553,
+          "ideal_entropy_cr": 1.487586775435899,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46781,
+              "compressed_over_raw": 0.7138214111328125,
+              "compression_ratio": 1.4009106261088904,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.048126220703125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46781,
+              "compressed_over_raw": 0.7138214111328125,
+              "compression_ratio": 1.4009106261088904,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.048126220703125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46781,
+              "compressed_over_raw": 0.7138214111328125,
+              "compression_ratio": 1.4009106261088904,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.048126220703125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23400,
+              "compression_ratio": 1.4003418803418803,
+              "compressed_over_raw": 0.714111328125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 788,
+                "outlier_ratio": 0.048095703125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23400,
+              "compression_ratio": 1.4003418803418803,
+              "compressed_over_raw": 0.714111328125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 788,
+                "outlier_ratio": 0.048095703125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23400,
+              "compression_ratio": 1.4003418803418803,
+              "compressed_over_raw": 0.714111328125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 788,
+                "outlier_ratio": 0.048095703125,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22107,
+              "compression_ratio": 1.4822454426199847,
+              "compressed_over_raw": 0.674652099609375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 20
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26828,
+              "compression_ratio": 1.2214104666766066,
+              "compressed_over_raw": 0.8187255859375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 36,
+                  "1": 111,
+                  "2": 574,
+                  "3": 215,
+                  "4": 3160
+                }
+              }
+            }
+          }
+        }
+      ],
+      "offload_policies": [
+        {
+          "policy": "all_saved_bf16",
+          "description": "PyTorch save_on_cpu: offload all unique autograd-saved BF16 activation storages",
+          "categories": [
+            "attn_qkv_proj",
+            "embed_lm_head",
+            "mlp_act_fn",
+            "moe_experts",
+            "moe_router",
+            "norm"
+          ],
+          "unique_bf16_bytes": 7870611456,
+          "share_of_saved_bf16": 1.0,
+          "adacode_topk_cr": 1.3494316524345458,
+          "contiguous_opt_cr": 1.3494316524345458,
+          "zero_aware_cr": 1.3494316524345458,
+          "best_selector_cr": 1.3494316524345458
+        },
+        {
+          "policy": "layer_boundary_only",
+          "description": "DeepSpeed cpu_checkpointing: offload only layer boundary inputs (resid_pre); recompute intra-layer",
+          "categories": [
+            "resid_pre"
+          ],
+          "unique_bf16_bytes": 201326592,
+          "share_of_saved_bf16": 0.025579536370903277,
+          "adacode_topk_cr": 1.3956239457602815,
+          "contiguous_opt_cr": 1.3956239457602815,
+          "zero_aware_cr": 1.3956239457602815,
+          "best_selector_cr": 1.3956239457602815
+        },
+        {
+          "policy": "megatron_fine_grained",
+          "description": "Megatron-Core fine-grained offload: transformer submodule activations (norm/attn/mlp/moe/ssm)",
+          "categories": [
+            "attn_qkv_proj",
+            "mlp_act_fn",
+            "moe_experts",
+            "moe_router",
+            "norm"
+          ],
+          "unique_bf16_bytes": 7862222848,
+          "share_of_saved_bf16": 0.9989341859845456,
+          "adacode_topk_cr": 1.3493737375286252,
+          "contiguous_opt_cr": 1.3493737375286252,
+          "zero_aware_cr": 1.3493737375286252,
+          "best_selector_cr": 1.3493737375286252
+        },
+        {
+          "policy": "selective_recompute_heavy_offload",
+          "description": "Hybrid SAC + offload: recompute cheap norms/elementwise/core_attn, offload heavy GEMM/MoE/SSM inputs",
+          "categories": [
+            "attn_qkv_proj",
+            "moe_experts"
+          ],
+          "unique_bf16_bytes": 6444548096,
+          "share_of_saved_bf16": 0.8188116173727684,
+          "adacode_topk_cr": 1.3369538272051475,
+          "contiguous_opt_cr": 1.3369538272051475,
+          "zero_aware_cr": 1.3369538272051475,
+          "best_selector_cr": 1.3369538272051475
+        }
+      ],
+      "drift_analysis": {
+        "categories_tracked": [
+          "moe_experts",
+          "mlp_act_fn",
+          "norm",
+          "attn_qkv_proj",
+          "moe_router",
+          "embed_lm_head"
+        ],
+        "steps": [
+          {
+            "step": 0,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3905958241385163,
+            "online_adjuster_cr": 1.3905958241385163,
+            "per_step_oracle_cr": 1.3905958241385163,
+            "mean_kl_vs_step0_bits": 9.886022047034894e-17,
+            "online_updates": 6,
+            "online_spikes": 0
+          },
+          {
+            "step": 1,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3902221719393022,
+            "online_adjuster_cr": 1.3902221719393022,
+            "per_step_oracle_cr": 1.3902221719393022,
+            "mean_kl_vs_step0_bits": 0.0015753937739064947,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 2,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3897897728076005,
+            "online_adjuster_cr": 1.3897897728076005,
+            "per_step_oracle_cr": 1.3900059387460761,
+            "mean_kl_vs_step0_bits": 0.00014736690120791774,
+            "online_updates": 1,
+            "online_spikes": 0
+          },
+          {
+            "step": 3,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3903991400526152,
+            "online_adjuster_cr": 1.3901828518094268,
+            "per_step_oracle_cr": 1.3903991400526152,
+            "mean_kl_vs_step0_bits": 0.0011582174531618872,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 4,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3896522476675148,
+            "online_adjuster_cr": 1.3897111836803935,
+            "per_step_oracle_cr": 1.3897897728076005,
+            "mean_kl_vs_step0_bits": 0.002548828706881553,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 5,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.390143533903698,
+            "online_adjuster_cr": 1.389809421478256,
+            "per_step_oracle_cr": 1.390143533903698,
+            "mean_kl_vs_step0_bits": 0.00025593237935669965,
+            "online_updates": 1,
+            "online_spikes": 0
+          },
+          {
+            "step": 6,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3912649664581505,
+            "online_adjuster_cr": 1.3912649664581505,
+            "per_step_oracle_cr": 1.3912649664581505,
+            "mean_kl_vs_step0_bits": 8.175851554094721e-05,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 7,
+            "raw_sample_bytes": 98304,
+            "frozen_step0_cr": 1.3914618955950628,
+            "online_adjuster_cr": 1.3914618955950628,
+            "per_step_oracle_cr": 1.3914618955950628,
+            "mean_kl_vs_step0_bits": 0.00015413271978717495,
+            "online_updates": 0,
+            "online_spikes": 0
+          }
+        ],
+        "final_frozen_cr": 1.3914618955950628,
+        "final_online_cr": 1.3914618955950628,
+        "final_oracle_cr": 1.3914618955950628,
+        "total_online_updates": 8
+      }
+    },
+    {
+      "label": "Mamba-1.4B",
+      "arch": "mamba",
+      "model_id": "state-spaces/mamba-1.4b-hf",
+      "source_json": "results/exp_mamba_1p4b.json",
+      "param_count": 1372178432,
+      "num_layers": 48,
+      "hidden_size": 2048,
+      "intermediate_size": 4096,
+      "steps": 6,
+      "batch_size": 2,
+      "seq_len": 64,
+      "peak_vram_gib": 5.589794158935547,
+      "loss_start": 4.580505847930908,
+      "loss_end": 3.714723587036133,
+      "forward_hook_summary": {
+        "n_combinations": 336,
+        "raw_sample_bytes": 22020096,
+        "adacode_topk": {
+          "compressed_bytes": 15639540,
+          "compression_ratio": 1.4079759379112173,
+          "compressed_over_raw_pct": 71.02394104003906,
+          "bit_exact_passed": 336,
+          "raw_fallback_count": 0
+        },
+        "contiguous_opt": {
+          "compressed_bytes": 15639540,
+          "compression_ratio": 1.4079759379112173,
+          "compressed_over_raw_pct": 71.02394104003906,
+          "bit_exact_passed": 336,
+          "raw_fallback_count": 0
+        },
+        "zero_aware": {
+          "compressed_bytes": 15639540,
+          "compression_ratio": 1.4079759379112173,
+          "compressed_over_raw_pct": 71.02394104003906,
+          "bit_exact_passed": 336,
+          "raw_fallback_count": 0
+        }
+      },
+      "saved_tensors_summary": {
+        "logical_saved_count": 81282,
+        "logical_saved_bytes": 48889585848,
+        "skipped_param_count": 1740,
+        "skipped_param_bytes": 16421314560,
+        "unique_activation_count": 79830,
+        "unique_activation_bytes": 48126533688,
+        "unique_storage_bytes": 38629187640,
+        "dedup_ratio": 1.0158551240142661,
+        "offloaded_cpu_bytes": 48889585848,
+        "reloaded_gpu_bytes": 48889585848,
+        "dtype_unique_bytes": {
+          "int64": 18336,
+          "float32": 40185518232,
+          "bfloat16": 7940997120
+        },
+        "total_unique_bf16_bytes": 7940997120,
+        "bf16_share_of_unique_activation": 0.16500247392593806,
+        "multi_codec_byte_weighted_cr": {
+          "adacode_topk": 1.323084801715072,
+          "contiguous_opt": 1.323084801715072,
+          "zero_aware": 1.323084801715072,
+          "huffman_exp": 1.3836633961891227,
+          "bitplane": 1.199078901228674,
+          "ideal_entropy_bound": 1.3305593536536886
+        }
+      },
+      "saved_categories": [
+        {
+          "op_category": "embed_lm_head",
+          "logical_bytes_all_dtypes": 3151872,
+          "unique_bytes_all_dtypes": 3151872,
+          "unique_bf16_bytes": 3145728,
+          "exp_entropy_bits": 2.7101976889704145,
+          "zero_ratio": 0.0,
+          "range7_coverage": 0.9565931955973307,
+          "ideal_entropy_cr": 1.4939033306992209,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46579,
+              "compressed_over_raw": 0.7107391357421875,
+              "compression_ratio": 1.4069859808068013,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.041961669921875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46579,
+              "compressed_over_raw": 0.7107391357421875,
+              "compression_ratio": 1.4069859808068013,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.041961669921875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46579,
+              "compressed_over_raw": 0.7107391357421875,
+              "compression_ratio": 1.4069859808068013,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 121,
+              "outlier_ratio": 0.041961669921875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23268,
+              "compression_ratio": 1.4082860581055527,
+              "compressed_over_raw": 0.7100830078125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 656,
+                "outlier_ratio": 0.0400390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23268,
+              "compression_ratio": 1.4082860581055527,
+              "compressed_over_raw": 0.7100830078125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 656,
+                "outlier_ratio": 0.0400390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23268,
+              "compression_ratio": 1.4082860581055527,
+              "compressed_over_raw": 0.7100830078125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 121,
+                "zero_aware": false,
+                "num_exceptions": 656,
+                "outlier_ratio": 0.0400390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22062,
+              "compression_ratio": 1.4852687879612003,
+              "compressed_over_raw": 0.67327880859375,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 24
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26428,
+              "compression_ratio": 1.239897078855759,
+              "compressed_over_raw": 0.8065185546875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 110,
+                  "1": 374,
+                  "2": 356,
+                  "3": 146,
+                  "4": 3110
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "loss_logits",
+          "logical_bytes_all_dtypes": 304099512,
+          "unique_bytes_all_dtypes": 152052792,
+          "unique_bf16_bytes": 0,
+          "exp_entropy_bits": null,
+          "zero_ratio": null,
+          "range7_coverage": null,
+          "ideal_entropy_cr": null,
+          "adacode": {},
+          "multi_codec": {}
+        },
+        {
+          "op_category": "norm",
+          "logical_bytes_all_dtypes": 774150144,
+          "unique_bytes_all_dtypes": 465718272,
+          "unique_bf16_bytes": 150994944,
+          "exp_entropy_bits": 2.5847736914464297,
+          "zero_ratio": 6.0068236456977e-05,
+          "range7_coverage": 0.9696100023057725,
+          "ideal_entropy_cr": 1.5116052989332802,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46269,
+              "compressed_over_raw": 0.7060089111328125,
+              "compression_ratio": 1.4164127169379066,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.032501220703125,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46269,
+              "compressed_over_raw": 0.7060089111328125,
+              "compression_ratio": 1.4164127169379066,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.032501220703125,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46269,
+              "compressed_over_raw": 0.7060089111328125,
+              "compression_ratio": 1.4164127169379066,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.032501220703125,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23178,
+              "compression_ratio": 1.4137544222970058,
+              "compressed_over_raw": 0.70733642578125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 566,
+                "outlier_ratio": 0.0345458984375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23178,
+              "compression_ratio": 1.4137544222970058,
+              "compressed_over_raw": 0.70733642578125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 566,
+                "outlier_ratio": 0.0345458984375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23178,
+              "compression_ratio": 1.4137544222970058,
+              "compressed_over_raw": 0.70733642578125,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 566,
+                "outlier_ratio": 0.0345458984375,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 21845,
+              "compression_ratio": 1.500022888532845,
+              "compressed_over_raw": 0.666656494140625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 21
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26588,
+              "compression_ratio": 1.232435685271551,
+              "compressed_over_raw": 0.8114013671875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 51,
+                  "1": 183,
+                  "2": 527,
+                  "3": 205,
+                  "4": 3130
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "ssm_in_proj",
+          "logical_bytes_all_dtypes": 150994944,
+          "unique_bytes_all_dtypes": 150994944,
+          "unique_bf16_bytes": 150994944,
+          "exp_entropy_bits": 2.647890199278423,
+          "zero_ratio": 6.0068236456977e-05,
+          "range7_coverage": 0.9633264938990275,
+          "ideal_entropy_cr": 1.5026450968741463,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 46458,
+              "compressed_over_raw": 0.708892822265625,
+              "compression_ratio": 1.410650480003444,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.03826904296875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 46458,
+              "compressed_over_raw": 0.708892822265625,
+              "compression_ratio": 1.410650480003444,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.03826904296875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 46458,
+              "compressed_over_raw": 0.708892822265625,
+              "compression_ratio": 1.410650480003444,
+              "raw_fallback": false,
+              "nbits": 3,
+              "base_exp": 122,
+              "outlier_ratio": 0.03826904296875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 23269,
+              "compression_ratio": 1.4082255361210194,
+              "compressed_over_raw": 0.710113525390625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 657,
+                "outlier_ratio": 0.04010009765625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 23269,
+              "compression_ratio": 1.4082255361210194,
+              "compressed_over_raw": 0.710113525390625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 657,
+                "outlier_ratio": 0.04010009765625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 23269,
+              "compression_ratio": 1.4082255361210194,
+              "compressed_over_raw": 0.710113525390625,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 3,
+                "base_exp": 122,
+                "zero_aware": false,
+                "num_exceptions": 657,
+                "outlier_ratio": 0.04010009765625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 22016,
+              "compression_ratio": 1.4883720930232558,
+              "compressed_over_raw": 0.671875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 21
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 26652,
+              "compression_ratio": 1.229476211916554,
+              "compressed_over_raw": 0.8133544921875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 52,
+                  "1": 183,
+                  "2": 519,
+                  "3": 204,
+                  "4": 3138
+                }
+              }
+            }
+          }
+        },
+        {
+          "op_category": "ssm_scan_proj",
+          "logical_bytes_all_dtypes": 47657189376,
+          "unique_bytes_all_dtypes": 47354615808,
+          "unique_bf16_bytes": 7635861504,
+          "exp_entropy_bits": 4.081271501958433,
+          "zero_ratio": 0.00988839228690128,
+          "range7_coverage": 0.6290244771312186,
+          "ideal_entropy_cr": 1.3243639129711076,
+          "adacode": {
+            "raw_bytes": 65536,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 49635,
+              "compressed_over_raw": 0.7573699951171875,
+              "compression_ratio": 1.3203586179107485,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 114,
+              "outlier_ratio": 0.010223388671875,
+              "zero_aware": false
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 49635,
+              "compressed_over_raw": 0.7573699951171875,
+              "compression_ratio": 1.3203586179107485,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 114,
+              "outlier_ratio": 0.010223388671875,
+              "zero_aware": false
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 49635,
+              "compressed_over_raw": 0.7573699951171875,
+              "compression_ratio": 1.3203586179107485,
+              "raw_fallback": false,
+              "nbits": 4,
+              "base_exp": 114,
+              "outlier_ratio": 0.010223388671875,
+              "zero_aware": false
+            }
+          },
+          "multi_codec": {
+            "sample_n": 16384,
+            "raw_bytes": 32768,
+            "adacode_topk": {
+              "bit_exact": true,
+              "compressed_bytes": 24828,
+              "compression_ratio": 1.3198002255517964,
+              "compressed_over_raw": 0.7576904296875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "adacode_topk",
+                "nbits": 4,
+                "base_exp": 114,
+                "zero_aware": false,
+                "num_exceptions": 168,
+                "outlier_ratio": 0.01025390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "contiguous_opt": {
+              "bit_exact": true,
+              "compressed_bytes": 24828,
+              "compression_ratio": 1.3198002255517964,
+              "compressed_over_raw": 0.7576904296875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "contiguous_opt",
+                "nbits": 4,
+                "base_exp": 114,
+                "zero_aware": false,
+                "num_exceptions": 168,
+                "outlier_ratio": 0.01025390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "zero_aware": {
+              "bit_exact": true,
+              "compressed_bytes": 24828,
+              "compression_ratio": 1.3198002255517964,
+              "compressed_over_raw": 0.7576904296875,
+              "raw_fallback": false,
+              "metadata": {
+                "selector": "zero_aware",
+                "nbits": 4,
+                "base_exp": 114,
+                "zero_aware": false,
+                "num_exceptions": 168,
+                "outlier_ratio": 0.01025390625,
+                "block_shift": 10,
+                "num_blocks": 16
+              }
+            },
+            "huffman_exp": {
+              "bit_exact": true,
+              "compressed_bytes": 23752,
+              "compression_ratio": 1.3795890872347591,
+              "compressed_over_raw": 0.724853515625,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "huffman",
+                "escape_count": 0,
+                "num_symbols": 27
+              }
+            },
+            "bitplane": {
+              "bit_exact": true,
+              "compressed_bytes": 27356,
+              "compression_ratio": 1.197835940927036,
+              "compressed_over_raw": 0.8348388671875,
+              "raw_fallback": false,
+              "metadata": {
+                "mode": "bitplane",
+                "chunk_size": 64,
+                "tag_counts": {
+                  "0": 141,
+                  "1": 406,
+                  "2": 215,
+                  "3": 108,
+                  "4": 3226
+                }
+              }
+            }
+          }
+        }
+      ],
+      "offload_policies": [
+        {
+          "policy": "all_saved_bf16",
+          "description": "PyTorch save_on_cpu: offload all unique autograd-saved BF16 activation storages",
+          "categories": [
+            "embed_lm_head",
+            "norm",
+            "ssm_in_proj",
+            "ssm_scan_proj"
+          ],
+          "unique_bf16_bytes": 7940997120,
+          "share_of_saved_bf16": 1.0,
+          "adacode_topk_cr": 1.3237088446981564,
+          "contiguous_opt_cr": 1.3237088446981564,
+          "zero_aware_cr": 1.3237088446981564,
+          "best_selector_cr": 1.3237088446981564
+        },
+        {
+          "policy": "layer_boundary_only",
+          "description": "DeepSpeed cpu_checkpointing: offload only layer boundary inputs (resid_pre); recompute intra-layer",
+          "categories": [
+            "resid_pre"
+          ],
+          "unique_bf16_bytes": 150994944,
+          "share_of_saved_bf16": 0.019014607576132707,
+          "adacode_topk_cr": 1.4117830800266584,
+          "contiguous_opt_cr": 1.4117830800266584,
+          "zero_aware_cr": 1.4117830800266584,
+          "best_selector_cr": 1.4117830800266584
+        },
+        {
+          "policy": "megatron_fine_grained",
+          "description": "Megatron-Core fine-grained offload: transformer submodule activations (norm/attn/mlp/moe/ssm)",
+          "categories": [
+            "norm",
+            "ssm_in_proj",
+            "ssm_scan_proj"
+          ],
+          "unique_bf16_bytes": 7937851392,
+          "share_of_saved_bf16": 0.9996038623421639,
+          "adacode_topk_cr": 1.3236777964930113,
+          "contiguous_opt_cr": 1.3236777964930113,
+          "zero_aware_cr": 1.3236777964930113,
+          "best_selector_cr": 1.3236777964930113
+        },
+        {
+          "policy": "selective_recompute_heavy_offload",
+          "description": "Hybrid SAC + offload: recompute cheap norms/elementwise/core_attn, offload heavy GEMM/MoE/SSM inputs",
+          "categories": [
+            "ssm_in_proj",
+            "ssm_scan_proj"
+          ],
+          "unique_bf16_bytes": 7786856448,
+          "share_of_saved_bf16": 0.9805892547660312,
+          "adacode_topk_cr": 1.3219994369838959,
+          "contiguous_opt_cr": 1.3219994369838959,
+          "zero_aware_cr": 1.3219994369838959,
+          "best_selector_cr": 1.3219994369838959
+        }
+      ],
+      "drift_analysis": {
+        "categories_tracked": [
+          "ssm_scan_proj",
+          "norm",
+          "ssm_in_proj",
+          "embed_lm_head"
+        ],
+        "steps": [
+          {
+            "step": 0,
+            "raw_sample_bytes": 65536,
+            "frozen_step0_cr": 1.3827618947146323,
+            "online_adjuster_cr": 1.3827618947146323,
+            "per_step_oracle_cr": 1.3827618947146323,
+            "mean_kl_vs_step0_bits": 2.852524738047386e-16,
+            "online_updates": 4,
+            "online_spikes": 0
+          },
+          {
+            "step": 1,
+            "raw_sample_bytes": 65536,
+            "frozen_step0_cr": 1.3819163292847503,
+            "online_adjuster_cr": 1.3819163292847503,
+            "per_step_oracle_cr": 1.3838422230668526,
+            "mean_kl_vs_step0_bits": 0.0005137461219880411,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 2,
+            "raw_sample_bytes": 65536,
+            "frozen_step0_cr": 1.3848071843634442,
+            "online_adjuster_cr": 1.3848071843634442,
+            "per_step_oracle_cr": 1.386213169194323,
+            "mean_kl_vs_step0_bits": 0.0004953728527357568,
+            "online_updates": 1,
+            "online_spikes": 0
+          },
+          {
+            "step": 3,
+            "raw_sample_bytes": 65536,
+            "frozen_step0_cr": 1.3826160337552742,
+            "online_adjuster_cr": 1.3835500760006756,
+            "per_step_oracle_cr": 1.3835500760006756,
+            "mean_kl_vs_step0_bits": 0.0011150821382873376,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 4,
+            "raw_sample_bytes": 65536,
+            "frozen_step0_cr": 1.3805481241178825,
+            "online_adjuster_cr": 1.3825868652560072,
+            "per_step_oracle_cr": 1.3825868652560072,
+            "mean_kl_vs_step0_bits": 0.003947986305055358,
+            "online_updates": 0,
+            "online_spikes": 0
+          },
+          {
+            "step": 5,
+            "raw_sample_bytes": 65536,
+            "frozen_step0_cr": 1.3833164471462345,
+            "online_adjuster_cr": 1.383725349436257,
+            "per_step_oracle_cr": 1.383725349436257,
+            "mean_kl_vs_step0_bits": 0.004450238304814943,
+            "online_updates": 0,
+            "online_spikes": 0
+          }
+        ],
+        "final_frozen_cr": 1.3833164471462345,
+        "final_online_cr": 1.383725349436257,
+        "final_oracle_cr": 1.383725349436257,
+        "total_online_updates": 5
+      }
+    }
+  ]
+}

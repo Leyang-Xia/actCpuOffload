@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="520" viewBox="0 0 1140 520">
+  <title>Offload policies compression comparison</title>
+  <style>
+    .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .section { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1e2a44; }
+    .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
+    .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .tiny { font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #62708a; }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
+    .axis { stroke: #9aa7ba; stroke-width: 1.2; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+  </style>
+  <rect width="100%" height="100%" fill="#fbfcfe"/>
+<text x="36" y="40" class="title">Effective AdaCode CR across real framework offload policies</text>
+<text x="36" y="63" class="subtitle">Best-selector byte-weighted CR (bars) and % of total unique saved BF16 bytes offloaded (labels above bars).</text>
+<line x1="85" y1="395.0" x2="1080" y2="395.0" class="grid"/>
+<text x="75" y="399.0" text-anchor="end" class="small">1.20x</text>
+<line x1="85" y1="346.7" x2="1080" y2="346.7" class="grid"/>
+<text x="75" y="350.7" text-anchor="end" class="small">1.25x</text>
+<line x1="85" y1="298.3" x2="1080" y2="298.3" class="grid"/>
+<text x="75" y="302.3" text-anchor="end" class="small">1.30x</text>
+<line x1="85" y1="250.0" x2="1080" y2="250.0" class="grid"/>
+<text x="75" y="254.0" text-anchor="end" class="small">1.35x</text>
+<line x1="85" y1="201.7" x2="1080" y2="201.7" class="grid"/>
+<text x="75" y="205.7" text-anchor="end" class="small">1.40x</text>
+<line x1="85" y1="153.3" x2="1080" y2="153.3" class="grid"/>
+<text x="75" y="157.3" text-anchor="end" class="small">1.45x</text>
+<line x1="85" y1="105.0" x2="1080" y2="105.0" class="grid"/>
+<text x="75" y="109.0" text-anchor="end" class="small">1.50x</text>
+<line x1="85" y1="105" x2="85" y2="395" class="axis"/>
+<line x1="85" y1="395" x2="1080" y2="395" class="axis"/>
+<rect x="113.4" y="250.0" width="42" height="145.0" rx="4" fill="#5f91c6"/>
+<text x="134.4" y="232.0" text-anchor="middle" class="tiny">1.350x</text>
+<text x="134.4" y="244.0" text-anchor="middle" class="tiny">(100.0%)</text>
+<rect x="163.4" y="195.1" width="42" height="199.9" rx="4" fill="#70ad8d"/>
+<text x="184.4" y="177.1" text-anchor="middle" class="tiny">1.407x</text>
+<text x="184.4" y="189.1" text-anchor="middle" class="tiny">(4.9%)</text>
+<rect x="213.4" y="250.1" width="42" height="144.9" rx="4" fill="#e7a857"/>
+<text x="234.4" y="232.1" text-anchor="middle" class="tiny">1.350x</text>
+<text x="234.4" y="244.1" text-anchor="middle" class="tiny">(99.8%)</text>
+<rect x="263.4" y="272.3" width="42" height="122.7" rx="4" fill="#9b87c9"/>
+<text x="284.4" y="254.3" text-anchor="middle" class="tiny">1.327x</text>
+<text x="284.4" y="266.3" text-anchor="middle" class="tiny">(53.5%)</text>
+<text x="209.4" y="419" text-anchor="middle" class="label">Qwen3-1.7B</text>
+<rect x="362.1" y="147.4" width="42" height="247.6" rx="4" fill="#5f91c6"/>
+<text x="383.1" y="129.4" text-anchor="middle" class="tiny">1.456x</text>
+<text x="383.1" y="141.4" text-anchor="middle" class="tiny">(100.0%)</text>
+<rect x="412.1" y="189.5" width="42" height="205.5" rx="4" fill="#70ad8d"/>
+<text x="433.1" y="171.5" text-anchor="middle" class="tiny">1.413x</text>
+<text x="433.1" y="183.5" text-anchor="middle" class="tiny">(8.3%)</text>
+<rect x="462.1" y="147.3" width="42" height="247.7" rx="4" fill="#e7a857"/>
+<text x="483.1" y="129.3" text-anchor="middle" class="tiny">1.456x</text>
+<text x="483.1" y="141.3" text-anchor="middle" class="tiny">(99.7%)</text>
+<rect x="512.1" y="198.3" width="42" height="196.7" rx="4" fill="#9b87c9"/>
+<text x="533.1" y="180.3" text-anchor="middle" class="tiny">1.404x</text>
+<text x="533.1" y="192.3" text-anchor="middle" class="tiny">(16.6%)</text>
+<text x="458.1" y="419" text-anchor="middle" class="label">OPT-1.3B</text>
+<rect x="610.9" y="250.5" width="42" height="144.5" rx="4" fill="#5f91c6"/>
+<text x="631.9" y="232.5" text-anchor="middle" class="tiny">1.349x</text>
+<text x="631.9" y="244.5" text-anchor="middle" class="tiny">(100.0%)</text>
+<rect x="660.9" y="205.9" width="42" height="189.1" rx="4" fill="#70ad8d"/>
+<text x="681.9" y="187.9" text-anchor="middle" class="tiny">1.396x</text>
+<text x="681.9" y="199.9" text-anchor="middle" class="tiny">(2.6%)</text>
+<rect x="710.9" y="250.6" width="42" height="144.4" rx="4" fill="#e7a857"/>
+<text x="731.9" y="232.6" text-anchor="middle" class="tiny">1.349x</text>
+<text x="731.9" y="244.6" text-anchor="middle" class="tiny">(99.9%)</text>
+<rect x="760.9" y="262.6" width="42" height="132.4" rx="4" fill="#9b87c9"/>
+<text x="781.9" y="244.6" text-anchor="middle" class="tiny">1.337x</text>
+<text x="781.9" y="256.6" text-anchor="middle" class="tiny">(81.9%)</text>
+<text x="706.9" y="419" text-anchor="middle" class="label">Granite-MoE-1B</text>
+<rect x="859.6" y="275.4" width="42" height="119.6" rx="4" fill="#5f91c6"/>
+<text x="880.6" y="257.4" text-anchor="middle" class="tiny">1.324x</text>
+<text x="880.6" y="269.4" text-anchor="middle" class="tiny">(100.0%)</text>
+<rect x="909.6" y="190.3" width="42" height="204.7" rx="4" fill="#70ad8d"/>
+<text x="930.6" y="172.3" text-anchor="middle" class="tiny">1.412x</text>
+<text x="930.6" y="184.3" text-anchor="middle" class="tiny">(1.9%)</text>
+<rect x="959.6" y="275.4" width="42" height="119.6" rx="4" fill="#e7a857"/>
+<text x="980.6" y="257.4" text-anchor="middle" class="tiny">1.324x</text>
+<text x="980.6" y="269.4" text-anchor="middle" class="tiny">(100.0%)</text>
+<rect x="1009.6" y="277.1" width="42" height="117.9" rx="4" fill="#9b87c9"/>
+<text x="1030.6" y="259.1" text-anchor="middle" class="tiny">1.322x</text>
+<text x="1030.6" y="271.1" text-anchor="middle" class="tiny">(98.1%)</text>
+<text x="955.6" y="419" text-anchor="middle" class="label">Mamba-1.4B</text>
+<rect x="60" y="458" width="14" height="14" rx="2" fill="#5f91c6"/>
+<text x="80" y="469" class="small">All Saved BF16 (save_on_cpu)</text>
+<rect x="325" y="458" width="14" height="14" rx="2" fill="#70ad8d"/>
+<text x="345" y="469" class="small">Layer Boundary (cpu_ckpt)</text>
+<rect x="590" y="458" width="14" height="14" rx="2" fill="#e7a857"/>
+<text x="610" y="469" class="small">Megatron Fine-Grained</text>
+<rect x="855" y="458" width="14" height="14" rx="2" fill="#9b87c9"/>
+<text x="875" y="469" class="small">SAC + Heavy Offload</text>
+<text x="36" y="498" class="small">Note: Selective recompute drops easy-to-compress norms/activations, so remaining heavy GEMMs (Qwen3 1.327x, Granite-MoE 1.337x) have slightly lower CR.</text>
+</svg>

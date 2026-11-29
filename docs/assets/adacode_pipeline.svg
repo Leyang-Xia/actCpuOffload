@@ -2,12 +2,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1170" height="365" viewBox="0 0 1170 365">
   <title>AdaCode encoding path</title>
   <style>
-    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
     .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .section { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1e2a44; }
     .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #25324a; }
     .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #526078; }
+    .tiny { font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #62708a; }
     .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #25324a; }
-    .axis { stroke: #9aa7ba; stroke-width: 1; }
+    .axis { stroke: #9aa7ba; stroke-width: 1.2; }
     .grid { stroke: #e5e9f0; stroke-width: 1; }
   </style>
   <rect width="100%" height="100%" fill="#fbfcfe"/>
@@ -38,7 +40,7 @@
 <text x="285" y="313" text-anchor="middle" class="small">byte-exact and independent</text>
 <rect x="470" y="245" width="260" height="82" rx="10" fill="#e9f5ee" stroke="#70ad8d"/>
 <text x="600" y="272" text-anchor="middle" class="label">normal code</text>
-<text x="600" y="295" text-anchor="middle" class="small">code = exponent − base_exp</text>
+<text x="600" y="295" text-anchor="middle" class="small">code = exponent − base_exp + 1</text>
 <text x="600" y="313" text-anchor="middle" class="small">code 1..2^nbits−1</text>
 <rect x="785" y="245" width="260" height="82" rx="10" fill="#fdecec" stroke="#d88b8b"/>
 <text x="915" y="272" text-anchor="middle" class="label">exception code 0</text>
