@@ -48,7 +48,7 @@ actCpuOffload/
 │   └── run_wp4_simulation.py       # WP4/WP5: LIFO 与 1F1B 下各调度/内存池策略的 Pareto 前沿对比
 ├── native/                         # C++17 原生 AdaCode 编解码器（与 Python 共享 ADAC v1 二进制格式）
 │   ├── include/act_codec/adacode.hpp
-│   ├── src/adacode.cpp             # 无分支 ARM64 NEON / 标量编解码，支持持久化线程池 encode_parallel & decode_parallel
+│   ├── src/adacode.cpp             # 宏分发 ARM64-NEON / x86-AVX2 / x86-SSSE3 / Scalar，支持持久化线程池 encode_parallel & decode_parallel
 │   ├── tests/test_adacode.cpp      # 覆盖 65536 uint16、特殊浮点、边界 prior、损坏包与基线逐字节等价校验
 │   └── bench/
 │       ├── adacode_baseline.hpp    # 原始 C++17 标量基线（用于差分测试与吞吐消融对比）

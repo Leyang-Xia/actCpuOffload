@@ -91,7 +91,8 @@ int main() {
         workloads.push_back(make_workload(name, kElements, 42));
     }
 
-    std::cout << "=== Native C++17 AdaCode Benchmark (" << (kElements * 2 / (1024 * 1024)) << " MiB buffers, " << kIters << " iters) ===\n";
+    std::cout << "=== Native C++17 AdaCode Benchmark (" << (kElements * 2 / (1024 * 1024)) << " MiB buffers, " << kIters
+              << " iters, SIMD=" << act_codec::simd_backend_name() << ") ===\n";
     std::cout << std::left << std::setw(14) << "Workload"
               << std::setw(16) << "Selector"
               << std::setw(8) << "Mode"

@@ -148,7 +148,8 @@ int main() {
         workloads.push_back(make_workload(name, kElements, 42));
     }
 
-    std::cout << "=== Part A: Baseline C++17 vs Optimized C++17 (8 MiB, " << kIters << " iters, preallocated) ===\n";
+    std::cout << "=== Part A: Baseline C++17 vs Optimized C++17 (8 MiB, " << kIters << " iters, preallocated, SIMD="
+              << act_codec::simd_backend_name() << ") ===\n";
     std::cout << std::left << std::setw(13) << "Workload"
               << std::setw(15) << "Selector"
               << std::setw(6) << "Mode"

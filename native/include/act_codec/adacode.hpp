@@ -43,6 +43,9 @@ struct EncodeOptions {
     uint8_t codebook_version = 1;
 };
 
+// Return active SIMD backend name ("ARM64-NEON", "x86-AVX2", "x86-SSSE3", or "Scalar").
+const char* simd_backend_name();
+
 // Build 256-bin BF16 exponent histogram.
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]);
 

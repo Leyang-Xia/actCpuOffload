@@ -97,20 +97,44 @@
 2. **全张量 `total_num_exceptions` 边界 + 零异常块快路径**：解码内循环改用 `exc_cursor + 16 <= total_num_exceptions` 保护安全读取，使整张量 >99% 数据全程留在 NEON；对 `exc_cursor == exc_block_end` 的零异常块走仅含 `vminvq_u8(codes) == 0` 异常检测的纯快速路径；整段编码由 `encode()` 单次派发跨越全部 Block。
 3. **8 路展开 4 表直方图**：`compute_exponent_histogram` 采用小端 64 位读取（每次 8 元素）分散写 4 份 `h0..h3[256]`，缓解高倾斜分布下的 store-to-load 阻塞。
 
+### 4.3 跨架构宏分发：x86_64 AVX2 与 SSSE3 支持
+为了让同一份源码在 Intel/AMD x86_64 平台（如 Ryzen 7 9800X3D、Xeon 服务器）也能获得同等向量化吞吐，[`native/src/adacode.cpp`](../native/src/adacode.cpp#L18-L41) 通过互斥编译宏自动路由后端（并提供 [`simd_backend_name()`](../native/include/act_codec/adacode.hpp#L47) 运行期自检）：
+
+```cpp
+#if defined(ACT_CODEC_FORCE_SCALAR)
+  // 强制回退可移植标量路径
+#elif defined(__aarch64__)
+  // ARM64 NEON (ACT_CODEC_USE_NEON=1)
+#elif defined(__AVX2__)
+  // x86_64 AVX2 (ACT_CODEC_USE_AVX2=1, <immintrin.h>)
+#elif defined(__SSSE3__)
+  // x86_64 SSSE3 保底路径 (ACT_CODEC_USE_SSSE3=1, <tmmintrin.h>)
+#else
+  // 通用标量回退
+#endif
+```
+
+* **x86 与 ARM64 对等设计**：复用同一套 2 KiB `kCompactTable` / `kExpandTable`（x86 `_mm_shuffle_epi8` 与 ARM64 `vtbl1_u8` 对 `0xFF` 索引均自动清零），彻底消除高熵异常流分支预测失败；
+* **16 元素 BF16 拆并**：AVX2 路通过 256-bit `_mm256_packus_epi16` + `_mm256_permute4x64_epi64(..., 0xD8)` 单次拆出 `sign_mass` 与 `exp`，SSSE3 路以两条 128-bit 向量完成，解码统一用 `_mm_unpacklo_epi8` / `_mm_unpackhi_epi8` 重组写回；
+* **打包与解包**：`1b` 借字节反转 + `_mm_movemask_epi8` 产出 2 字节；`2b`/`3b`/`4b` 编码利用 `_mm_maddubs_epi16` + `_mm_madd_epi16` 归约并用 `_mm_shuffle_epi8` 精确写出 4 / 6 / 8 字节；`3b` 解码采用 `_mm256_mulhi_epu16` / `_mm_mulhi_epu16` 定点乘法右移一次解出全部 16 个 3-bit 码字；
+* **CMake 控制选项**（[CMakeLists.txt](../native/CMakeLists.txt#L13-L15)）：在 x86_64 目标上默认自动开启 `-mavx2`（`/arch:AVX2`），可通过 `-DACT_CODEC_ENABLE_AVX2=OFF` 切到 `-mssse3`，或 `-DACT_CODEC_FORCE_SCALAR=ON` 强制标量。
+
 ---
 
 ## 5. 对比试验与一致性验证结果
 
-以下数据均在本机 **Apple M5**（macOS arm64，Apple Clang 21.0.0 `-O3 -DNDEBUG`）上，使用 8 MiB BF16 缓冲（`4,194,304` 元素）实测获得。
+以下数据均在本机 **Apple M5**（macOS arm64，Apple Clang 21.0.0 `-O3 -DNDEBUG`）上，使用 8 MiB BF16 缓冲（`4,194,304` 元素）实测获得；x86_64 后端通过 Apple Rosetta 2（`arch -x86_64`，支持 AVX2 与 SSSE3）完成交叉编译与实机运行验证。
 
 ### 5.1 一致性与内存安全验证汇总
 
 | 验证项目 | 覆盖范围与构建配置 | 结果 |
 |---|---|---|
-| **Release NEON 差分测试** | `ctest`（[test_adacode.cpp](file:///Users/leyang/Projects/actCpuOffload/native/tests/test_adacode.cpp)）：65,536 全 `uint16` 位型、特殊浮点（`±0.0`/Subnormal/`±Inf`/各 `NaN`）、奇偶长度（`0..16399`）、边界 `base_exp ∈ {0,1,250,254,255}`、`block_shift ∈ {3,4,10}`、ReLU 52%/96.3%、损坏包拒识；`encode`/`encode_parallel(2T,4T)` 与基线逐字节比对 | **0 警告，PASS（0.12s）** |
-| **强制标量路径回归** | `-DACT_CODEC_FORCE_SCALAR=ON` 编译并运行 `ctest` 与 `bench_adacode` | **0 警告，PASS（0.15s）** |
-| **ASan + UBSan 内存与并发检查** | `-DCMAKE_BUILD_TYPE=RelWithDebInfo -fsanitize=address,undefined` 编译并运行 `ctest` | **0 越界/UB/数据竞争，PASS（0.70s）** |
-| **Python ↔ C++ 跨语言逐字节互通** | 全 8 类合成算子 × 3 选择器 = 24 组用例对比 `AdaCodeCodec` 与 `./build/adacode_cli` 产物及交叉解码；`python3 -m unittest discover -s tests -v` | **24/24 逐字节一致，Python 23/23 OK** |
+| **Release ARM64-NEON 差分测试** | `ctest`（[test_adacode.cpp](file:///Users/leyang/Projects/actCpuOffload/native/tests/test_adacode.cpp)）：65,536 全 `uint16` 位型、特殊浮点（`±0.0`/Subnormal/`±Inf`/各 `NaN`）、奇偶长度（`0..16399`）、边界 `base_exp ∈ {0,1,250,254,255}`、`block_shift ∈ {3,4,10}`、ReLU 52%/96.3%、损坏包拒识；`encode`/`encode_parallel(2T,4T)` 与基线逐字节比对 | **0 警告，PASS** |
+| **x86_64 AVX2 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64` 编译（`SIMD=x86-AVX2`）+ `arch -x86_64` 运行 `test_adacode` 及 `Python ↔ x86_64 adacode_cli` 全 24 组算子×选择器逐字节对比 | **0 警告，PASS（24/24 一致）** |
+| **x86_64 SSSE3 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64 -DACT_CODEC_ENABLE_AVX2=OFF` 编译（`SIMD=x86-SSSE3`）+ `arch -x86_64` 运行 `test_adacode` 与 `bench_adacode`（Rosetta 2 下无 256-bit 拆分惩罚，单核达 `8.3–13.0 GB/s` 编 / `9.7–14.0 GB/s` 解，4T 达 `25.4–30.4` / `28.4–37.4 GB/s`） | **0 警告，PASS** |
+| **强制标量路径回归** | `-DACT_CODEC_FORCE_SCALAR=ON` 编译（`SIMD=Scalar`）并运行 `test_adacode` | **0 警告，PASS** |
+| **ASan + UBSan 内存与并发检查** | `-DCMAKE_BUILD_TYPE=RelWithDebInfo -fsanitize=address,undefined` 编译并运行 `ctest` | **0 越界/UB/数据竞争，PASS（0.86s）** |
+| **Python ↔ C++ 跨语言逐字节互通** | 全 8 类合成算子 × 3 选择器 = 24 组用例对比 `AdaCodeCodec` 与 C++ `adacode_cli` 产物及交叉解码；`python3 -m unittest discover -s tests -v` | **24/24 逐字节一致，Python 23/23 OK** |
 
 ### 5.2 优化前后消融对比（[bench_compare.cpp](file:///Users/leyang/Projects/actCpuOffload/native/bench/bench_compare.cpp) Part A，20 次迭代预分配缓冲）
 
@@ -192,20 +216,30 @@
 ## 8. 可复现构建、验证与对比命令
 
 ```bash
-# 1. Release 构建（ARM64 默认启用 NEON，x86 自动走优化标量）并运行测试与基准
+# 1. Release 构建（ARM64 默认启用 NEON，x86_64 默认启用 AVX2）并运行测试与基准
 cmake -S native -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/bench_adacode
 ./build/bench_compare
 
-# 2. 强制标量路径对比与验证
+# 2. x86_64 交叉构建 / 验证（macOS Rosetta 2 示例；Native x86_64 Linux 直接走第 1 步即可）
+cmake -S native -B build_x86_avx2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64
+cmake --build build_x86_avx2 --target test_adacode bench_adacode adacode_cli -j
+arch -x86_64 ./build_x86_avx2/test_adacode
+
+# 若需在不支持 AVX2 的老旧 x86 CPU 上使用 SSSE3：
+cmake -S native -B build_x86_ssse3 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DACT_CODEC_ENABLE_AVX2=OFF
+cmake --build build_x86_ssse3 --target test_adacode bench_adacode -j
+arch -x86_64 ./build_x86_ssse3/test_adacode
+
+# 3. 强制标量路径对比与验证
 cmake -S native -B build_scalar -DCMAKE_BUILD_TYPE=Release -DACT_CODEC_FORCE_SCALAR=ON && cmake --build build_scalar -j
 ctest --test-dir build_scalar --output-on-failure && ./build_scalar/bench_adacode
 
-# 3. ASan + UBSan 内存与并发检查
+# 4. ASan + UBSan 内存与并发检查
 cmake -S native -B build_asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" && cmake --build build_asan -j
 ctest --test-dir build_asan --output-on-failure
 
-# 4. Python 单元测试（含协议互通校验）
+# 5. Python 单元测试（含协议互通校验）
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```

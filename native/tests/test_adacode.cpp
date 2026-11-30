@@ -234,6 +234,7 @@ int main() {
     bad_hdr[0] = 'X';
     REQUIRE(!act_codec::decode(bad_hdr.data(), bad_hdr.size(), bad_out));
 
-    std::cout << "test_adacode: ALL TESTS PASSED (including byte-for-byte baseline equivalence)\n";
+    std::cout << "test_adacode: ALL TESTS PASSED (SIMD=" << act_codec::simd_backend_name()
+              << ", byte-for-byte baseline equivalence)\n";
     return 0;
 }

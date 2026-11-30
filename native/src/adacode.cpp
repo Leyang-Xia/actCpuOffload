@@ -15,12 +15,32 @@
 #include <utility>
 #include <vector>
 
-#if defined(__aarch64__) && !defined(ACT_CODEC_FORCE_SCALAR)
+#if defined(ACT_CODEC_FORCE_SCALAR)
+#define ACT_CODEC_USE_NEON 0
+#define ACT_CODEC_USE_AVX2 0
+#define ACT_CODEC_USE_SSSE3 0
+#elif defined(__aarch64__)
 #define ACT_CODEC_USE_NEON 1
+#define ACT_CODEC_USE_AVX2 0
+#define ACT_CODEC_USE_SSSE3 0
 #include <arm_neon.h>
+#elif defined(__AVX2__)
+#define ACT_CODEC_USE_NEON 0
+#define ACT_CODEC_USE_AVX2 1
+#define ACT_CODEC_USE_SSSE3 0
+#include <immintrin.h>
+#elif defined(__SSSE3__)
+#define ACT_CODEC_USE_NEON 0
+#define ACT_CODEC_USE_AVX2 0
+#define ACT_CODEC_USE_SSSE3 1
+#include <tmmintrin.h>
 #else
 #define ACT_CODEC_USE_NEON 0
+#define ACT_CODEC_USE_AVX2 0
+#define ACT_CODEC_USE_SSSE3 0
 #endif
+
+#define ACT_CODEC_USE_X86_SIMD (ACT_CODEC_USE_AVX2 || ACT_CODEC_USE_SSSE3)
 
 #if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
     defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64) || defined(_M_ARM64) || defined(__i386__)
@@ -196,7 +216,7 @@ WorkerPool& get_worker_pool() {
     return pool;
 }
 
-#if ACT_CODEC_USE_NEON
+#if ACT_CODEC_USE_NEON || ACT_CODEC_USE_X86_SIMD
 constexpr std::array<uint8_t, 256> make_popcnt8() {
     std::array<uint8_t, 256> t{};
     for (uint32_t m = 0; m < 256; ++m) {
@@ -241,13 +261,20 @@ alignas(64) constexpr auto kPopcnt8 = make_popcnt8();
 alignas(64) constexpr auto kCompactTable = make_compact_table();
 alignas(64) constexpr auto kExpandTable = make_expand_table();
 
-alignas(16) constexpr uint8_t kLsbBitWeights[16] = {
-    1, 2, 4, 8, 16, 32, 64, 128,
-    1, 2, 4, 8, 16, 32, 64, 128,
-};
 alignas(16) constexpr uint8_t kMsbBitWeights[16] = {
     128, 64, 32, 16, 8, 4, 2, 1,
     128, 64, 32, 16, 8, 4, 2, 1,
+};
+alignas(16) constexpr uint8_t kDup1Idx[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+};
+#endif
+
+#if ACT_CODEC_USE_NEON
+alignas(16) constexpr uint8_t kLsbBitWeights[16] = {
+    1, 2, 4, 8, 16, 32, 64, 128,
+    1, 2, 4, 8, 16, 32, 64, 128,
 };
 alignas(16) constexpr int8_t kShift1Enc[16] = {
     7, 6, 5, 4, 3, 2, 1, 0,
@@ -263,10 +290,6 @@ alignas(16) constexpr int8_t kShift4Enc[16] = {
 };
 alignas(16) constexpr uint8_t kPack3Idx[8] = {2, 1, 0, 10, 9, 8, 0, 0};
 
-alignas(16) constexpr uint8_t kDup1Idx[16] = {
-    0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 1, 1, 1, 1, 1, 1,
-};
 alignas(16) constexpr uint8_t kDup2Idx[16] = {
     0, 0, 0, 0, 1, 1, 1, 1,
     2, 2, 2, 2, 3, 3, 3, 3,
@@ -291,6 +314,59 @@ alignas(16) constexpr int8_t kUnpack3LoShift[16] = {
     0, 0, -7, 0, 0, -6, 0, 0,
     0, 0, -7, 0, 0, -6, 0, 0,
 };
+#endif
+
+#if ACT_CODEC_USE_X86_SIMD
+alignas(16) constexpr int8_t kRev8Idx[16] = {
+    7, 6, 5, 4, 3, 2, 1, 0,
+    15, 14, 13, 12, 11, 10, 9, 8,
+};
+alignas(16) constexpr int8_t kMul2A[16] = {
+    4, 1, 4, 1, 4, 1, 4, 1,
+    4, 1, 4, 1, 4, 1, 4, 1,
+};
+alignas(16) constexpr int16_t kMul2B[8] = {
+    16, 1, 16, 1, 16, 1, 16, 1,
+};
+alignas(16) constexpr int8_t kPack2Idx[16] = {
+    0, 4, 8, 12, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+};
+alignas(16) constexpr int8_t kMul3A[16] = {
+    8, 1, 8, 1, 8, 1, 8, 1,
+    8, 1, 8, 1, 8, 1, 8, 1,
+};
+alignas(16) constexpr int16_t kMul3B[8] = {
+    64, 1, 64, 1, 64, 1, 64, 1,
+};
+alignas(16) constexpr int8_t kPack3IdxX86[16] = {
+    2, 1, 0, 10, 9, 8, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+};
+alignas(16) constexpr int8_t kMul4A[16] = {
+    16, 1, 16, 1, 16, 1, 16, 1,
+    16, 1, 16, 1, 16, 1, 16, 1,
+};
+#if ACT_CODEC_USE_AVX2
+alignas(32) constexpr int8_t kUnpack3Shuf256[32] = {
+    1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 2, 1, 2, 1, 6, 2,
+    4, 3, 4, 3, 4, 3, 5, 4, 5, 4, 5, 4, 5, 4, 6, 5,
+};
+alignas(32) constexpr uint16_t kUnpack3Mul256[16] = {
+    8, 64, 512, 16, 128, 1024, 8192, 256,
+    8, 64, 512, 16, 128, 1024, 8192, 256,
+};
+#else
+alignas(16) constexpr int8_t kUnpack3ShufLo[16] = {
+    1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 2, 1, 2, 1, 6, 2,
+};
+alignas(16) constexpr int8_t kUnpack3ShufHi[16] = {
+    4, 3, 4, 3, 4, 3, 5, 4, 5, 4, 5, 4, 5, 4, 6, 5,
+};
+alignas(16) constexpr uint16_t kUnpack3Mul128[8] = {
+    8, 64, 512, 16, 128, 1024, 8192, 256,
+};
+#endif
 #endif
 
 std::pair<uint8_t, uint64_t> best_contiguous_window(const uint32_t hist[256], uint32_t width, uint32_t min_exp) {
@@ -633,6 +709,123 @@ inline uint8x16_t unpack_codes16_neon(const uint8_t* exp_ptr) {
         return vcombine_u8(vzip1_u8(hi, lo), vzip2_u8(hi, lo));
     }
 }
+#elif ACT_CODEC_USE_X86_SIMD
+inline void split_bf16_16_x86(const uint16_t* ptr, __m128i& sm, __m128i& exp) {
+#if ACT_CODEC_USE_AVX2
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+    const __m256i sm16 = _mm256_or_si256(
+        _mm256_and_si256(_mm256_srli_epi16(v, 8), _mm256_set1_epi16(0x0080)),
+        _mm256_and_si256(v, _mm256_set1_epi16(0x007F)));
+    const __m256i exp16 = _mm256_and_si256(_mm256_srli_epi16(v, 7), _mm256_set1_epi16(0x00FF));
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(sm16, exp16), 0xD8);
+    sm = _mm256_castsi256_si128(packed);
+    exp = _mm256_extracti128_si256(packed, 1);
+#else
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 8));
+    const __m128i m80 = _mm_set1_epi16(0x0080);
+    const __m128i m7f = _mm_set1_epi16(0x007F);
+    const __m128i mff = _mm_set1_epi16(0x00FF);
+    const __m128i sm0 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(v0, 8), m80), _mm_and_si128(v0, m7f));
+    const __m128i sm1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(v1, 8), m80), _mm_and_si128(v1, m7f));
+    const __m128i ex0 = _mm_and_si128(_mm_srli_epi16(v0, 7), mff);
+    const __m128i ex1 = _mm_and_si128(_mm_srli_epi16(v1, 7), mff);
+    sm = _mm_packus_epi16(sm0, sm1);
+    exp = _mm_packus_epi16(ex0, ex1);
+#endif
+}
+
+template <int NBITS>
+inline void pack_codes16_x86(__m128i codes, uint8_t* exp_out) {
+    if constexpr (NBITS == 1) {
+        const __m128i rev = _mm_shuffle_epi8(codes, _mm_load_si128(reinterpret_cast<const __m128i*>(kRev8Idx)));
+        const __m128i shifted = _mm_slli_epi16(rev, 7);
+        const uint16_t out2 = static_cast<uint16_t>(_mm_movemask_epi8(shifted));
+        std::memcpy(exp_out, &out2, 2);
+    } else if constexpr (NBITS == 2) {
+        const __m128i t1 = _mm_maddubs_epi16(codes, _mm_load_si128(reinterpret_cast<const __m128i*>(kMul2A)));
+        const __m128i t2 = _mm_madd_epi16(t1, _mm_load_si128(reinterpret_cast<const __m128i*>(kMul2B)));
+        const __m128i shuf = _mm_shuffle_epi8(t2, _mm_load_si128(reinterpret_cast<const __m128i*>(kPack2Idx)));
+        const uint32_t out4 = static_cast<uint32_t>(_mm_cvtsi128_si32(shuf));
+        std::memcpy(exp_out, &out4, 4);
+    } else if constexpr (NBITS == 3) {
+        const __m128i t1 = _mm_maddubs_epi16(codes, _mm_load_si128(reinterpret_cast<const __m128i*>(kMul3A)));
+        const __m128i t2 = _mm_madd_epi16(t1, _mm_load_si128(reinterpret_cast<const __m128i*>(kMul3B)));
+        const __m128i pk = _mm_or_si128(_mm_slli_epi64(t2, 12), _mm_srli_epi64(t2, 32));
+        const __m128i shuf = _mm_shuffle_epi8(pk, _mm_load_si128(reinterpret_cast<const __m128i*>(kPack3IdxX86)));
+        const uint64_t out6 = static_cast<uint64_t>(_mm_cvtsi128_si64(shuf));
+        std::memcpy(exp_out, &out6, 6);
+    } else {
+        const __m128i t1 = _mm_maddubs_epi16(codes, _mm_load_si128(reinterpret_cast<const __m128i*>(kMul4A)));
+        const __m128i packed = _mm_packus_epi16(t1, t1);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(exp_out), packed);
+    }
+}
+
+template <int NBITS>
+inline __m128i unpack_codes16_x86(const uint8_t* exp_ptr) {
+    if constexpr (NBITS == 1) {
+        uint16_t raw16;
+        std::memcpy(&raw16, exp_ptr, 2);
+        const __m128i dup = _mm_shuffle_epi8(
+            _mm_cvtsi32_si128(static_cast<int>(raw16)),
+            _mm_load_si128(reinterpret_cast<const __m128i*>(kDup1Idx)));
+        const __m128i msb_w = _mm_load_si128(reinterpret_cast<const __m128i*>(kMsbBitWeights));
+        return _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(dup, msb_w), msb_w), _mm_set1_epi8(1));
+    } else if constexpr (NBITS == 2) {
+        uint32_t raw32;
+        std::memcpy(&raw32, exp_ptr, 4);
+        const __m128i v = _mm_cvtsi32_si128(static_cast<int>(raw32));
+        const __m128i m3 = _mm_set1_epi8(0x03);
+        const __m128i g0 = _mm_and_si128(_mm_srli_epi16(v, 6), m3);
+        const __m128i g1 = _mm_and_si128(_mm_srli_epi16(v, 4), m3);
+        const __m128i g2 = _mm_and_si128(_mm_srli_epi16(v, 2), m3);
+        const __m128i g3 = _mm_and_si128(v, m3);
+        return _mm_unpacklo_epi16(_mm_unpacklo_epi8(g0, g1), _mm_unpacklo_epi8(g2, g3));
+    } else if constexpr (NBITS == 3) {
+        uint32_t w0;
+        uint16_t w1;
+        std::memcpy(&w0, exp_ptr, 4);
+        std::memcpy(&w1, exp_ptr + 4, 2);
+        const uint64_t raw64 = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+#if ACT_CODEC_USE_AVX2
+        const __m256i raw256 = _mm256_broadcastq_epi64(_mm_cvtsi64_si128(static_cast<int64_t>(raw64)));
+        const __m256i words = _mm256_shuffle_epi8(
+            raw256, _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Shuf256)));
+        const __m256i shifted = _mm256_mulhi_epu16(
+            words, _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Mul256)));
+        const __m256i masked = _mm256_and_si256(shifted, _mm256_set1_epi16(7));
+        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(masked, masked), 0xD8);
+        return _mm256_castsi256_si128(packed);
+#else
+        const __m128i raw128 = _mm_cvtsi64_si128(static_cast<int64_t>(raw64));
+        const __m128i mul128 = _mm_load_si128(reinterpret_cast<const __m128i*>(kUnpack3Mul128));
+        const __m128i seven16 = _mm_set1_epi16(7);
+        const __m128i w_lo = _mm_and_si128(
+            _mm_mulhi_epu16(_mm_shuffle_epi8(raw128, _mm_load_si128(reinterpret_cast<const __m128i*>(kUnpack3ShufLo))), mul128),
+            seven16);
+        const __m128i w_hi = _mm_and_si128(
+            _mm_mulhi_epu16(_mm_shuffle_epi8(raw128, _mm_load_si128(reinterpret_cast<const __m128i*>(kUnpack3ShufHi))), mul128),
+            seven16);
+        return _mm_packus_epi16(w_lo, w_hi);
+#endif
+    } else {
+        const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(exp_ptr));
+        const __m128i m0f = _mm_set1_epi8(0x0F);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), m0f);
+        const __m128i lo = _mm_and_si128(v, m0f);
+        return _mm_unpacklo_epi8(hi, lo);
+    }
+}
+
+inline void reassemble_bf16_16_x86(__m128i sm, __m128i exp, uint16_t* out_ptr) {
+    const __m128i m7f = _mm_set1_epi8(0x7F);
+    const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+    const __m128i lo_b = _mm_or_si128(_mm_and_si128(sm, m7f), _mm_and_si128(_mm_slli_epi16(exp, 7), m80));
+    const __m128i hi_b = _mm_or_si128(_mm_and_si128(sm, m80), _mm_and_si128(_mm_srli_epi16(exp, 1), m7f));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_ptr), _mm_unpacklo_epi8(lo_b, hi_b));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_ptr + 8), _mm_unpackhi_epi8(lo_b, hi_b));
+}
 #endif
 
 template <int NBITS, bool ZERO_AWARE>
@@ -663,6 +856,12 @@ bool encode_block_range_impl(
     const uint8x16_t v_one = vdupq_n_u8(1u);
     const uint8x16_t v_two = vdupq_n_u8(2u);
     const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
+#elif ACT_CODEC_USE_X86_SIMD
+    const __m128i v_base = _mm_set1_epi8(static_cast<char>(base_exp));
+    const __m128i v_eff_m1 = _mm_set1_epi8(static_cast<char>(eff_width - 1u));
+    const __m128i v_zero = _mm_setzero_si128();
+    const __m128i v_one = _mm_set1_epi8(1);
+    const __m128i v_two = _mm_set1_epi8(2);
 #endif
 
     for (size_t b = b_start; b < b_end; ++b) {
@@ -703,6 +902,38 @@ bool encode_block_range_impl(
             exc_ptr += kPopcnt8[mask_lo];
             const uint8x8_t packed_hi = vtbl1_u8(vget_high_u8(exp), vld1_u8(kCompactTable[mask_hi].data()));
             vst1_u8(exc_ptr, packed_hi);
+            exc_ptr += kPopcnt8[mask_hi];
+        }
+#elif ACT_CODEC_USE_X86_SIMD
+        for (; i + 16 <= elem_end; i += 16) {
+            __m128i sm, exp;
+            split_bf16_16_x86(data + i, sm, exp);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(sign_mass + i), sm);
+
+            const __m128i diff = _mm_sub_epi8(exp, v_base);
+            const __m128i in_win = _mm_cmpeq_epi8(_mm_subs_epu8(diff, v_eff_m1), v_zero);
+            __m128i codes;
+            if constexpr (ZERO_AWARE) {
+                const __m128i is_zero = _mm_cmpeq_epi8(exp, v_zero);
+                const __m128i in_nz = _mm_andnot_si128(is_zero, in_win);
+                const __m128i nz_code = _mm_and_si128(_mm_add_epi8(diff, v_two), in_nz);
+                codes = _mm_or_si128(_mm_and_si128(is_zero, v_one), nz_code);
+            } else {
+                codes = _mm_and_si128(_mm_add_epi8(diff, v_one), in_win);
+            }
+
+            pack_codes16_x86<NBITS>(codes, exp_data + (i >> 3) * NBITS);
+
+            const uint32_t masks = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(codes, v_zero)));
+            const uint32_t mask_lo = masks & 0xFFu;
+            const uint32_t mask_hi = (masks >> 8) & 0xFFu;
+            const __m128i packed_lo = _mm_shuffle_epi8(
+                exp, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kCompactTable[mask_lo].data())));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(exc_ptr), packed_lo);
+            exc_ptr += kPopcnt8[mask_lo];
+            const __m128i packed_hi = _mm_shuffle_epi8(
+                _mm_srli_si128(exp, 8), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kCompactTable[mask_hi].data())));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(exc_ptr), packed_hi);
             exc_ptr += kPopcnt8[mask_hi];
         }
 #endif
@@ -835,6 +1066,9 @@ bool decode_block_range_impl(
 #if ACT_CODEC_USE_NEON
     const uint8x16_t v_code_lut = vld1q_u8(code_lut);
     const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
+#elif ACT_CODEC_USE_X86_SIMD
+    const __m128i v_code_lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(code_lut));
+    const __m128i v_zero = _mm_setzero_si128();
 #endif
 
     for (size_t b = b_start; b < b_end; ++b) {
@@ -877,6 +1111,40 @@ bool decode_block_range_impl(
                 res.val[0] = vsliq_n_u8(sm, exp, 7);
                 res.val[1] = vsriq_n_u8(sm, exp, 1);
                 vst2q_u8(reinterpret_cast<uint8_t*>(out + i), res);
+            }
+        }
+#elif ACT_CODEC_USE_X86_SIMD
+        if (exc_cursor == exc_block_end) {
+            for (; i + 16 <= elem_end; i += 16) {
+                const __m128i codes = unpack_codes16_x86<NBITS>(exp_data + (i >> 3) * NBITS);
+                if (_mm_movemask_epi8(_mm_cmpeq_epi8(codes, v_zero)) != 0) {
+                    return false;
+                }
+                const __m128i exp = _mm_shuffle_epi8(v_code_lut, codes);
+                const __m128i sm = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sign_mass + i));
+                reassemble_bf16_16_x86(sm, exp, out + i);
+            }
+        } else {
+            for (; i + 16 <= elem_end && exc_cursor + 16 <= total_num_exceptions; i += 16) {
+                const __m128i codes = unpack_codes16_x86<NBITS>(exp_data + (i >> 3) * NBITS);
+                __m128i exp = _mm_shuffle_epi8(v_code_lut, codes);
+                const __m128i is_exc = _mm_cmpeq_epi8(codes, v_zero);
+                const uint32_t masks = static_cast<uint32_t>(_mm_movemask_epi8(is_exc));
+                const uint32_t mask_lo = masks & 0xFFu;
+                const uint32_t mask_hi = (masks >> 8) & 0xFFu;
+                const __m128i exc_lo = _mm_shuffle_epi8(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(invalid_exp + exc_cursor)),
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kExpandTable[mask_lo].data())));
+                exc_cursor += kPopcnt8[mask_lo];
+                const __m128i exc_hi = _mm_shuffle_epi8(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(invalid_exp + exc_cursor)),
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kExpandTable[mask_hi].data())));
+                exc_cursor += kPopcnt8[mask_hi];
+                const __m128i exc_vals = _mm_unpacklo_epi64(exc_lo, exc_hi);
+                exp = _mm_or_si128(_mm_and_si128(is_exc, exc_vals), _mm_andnot_si128(is_exc, exp));
+
+                const __m128i sm = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sign_mass + i));
+                reassemble_bf16_16_x86(sm, exp, out + i);
             }
         }
 #endif
@@ -965,6 +1233,18 @@ bool dispatch_decode_block_range(
 }
 
 }  // namespace
+
+const char* simd_backend_name() {
+#if ACT_CODEC_USE_NEON
+    return "ARM64-NEON";
+#elif ACT_CODEC_USE_AVX2
+    return "x86-AVX2";
+#elif ACT_CODEC_USE_SSSE3
+    return "x86-SSSE3";
+#else
+    return "Scalar";
+#endif
+}
 
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
     uint32_t h0[256] = {0};
