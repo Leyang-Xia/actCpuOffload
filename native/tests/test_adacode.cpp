@@ -1,4 +1,5 @@
 #include "act_codec/adacode.hpp"
+#include "../bench/adacode_baseline.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -17,18 +18,27 @@
 
 namespace {
 
+act_codec_baseline::Selector to_base_selector(act_codec::Selector s) {
+    switch (s) {
+        case act_codec::Selector::AdacodeTopK: return act_codec_baseline::Selector::AdacodeTopK;
+        case act_codec::Selector::ContiguousOpt: return act_codec_baseline::Selector::ContiguousOpt;
+        case act_codec::Selector::ZeroAware: return act_codec_baseline::Selector::ZeroAware;
+    }
+    return act_codec_baseline::Selector::ContiguousOpt;
+}
+
 std::vector<uint16_t> make_narrow_bf16(size_t n, uint8_t center_exp, uint32_t seed) {
     std::mt19937 rng(seed);
     std::vector<uint16_t> out(n);
     for (size_t i = 0; i < n; ++i) {
         const uint32_t r = rng() % 1000;
         uint8_t exp = center_exp;
-        if (r < 40) exp = center_exp - 2;
-        else if (r < 220) exp = center_exp - 1;
+        if (r < 40) exp = static_cast<uint8_t>(center_exp - 2);
+        else if (r < 220) exp = static_cast<uint8_t>(center_exp - 1);
         else if (r < 680) exp = center_exp;
-        else if (r < 920) exp = center_exp + 1;
-        else if (r < 985) exp = center_exp + 2;
-        else exp = center_exp + 6;  // rare outlier
+        else if (r < 920) exp = static_cast<uint8_t>(center_exp + 1);
+        else if (r < 985) exp = static_cast<uint8_t>(center_exp + 2);
+        else exp = static_cast<uint8_t>(center_exp + 6);
         const uint16_t sign = static_cast<uint16_t>(rng() & 1u);
         const uint16_t mant = static_cast<uint16_t>(rng() & 0x7Fu);
         out[i] = static_cast<uint16_t>((sign << 15) | (static_cast<uint16_t>(exp) << 7) | mant);
@@ -36,9 +46,55 @@ std::vector<uint16_t> make_narrow_bf16(size_t n, uint8_t center_exp, uint32_t se
     return out;
 }
 
-void assert_roundtrip(const std::vector<uint16_t>& input, const act_codec::EncodeOptions& opts, const act_codec::Prior* prior = nullptr) {
+std::vector<uint16_t> make_relu_bf16(size_t n, uint32_t zero_permille, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint16_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rng() % 1000;
+        if (r < zero_permille) {
+            out[i] = (r % 11 == 0) ? 0x8000u : 0x0000u;
+            continue;
+        }
+        const uint8_t exp = static_cast<uint8_t>(122 + (r % 6));
+        const uint16_t mant = static_cast<uint16_t>(rng() & 0x7Fu);
+        out[i] = static_cast<uint16_t>((static_cast<uint16_t>(exp) << 7) | mant);
+    }
+    return out;
+}
+
+void assert_roundtrip_and_equiv(
+    const std::vector<uint16_t>& input,
+    const act_codec::EncodeOptions& opts,
+    const act_codec::Prior* prior = nullptr) {
+    act_codec_baseline::EncodeOptions bopts;
+    bopts.selector = to_base_selector(opts.selector);
+    bopts.fixed_nbits = opts.fixed_nbits;
+    bopts.block_shift = opts.block_shift;
+    bopts.fallback_on_expansion = opts.fallback_on_expansion;
+    bopts.codebook_version = opts.codebook_version;
+
+    act_codec_baseline::Prior bprior;
+    const act_codec_baseline::Prior* bprior_ptr = nullptr;
+    if (prior != nullptr) {
+        bprior.nbits = prior->nbits;
+        bprior.base_exp = prior->base_exp;
+        bprior.zero_aware = prior->zero_aware;
+        bprior.codebook_version = prior->codebook_version;
+        bprior_ptr = &bprior;
+    }
+
+    std::vector<uint8_t> encoded_base;
+    act_codec_baseline::encode(input.data(), input.size(), encoded_base, bopts, bprior_ptr);
+
     std::vector<uint8_t> encoded;
     act_codec::encode(input.data(), input.size(), encoded, opts, prior);
+    REQUIRE(encoded == encoded_base);
+
+    for (size_t threads : {size_t{2}, size_t{4}}) {
+        std::vector<uint8_t> encoded_mt;
+        act_codec::encode_parallel(input.data(), input.size(), encoded_mt, threads, opts, prior);
+        REQUIRE(encoded_mt == encoded_base);
+    }
 
     std::vector<uint16_t> decoded_st;
     act_codec::Header hdr_st;
@@ -69,11 +125,11 @@ int main() {
         opts.fallback_on_expansion = false;
         for (uint8_t nb = 1; nb <= 4; ++nb) {
             opts.fixed_nbits = nb;
-            assert_roundtrip(all_u16, opts);
+            assert_roundtrip_and_equiv(all_u16, opts);
         }
         opts.fixed_nbits = 0;
         opts.fallback_on_expansion = true;
-        assert_roundtrip(all_u16, opts);
+        assert_roundtrip_and_equiv(all_u16, opts);
     }
 
     // 2. Special BF16 values (+0.0, -0.0, subnormals, +-Inf, distinct NaN payloads).
@@ -86,31 +142,64 @@ int main() {
         act_codec::EncodeOptions opts;
         opts.fixed_nbits = nb;
         opts.fallback_on_expansion = false;
-        assert_roundtrip(specials, opts);
+        assert_roundtrip_and_equiv(specials, opts);
     }
 
-    // 3. Odd and boundary lengths around 8-element lanes and 1024-element blocks.
-    for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}, size_t{1023}, size_t{1024}, size_t{1025}, size_t{4097}}) {
+    // 3. Odd and boundary lengths around 8-element lanes, 16-element SIMD chunks, and blocks.
+    for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{32}, size_t{33}, size_t{1023}, size_t{1024}, size_t{1025}, size_t{4097}, size_t{16399}}) {
         auto buf = make_narrow_bf16(len, 127, static_cast<uint32_t>(len + 17));
         act_codec::EncodeOptions opts;
         opts.selector = act_codec::Selector::ContiguousOpt;
-        assert_roundtrip(buf, opts);
+        assert_roundtrip_and_equiv(buf, opts);
     }
 
-    // 4. Historical prior reuse under distribution shift (with many unseen exceptions).
+    // 4. Degenerate base_exp boundary priors (0, 1, 250, 254, 255) & small block_shift (3, 4).
+    for (uint8_t bshift : {uint8_t{3}, uint8_t{4}, uint8_t{10}}) {
+        for (uint8_t base_exp : {uint8_t{0}, uint8_t{1}, uint8_t{250}, uint8_t{254}, uint8_t{255}}) {
+            for (bool za : {false, true}) {
+                for (uint8_t nb = 1; nb <= 4; ++nb) {
+                    act_codec::Prior p;
+                    p.nbits = nb;
+                    p.base_exp = base_exp;
+                    p.zero_aware = za;
+                    p.codebook_version = 3;
+                    act_codec::EncodeOptions opts;
+                    opts.block_shift = bshift;
+                    opts.fallback_on_expansion = false;
+                    assert_roundtrip_and_equiv(all_u16, opts, &p);
+                }
+            }
+        }
+    }
+
+    // 5. ReLU sparse bimodal distributions (52% zero and 96.3% zero) across all selectors.
+    for (uint32_t zperm : {520u, 963u}) {
+        auto relu = make_relu_bf16(32777, zperm, 42 + zperm);
+        for (auto sel : {act_codec::Selector::AdacodeTopK, act_codec::Selector::ContiguousOpt, act_codec::Selector::ZeroAware}) {
+            act_codec::EncodeOptions opts;
+            opts.selector = sel;
+            assert_roundtrip_and_equiv(relu, opts);
+        }
+    }
+
+    // 6. Historical prior reuse under distribution shift (with many unseen exceptions + expansion abort).
     auto step0 = make_narrow_bf16(16384, 125, 101);
     auto step_shifted = make_narrow_bf16(16384, 134, 202);
     auto prior = act_codec::fit_prior(step0.data(), step0.size(), act_codec::Selector::ContiguousOpt, 0, 7);
     act_codec::EncodeOptions reuse_opts;
     reuse_opts.fallback_on_expansion = false;
-    assert_roundtrip(step_shifted, reuse_opts, &prior);
+    assert_roundtrip_and_equiv(step_shifted, reuse_opts, &prior);
+    reuse_opts.fallback_on_expansion = true;
+    assert_roundtrip_and_equiv(step_shifted, reuse_opts, &prior);
 
-    // 5. Incompressible random buffer triggers Raw Fallback (nbits == 0).
+    // 7. Incompressible random buffer triggers Raw Fallback (nbits == 0).
     std::mt19937 rng(999);
     std::vector<uint16_t> noise(16384);
     for (auto& v : noise) {
         v = static_cast<uint16_t>(rng() & 0xFFFFu);
     }
+    act_codec::EncodeOptions noise_opts;
+    assert_roundtrip_and_equiv(noise, noise_opts);
     std::vector<uint8_t> noise_enc;
     act_codec::encode(noise.data(), noise.size(), noise_enc);
     std::vector<uint16_t> noise_dec;
@@ -119,12 +208,32 @@ int main() {
     REQUIRE(noise_hdr.nbits == 0);
     REQUIRE(noise_dec == noise);
 
-    // 6. Parallel decode on multi-block compressed buffer.
+    // 8. Multi-block compressed buffer & reused output vector across shrinking/growing calls.
     auto big = make_narrow_bf16(262144, 127, 777);
     act_codec::EncodeOptions big_opts;
     big_opts.selector = act_codec::Selector::ContiguousOpt;
-    assert_roundtrip(big, big_opts);
+    assert_roundtrip_and_equiv(big, big_opts);
 
-    std::cout << "test_adacode: ALL TESTS PASSED\n";
+    std::vector<uint8_t> reused_enc;
+    std::vector<uint16_t> reused_dec;
+    act_codec::encode(big.data(), big.size(), reused_enc, big_opts);
+    REQUIRE(act_codec::decode(reused_enc.data(), reused_enc.size(), reused_dec));
+    REQUIRE(reused_dec == big);
+    act_codec::encode(specials.data(), specials.size(), reused_enc, reuse_opts);
+    REQUIRE(act_codec::decode(reused_enc.data(), reused_enc.size(), reused_dec));
+    REQUIRE(reused_dec == specials);
+    act_codec::encode(big.data(), big.size(), reused_enc, big_opts);
+    REQUIRE(act_codec::decode(reused_enc.data(), reused_enc.size(), reused_dec));
+    REQUIRE(reused_dec == big);
+
+    // 9. Corrupted / truncated payloads fail cleanly without crash.
+    std::vector<uint16_t> bad_out;
+    REQUIRE(!act_codec::decode(reused_enc.data(), 8, bad_out));
+    REQUIRE(!act_codec::decode(reused_enc.data(), reused_enc.size() - 1, bad_out));
+    auto bad_hdr = reused_enc;
+    bad_hdr[0] = 'X';
+    REQUIRE(!act_codec::decode(bad_hdr.data(), bad_hdr.size(), bad_out));
+
+    std::cout << "test_adacode: ALL TESTS PASSED (including byte-for-byte baseline equivalence)\n";
     return 0;
 }

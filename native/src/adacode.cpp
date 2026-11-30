@@ -2,38 +2,296 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
+
+#if defined(__aarch64__) && !defined(ACT_CODEC_FORCE_SCALAR)
+#define ACT_CODEC_USE_NEON 1
+#include <arm_neon.h>
+#else
+#define ACT_CODEC_USE_NEON 0
+#endif
+
+#if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
+    defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64) || defined(_M_ARM64) || defined(__i386__)
+#define ACT_CODEC_LITTLE_ENDIAN 1
+#else
+#define ACT_CODEC_LITTLE_ENDIAN 0
+#endif
 
 namespace act_codec {
 
 namespace {
 
 inline void write_u16_le(uint8_t* dst, uint16_t v) {
+#if ACT_CODEC_LITTLE_ENDIAN
+    std::memcpy(dst, &v, 2);
+#else
     dst[0] = static_cast<uint8_t>(v & 0xFF);
     dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+#endif
 }
 
 inline void write_u32_le(uint8_t* dst, uint32_t v) {
+#if ACT_CODEC_LITTLE_ENDIAN
+    std::memcpy(dst, &v, 4);
+#else
     dst[0] = static_cast<uint8_t>(v & 0xFF);
     dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
     dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
     dst[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+#endif
 }
 
+#if !ACT_CODEC_LITTLE_ENDIAN
 inline uint16_t read_u16_le(const uint8_t* src) {
     return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
 }
+#endif
 
 inline uint32_t read_u32_le(const uint8_t* src) {
+#if ACT_CODEC_LITTLE_ENDIAN
+    uint32_t v;
+    std::memcpy(&v, src, 4);
+    return v;
+#else
     return static_cast<uint32_t>(src[0]) |
            (static_cast<uint32_t>(src[1]) << 8) |
            (static_cast<uint32_t>(src[2]) << 16) |
            (static_cast<uint32_t>(src[3]) << 24);
+#endif
 }
+
+struct RawScratch {
+    std::unique_ptr<uint8_t[]> ptr;
+    size_t cap = 0;
+
+    uint8_t* ensure(size_t need) {
+        if (need > cap) {
+            size_t next_cap = std::max(need, cap ? cap * 2 : size_t{4096});
+            ptr.reset(new uint8_t[next_cap]);
+            cap = next_cap;
+        }
+        return ptr.get();
+    }
+};
+
+RawScratch& tls_scratch() {
+    thread_local RawScratch s;
+    return s;
+}
+
+class WorkerPool {
+   public:
+    explicit WorkerPool(size_t max_threads)
+        : slots_(std::make_unique<WorkerSlot[]>(max_threads)) {
+        threads_.reserve(max_threads);
+        for (size_t i = 0; i < max_threads; ++i) {
+            threads_.emplace_back([this, i]() { worker_loop(i); });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+        for (auto& th : threads_) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    }
+
+    size_t max_workers() const { return threads_.size() + 1; }
+
+    template <typename Fn>
+    void run(size_t requested_workers, Fn&& fn) {
+        std::lock_guard<std::mutex> call_lk(call_mtx_);
+        const size_t workers = std::min(requested_workers, threads_.size() + 1);
+        std::function<void(size_t, RawScratch&)> wrapped(std::forward<Fn>(fn));
+        const size_t active = workers - 1;
+        remaining_.store(active, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            active_workers_ = active;
+            fn_ = &wrapped;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+
+        wrapped(0, caller_scratch_);
+
+        if (remaining_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> dlk(done_mtx_);
+            cv_done_.wait(dlk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            active_workers_ = 0;
+            fn_ = nullptr;
+        }
+    }
+
+   private:
+    struct alignas(64) WorkerSlot {
+        RawScratch scratch;
+    };
+
+    void worker_loop(size_t slot_idx) {
+        uint64_t seen_epoch = 0;
+        const size_t tid = slot_idx + 1;
+        for (;;) {
+            bool participate = false;
+            const std::function<void(size_t, RawScratch&)>* local_fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_work_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) {
+                    return;
+                }
+                seen_epoch = epoch_;
+                participate = (tid <= active_workers_) && (fn_ != nullptr);
+                local_fn = fn_;
+            }
+            if (participate) {
+                (*local_fn)(tid, slots_[slot_idx].scratch);
+                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> dlk(done_mtx_);
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex call_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_work_;
+    std::mutex done_mtx_;
+    std::condition_variable cv_done_;
+    std::atomic<size_t> remaining_{0};
+    uint64_t epoch_ = 0;
+    size_t active_workers_ = 0;
+    bool stop_ = false;
+    const std::function<void(size_t, RawScratch&)>* fn_ = nullptr;
+    RawScratch caller_scratch_;
+    std::unique_ptr<WorkerSlot[]> slots_;
+    std::vector<std::thread> threads_;
+};
+
+WorkerPool& get_worker_pool() {
+    static WorkerPool pool(std::max<size_t>(1, std::thread::hardware_concurrency()));
+    return pool;
+}
+
+#if ACT_CODEC_USE_NEON
+constexpr std::array<uint8_t, 256> make_popcnt8() {
+    std::array<uint8_t, 256> t{};
+    for (uint32_t m = 0; m < 256; ++m) {
+        uint8_t c = 0;
+        for (uint32_t b = 0; b < 8; ++b) {
+            c += static_cast<uint8_t>((m >> b) & 1u);
+        }
+        t[m] = c;
+    }
+    return t;
+}
+
+constexpr std::array<std::array<uint8_t, 8>, 256> make_compact_table() {
+    std::array<std::array<uint8_t, 8>, 256> t{};
+    for (uint32_t m = 0; m < 256; ++m) {
+        uint32_t k = 0;
+        for (uint32_t j = 0; j < 8; ++j) {
+            if ((m >> j) & 1u) {
+                t[m][k++] = static_cast<uint8_t>(j);
+            }
+        }
+    }
+    return t;
+}
+
+constexpr std::array<std::array<uint8_t, 8>, 256> make_expand_table() {
+    std::array<std::array<uint8_t, 8>, 256> t{};
+    for (uint32_t m = 0; m < 256; ++m) {
+        uint8_t k = 0;
+        for (uint32_t j = 0; j < 8; ++j) {
+            if ((m >> j) & 1u) {
+                t[m][j] = k++;
+            } else {
+                t[m][j] = 0xFFu;
+            }
+        }
+    }
+    return t;
+}
+
+alignas(64) constexpr auto kPopcnt8 = make_popcnt8();
+alignas(64) constexpr auto kCompactTable = make_compact_table();
+alignas(64) constexpr auto kExpandTable = make_expand_table();
+
+alignas(16) constexpr uint8_t kLsbBitWeights[16] = {
+    1, 2, 4, 8, 16, 32, 64, 128,
+    1, 2, 4, 8, 16, 32, 64, 128,
+};
+alignas(16) constexpr uint8_t kMsbBitWeights[16] = {
+    128, 64, 32, 16, 8, 4, 2, 1,
+    128, 64, 32, 16, 8, 4, 2, 1,
+};
+alignas(16) constexpr int8_t kShift1Enc[16] = {
+    7, 6, 5, 4, 3, 2, 1, 0,
+    7, 6, 5, 4, 3, 2, 1, 0,
+};
+alignas(16) constexpr int8_t kShift2Enc[16] = {
+    6, 4, 2, 0, 6, 4, 2, 0,
+    6, 4, 2, 0, 6, 4, 2, 0,
+};
+alignas(16) constexpr int8_t kShift4Enc[16] = {
+    4, 0, 4, 0, 4, 0, 4, 0,
+    4, 0, 4, 0, 4, 0, 4, 0,
+};
+alignas(16) constexpr uint8_t kPack3Idx[8] = {2, 1, 0, 10, 9, 8, 0, 0};
+
+alignas(16) constexpr uint8_t kDup1Idx[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+};
+alignas(16) constexpr uint8_t kDup2Idx[16] = {
+    0, 0, 0, 0, 1, 1, 1, 1,
+    2, 2, 2, 2, 3, 3, 3, 3,
+};
+alignas(16) constexpr int8_t kShift2Dec[16] = {
+    -6, -4, -2, 0, -6, -4, -2, 0,
+    -6, -4, -2, 0, -6, -4, -2, 0,
+};
+alignas(16) constexpr uint8_t kUnpack3HiIdx[16] = {
+    0, 0, 0, 1, 1, 1, 2, 2,
+    3, 3, 3, 4, 4, 4, 5, 5,
+};
+alignas(16) constexpr uint8_t kUnpack3LoIdx[16] = {
+    6, 6, 1, 6, 6, 2, 6, 6,
+    6, 6, 4, 6, 6, 5, 6, 6,
+};
+alignas(16) constexpr int8_t kUnpack3HiShift[16] = {
+    -5, -2, 1, -4, -1, 2, -3, 0,
+    -5, -2, 1, -4, -1, 2, -3, 0,
+};
+alignas(16) constexpr int8_t kUnpack3LoShift[16] = {
+    0, 0, -7, 0, 0, -6, 0, 0,
+    0, 0, -7, 0, 0, -6, 0, 0,
+};
+#endif
 
 std::pair<uint8_t, uint64_t> best_contiguous_window(const uint32_t hist[256], uint32_t width, uint32_t min_exp) {
     if (width == 0 || min_exp >= 256) {
@@ -63,6 +321,129 @@ std::pair<uint8_t, uint64_t> best_contiguous_window(const uint32_t hist[256], ui
         }
     }
     return {static_cast<uint8_t>(best_base), best_sum};
+}
+
+Prior fit_prior_from_hist(
+    const uint32_t hist[256],
+    size_t n,
+    Selector selector,
+    uint8_t fixed_nbits,
+    uint8_t codebook_version) {
+    Prior p;
+    p.codebook_version = codebook_version;
+    if (n == 0) {
+        p.nbits = (fixed_nbits >= 1 && fixed_nbits <= 4) ? fixed_nbits : 3;
+        p.base_exp = 123;
+        p.zero_aware = false;
+        return p;
+    }
+
+    const uint64_t total = static_cast<uint64_t>(n);
+
+    if (selector == Selector::AdacodeTopK) {
+        std::array<std::pair<uint32_t, uint32_t>, 256> ranked;
+        for (uint32_t e = 0; e < 256; ++e) {
+            ranked[e] = {hist[e], e};
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second > b.second;
+        });
+
+        constexpr std::array<uint8_t, 3> cands = {2, 3, 4};
+        uint64_t best_mem = total * 8ull;
+        uint8_t best_nb = (fixed_nbits >= 1 && fixed_nbits <= 4) ? fixed_nbits : 2;
+        uint32_t best_right = 129;
+
+        for (uint8_t nb : cands) {
+            if (fixed_nbits != 0 && nb != fixed_nbits) continue;
+            const uint32_t width = (1u << nb) - 1u;
+            uint64_t kept = 0;
+            uint32_t max_idx = 0;
+            for (uint32_t k = 0; k < width; ++k) {
+                if (ranked[k].first > 0) {
+                    kept += ranked[k].first;
+                    max_idx = std::max(max_idx, ranked[k].second);
+                }
+            }
+            const uint64_t outliers = total - kept;
+            const uint64_t mem = total * nb + outliers * 8ull;
+            if (fixed_nbits != 0 || mem < best_mem) {
+                best_mem = mem;
+                best_nb = nb;
+                best_right = max_idx;
+            }
+        }
+        const uint32_t width = (1u << best_nb) - 1u;
+        const uint32_t clamped_right = std::max(width - 1u, best_right);
+        p.nbits = best_nb;
+        p.base_exp = static_cast<uint8_t>(clamped_right - width + 1u);
+        p.zero_aware = false;
+        return p;
+    }
+
+    double best_bpv = std::numeric_limits<double>::infinity();
+    Prior best_std;
+    best_std.codebook_version = codebook_version;
+    for (uint8_t nb = 1; nb <= 4; ++nb) {
+        if (fixed_nbits != 0 && nb != fixed_nbits) continue;
+        const uint32_t width = (1u << nb) - 1u;
+        auto [base_exp, kept] = best_contiguous_window(hist, width, 0);
+        const double q = 1.0 - static_cast<double>(kept) / static_cast<double>(total);
+        const double bpv = static_cast<double>(8 + nb) + 8.0 * q;
+        if (bpv < best_bpv) {
+            best_bpv = bpv;
+            best_std.nbits = nb;
+            best_std.base_exp = base_exp;
+            best_std.zero_aware = false;
+        }
+    }
+
+    if (selector == Selector::ContiguousOpt) {
+        return best_std;
+    }
+
+    double best_za_bpv = std::numeric_limits<double>::infinity();
+    Prior best_za;
+    best_za.codebook_version = codebook_version;
+    for (uint8_t nb = 2; nb <= 4; ++nb) {
+        if (fixed_nbits != 0 && nb != fixed_nbits) continue;
+        const uint32_t nz_width = (1u << nb) - 2u;
+        auto [base_exp, nz_kept] = best_contiguous_window(hist, nz_width, 1);
+        const uint64_t kept = static_cast<uint64_t>(hist[0]) + nz_kept;
+        const double q = 1.0 - static_cast<double>(kept) / static_cast<double>(total);
+        const double bpv = static_cast<double>(8 + nb) + 8.0 * q;
+        if (bpv < best_za_bpv) {
+            best_za_bpv = bpv;
+            best_za.nbits = nb;
+            best_za.base_exp = base_exp;
+            best_za.zero_aware = true;
+        }
+    }
+
+    if (!std::isfinite(best_za_bpv) || (fixed_nbits == 0 && best_bpv <= best_za_bpv)) {
+        return best_std;
+    }
+    return best_za;
+}
+
+size_t estimate_exceptions_from_hist(const uint32_t hist[256], size_t n, uint8_t nbits, uint8_t base_exp, bool zero_aware) {
+    uint64_t kept = 0;
+    if (zero_aware) {
+        kept += hist[0];
+        const uint32_t width = (1u << nbits) - 2u;
+        const uint32_t end_e = std::min<uint32_t>(256u, static_cast<uint32_t>(base_exp) + width);
+        for (uint32_t e = std::max<uint32_t>(1u, base_exp); e < end_e; ++e) {
+            kept += hist[e];
+        }
+    } else {
+        const uint32_t width = (1u << nbits) - 1u;
+        const uint32_t end_e = std::min<uint32_t>(256u, static_cast<uint32_t>(base_exp) + width);
+        for (uint32_t e = static_cast<uint32_t>(base_exp); e < end_e; ++e) {
+            kept += hist[e];
+        }
+    }
+    return n - static_cast<size_t>(kept);
 }
 
 void write_header(uint8_t* dst, const Header& h) {
@@ -111,16 +492,453 @@ void encode_raw_payload(const uint16_t* data, size_t n, uint8_t codebook_version
     h.num_exceptions = 0;
     write_header(out.data(), h);
     uint8_t* body = out.data() + kAdacHeaderSize;
-    for (size_t i = 0; i < n; ++i) {
-        write_u16_le(body + i * 2, data[i]);
+    if (n > 0) {
+#if ACT_CODEC_LITTLE_ENDIAN
+        std::memcpy(body, data, n * 2);
+#else
+        for (size_t i = 0; i < n; ++i) {
+            write_u16_le(body + i * 2, data[i]);
+        }
+#endif
     }
 }
 
-void decode_block_range(
+template <int NBITS, bool ZERO_AWARE>
+inline uint8_t map_exp_scalar(uint8_t exp, uint8_t base_exp, uint8_t eff_width) {
+    const uint8_t diff = static_cast<uint8_t>(exp - base_exp);
+    if constexpr (ZERO_AWARE) {
+        if (exp == 0u) {
+            return 1u;
+        }
+        return (diff < eff_width) ? static_cast<uint8_t>(diff + 2u) : 0u;
+    } else {
+        return (diff < eff_width) ? static_cast<uint8_t>(diff + 1u) : 0u;
+    }
+}
+
+template <int NBITS>
+inline void write_lane_scalar(uint8_t* out_lane, uint32_t packed) {
+    if constexpr (NBITS == 1) {
+        out_lane[0] = static_cast<uint8_t>(packed & 0xFFu);
+    } else if constexpr (NBITS == 2) {
+        out_lane[0] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        out_lane[1] = static_cast<uint8_t>(packed & 0xFFu);
+    } else if constexpr (NBITS == 3) {
+        out_lane[0] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+        out_lane[1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        out_lane[2] = static_cast<uint8_t>(packed & 0xFFu);
+    } else {
+        out_lane[0] = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+        out_lane[1] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+        out_lane[2] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        out_lane[3] = static_cast<uint8_t>(packed & 0xFFu);
+    }
+}
+
+template <int NBITS>
+inline uint32_t read_lane_scalar(const uint8_t* lane_ptr) {
+    if constexpr (NBITS == 1) {
+        return static_cast<uint32_t>(lane_ptr[0]);
+    } else if constexpr (NBITS == 2) {
+        return (static_cast<uint32_t>(lane_ptr[0]) << 8) |
+               static_cast<uint32_t>(lane_ptr[1]);
+    } else if constexpr (NBITS == 3) {
+        return (static_cast<uint32_t>(lane_ptr[0]) << 16) |
+               (static_cast<uint32_t>(lane_ptr[1]) << 8) |
+               static_cast<uint32_t>(lane_ptr[2]);
+    } else {
+        return (static_cast<uint32_t>(lane_ptr[0]) << 24) |
+               (static_cast<uint32_t>(lane_ptr[1]) << 16) |
+               (static_cast<uint32_t>(lane_ptr[2]) << 8) |
+               static_cast<uint32_t>(lane_ptr[3]);
+    }
+}
+
+#if ACT_CODEC_USE_NEON
+inline uint16_t neon_exc_masks(uint8x16_t is_exc, uint8x16_t bit_w) {
+    const uint8x16_t bits = vandq_u8(is_exc, bit_w);
+    const uint8x16_t p1 = vpaddq_u8(bits, bits);
+    const uint8x16_t p2 = vpaddq_u8(p1, p1);
+    const uint8x16_t p3 = vpaddq_u8(p2, p2);
+    return vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0);
+}
+
+template <int NBITS>
+inline void pack_codes16_neon(uint8x16_t codes, uint8_t* exp_out) {
+    if constexpr (NBITS == 1) {
+        const uint8x16_t bits = vshlq_u8(codes, vld1q_s8(kShift1Enc));
+        exp_out[0] = vaddv_u8(vget_low_u8(bits));
+        exp_out[1] = vaddv_u8(vget_high_u8(bits));
+    } else if constexpr (NBITS == 2) {
+        const uint8x16_t s = vshlq_u8(codes, vld1q_s8(kShift2Enc));
+        const uint8x16_t p1 = vpaddq_u8(s, s);
+        const uint8x16_t p2 = vpaddq_u8(p1, p1);
+        const uint32_t out4 = vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0);
+        std::memcpy(exp_out, &out4, 4);
+    } else if constexpr (NBITS == 3) {
+        const uint64x2_t bw = vreinterpretq_u64_u8(vrev64q_u8(codes));
+        const uint64x2_t p = vorrq_u64(
+            vandq_u64(vshrq_n_u64(bw, 5), vdupq_n_u64(0x0038003800380038ULL)),
+            vandq_u64(bw, vdupq_n_u64(0x0007000700070007ULL)));
+        const uint64x2_t q = vorrq_u64(
+            vandq_u64(vshrq_n_u64(p, 10), vdupq_n_u64(0x00000FC000000FC0ULL)),
+            vandq_u64(p, vdupq_n_u64(0x0000003F0000003FULL)));
+        const uint64x2_t pk = vorrq_u64(
+            vshrq_n_u64(q, 20),
+            vandq_u64(q, vdupq_n_u64(0x0000000000000FFFULL)));
+        const uint8x8_t out6 = vqtbl1_u8(vreinterpretq_u8_u64(pk), vld1_u8(kPack3Idx));
+        const uint32_t w0 = vget_lane_u32(vreinterpret_u32_u8(out6), 0);
+        const uint16_t w1 = vget_lane_u16(vreinterpret_u16_u8(out6), 2);
+        std::memcpy(exp_out, &w0, 4);
+        std::memcpy(exp_out + 4, &w1, 2);
+    } else {
+        const uint8x16_t s = vshlq_u8(codes, vld1q_s8(kShift4Enc));
+        const uint8x16_t p = vpaddq_u8(s, s);
+        vst1_u8(exp_out, vget_low_u8(p));
+    }
+}
+
+template <int NBITS>
+inline uint8x16_t unpack_codes16_neon(const uint8_t* exp_ptr) {
+    if constexpr (NBITS == 1) {
+        uint16_t raw16;
+        std::memcpy(&raw16, exp_ptr, 2);
+        const uint8x16_t dup = vqtbl1q_u8(
+            vreinterpretq_u8_u16(vdupq_n_u16(raw16)),
+            vld1q_u8(kDup1Idx));
+        return vshrq_n_u8(vtstq_u8(dup, vld1q_u8(kMsbBitWeights)), 7);
+    } else if constexpr (NBITS == 2) {
+        uint32_t raw32;
+        std::memcpy(&raw32, exp_ptr, 4);
+        const uint8x16_t dup = vqtbl1q_u8(
+            vreinterpretq_u8_u32(vdupq_n_u32(raw32)),
+            vld1q_u8(kDup2Idx));
+        return vandq_u8(vshlq_u8(dup, vld1q_s8(kShift2Dec)), vdupq_n_u8(0x03u));
+    } else if constexpr (NBITS == 3) {
+        uint32_t w0;
+        uint16_t w1;
+        std::memcpy(&w0, exp_ptr, 4);
+        std::memcpy(&w1, exp_ptr + 4, 2);
+        const uint64_t raw64 = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+        const uint8x16_t raw = vreinterpretq_u8_u64(vdupq_n_u64(raw64));
+        const uint8x16_t hi_bytes = vqtbl1q_u8(raw, vld1q_u8(kUnpack3HiIdx));
+        const uint8x16_t lo_bytes = vqtbl1q_u8(raw, vld1q_u8(kUnpack3LoIdx));
+        const uint8x16_t p1 = vshlq_u8(hi_bytes, vld1q_s8(kUnpack3HiShift));
+        const uint8x16_t p2 = vshlq_u8(lo_bytes, vld1q_s8(kUnpack3LoShift));
+        return vandq_u8(vorrq_u8(p1, p2), vdupq_n_u8(0x07u));
+    } else {
+        const uint8x8_t v = vld1_u8(exp_ptr);
+        const uint8x8_t hi = vshr_n_u8(v, 4);
+        const uint8x8_t lo = vand_u8(v, vdup_n_u8(0x0Fu));
+        return vcombine_u8(vzip1_u8(hi, lo), vzip2_u8(hi, lo));
+    }
+}
+#endif
+
+template <int NBITS, bool ZERO_AWARE>
+bool encode_block_range_impl(
+    const uint16_t* data,
+    size_t n,
+    size_t b_start,
+    size_t b_end,
+    size_t block_size,
+    uint8_t base_exp,
+    uint8_t* sign_mass,
+    uint8_t* exp_data,
+    uint8_t* exc_out_base,
+    uint8_t* block_base_ptr,
+    uint32_t* local_block_exc,
+    size_t max_allowed_exc,
+    uint32_t& out_exc_count) {
+    constexpr uint32_t kWidth = ZERO_AWARE ? ((1u << NBITS) - 2u) : ((1u << NBITS) - 1u);
+    const uint32_t eff_width_u32 = std::min<uint32_t>(kWidth, 256u - static_cast<uint32_t>(base_exp));
+    const uint8_t eff_width = static_cast<uint8_t>(eff_width_u32);
+
+    uint8_t* exc_ptr = exc_out_base;
+
+#if ACT_CODEC_USE_NEON
+    const uint8x16_t v_sign_mask = vdupq_n_u8(0x80u);
+    const uint8x16_t v_base = vdupq_n_u8(base_exp);
+    const uint8x16_t v_eff_width = vdupq_n_u8(eff_width);
+    const uint8x16_t v_one = vdupq_n_u8(1u);
+    const uint8x16_t v_two = vdupq_n_u8(2u);
+    const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
+#endif
+
+    for (size_t b = b_start; b < b_end; ++b) {
+        const size_t elem_start = b * block_size;
+        const size_t elem_end = std::min(n, elem_start + block_size);
+        size_t i = elem_start;
+
+#if ACT_CODEC_USE_NEON
+        for (; i + 16 <= elem_end; i += 16) {
+            const uint8x16x2_t raw = vld2q_u8(reinterpret_cast<const uint8_t*>(data + i));
+            const uint8x16_t lo = raw.val[0];
+            const uint8x16_t hi = raw.val[1];
+
+            const uint8x16_t sm = vbslq_u8(v_sign_mask, hi, lo);
+            vst1q_u8(sign_mass + i, sm);
+
+            const uint8x16_t exp = vsriq_n_u8(vshlq_n_u8(hi, 1), lo, 7);
+            const uint8x16_t diff = vsubq_u8(exp, v_base);
+            uint8x16_t codes;
+            if constexpr (ZERO_AWARE) {
+                const uint8x16_t is_zero = vceqzq_u8(exp);
+                const uint8x16_t in_nz = vbicq_u8(vcltq_u8(diff, v_eff_width), is_zero);
+                const uint8x16_t nz_code = vandq_u8(vaddq_u8(diff, v_two), in_nz);
+                codes = vbslq_u8(is_zero, v_one, nz_code);
+            } else {
+                const uint8x16_t in_win = vcltq_u8(diff, v_eff_width);
+                codes = vandq_u8(vaddq_u8(diff, v_one), in_win);
+            }
+
+            pack_codes16_neon<NBITS>(codes, exp_data + (i >> 3) * NBITS);
+
+            const uint8x16_t is_exc = vceqzq_u8(codes);
+            const uint16_t masks = neon_exc_masks(is_exc, v_bit_w);
+            const uint32_t mask_lo = masks & 0xFFu;
+            const uint32_t mask_hi = masks >> 8;
+            const uint8x8_t packed_lo = vtbl1_u8(vget_low_u8(exp), vld1_u8(kCompactTable[mask_lo].data()));
+            vst1_u8(exc_ptr, packed_lo);
+            exc_ptr += kPopcnt8[mask_lo];
+            const uint8x8_t packed_hi = vtbl1_u8(vget_high_u8(exp), vld1_u8(kCompactTable[mask_hi].data()));
+            vst1_u8(exc_ptr, packed_hi);
+            exc_ptr += kPopcnt8[mask_hi];
+        }
+#endif
+
+        // Full 8-element lane scalar loop.
+        for (; i + 8 <= elem_end; i += 8) {
+            uint32_t packed = 0;
+            for (size_t inner = 0; inner < 8; ++inner) {
+                const uint16_t val = data[i + inner];
+                sign_mass[i + inner] = static_cast<uint8_t>(((val >> 8) & 0x80u) | (val & 0x7Fu));
+                const uint8_t exp = static_cast<uint8_t>((val >> 7) & 0xFFu);
+                const uint8_t code = map_exp_scalar<NBITS, ZERO_AWARE>(exp, base_exp, eff_width);
+                if (code == 0u) {
+                    *exc_ptr++ = exp;
+                } else {
+                    packed |= static_cast<uint32_t>(code) << ((7u - inner) * static_cast<uint32_t>(NBITS));
+                }
+            }
+            write_lane_scalar<NBITS>(exp_data + (i >> 3) * NBITS, packed);
+        }
+
+        // Partial tail lane (1..7 elements, only possible on final block).
+        if (i < elem_end) {
+            const size_t lane_count = elem_end - i;
+            uint32_t packed = 0;
+            for (size_t inner = 0; inner < lane_count; ++inner) {
+                const uint16_t val = data[i + inner];
+                sign_mass[i + inner] = static_cast<uint8_t>(((val >> 8) & 0x80u) | (val & 0x7Fu));
+                const uint8_t exp = static_cast<uint8_t>((val >> 7) & 0xFFu);
+                const uint8_t code = map_exp_scalar<NBITS, ZERO_AWARE>(exp, base_exp, eff_width);
+                if (code == 0u) {
+                    *exc_ptr++ = exp;
+                } else {
+                    packed |= static_cast<uint32_t>(code) << ((7u - inner) * static_cast<uint32_t>(NBITS));
+                }
+            }
+            write_lane_scalar<NBITS>(exp_data + (i >> 3) * NBITS, packed);
+        }
+
+        const uint32_t exc_so_far = static_cast<uint32_t>(exc_ptr - exc_out_base);
+        if (block_base_ptr != nullptr) {
+            write_u32_le(block_base_ptr + b * 4, exc_so_far);
+        }
+        if (local_block_exc != nullptr) {
+            local_block_exc[b - b_start] = exc_so_far;
+        }
+        if (exc_so_far > max_allowed_exc) {
+            out_exc_count = exc_so_far;
+            return false;
+        }
+    }
+
+    out_exc_count = static_cast<uint32_t>(exc_ptr - exc_out_base);
+    return true;
+}
+
+bool dispatch_encode_block_range(
+    uint8_t nbits,
+    bool zero_aware,
+    const uint16_t* data,
+    size_t n,
+    size_t b_start,
+    size_t b_end,
+    size_t block_size,
+    uint8_t base_exp,
+    uint8_t* sign_mass,
+    uint8_t* exp_data,
+    uint8_t* exc_out_base,
+    uint8_t* block_base_ptr,
+    uint32_t* local_block_exc,
+    size_t max_allowed_exc,
+    uint32_t& out_exc_count) {
+    if (zero_aware) {
+        switch (nbits) {
+            case 2:
+                return encode_block_range_impl<2, true>(
+                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                    exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+            case 3:
+                return encode_block_range_impl<3, true>(
+                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                    exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+            case 4:
+                return encode_block_range_impl<4, true>(
+                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                    exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+            default:
+                break;
+        }
+    }
+    switch (nbits) {
+        case 1:
+            return encode_block_range_impl<1, false>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+        case 2:
+            return encode_block_range_impl<2, false>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+        case 3:
+            return encode_block_range_impl<3, false>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+        case 4:
+            return encode_block_range_impl<4, false>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
+        default:
+            out_exc_count = 0;
+            return false;
+    }
+}
+
+template <int NBITS>
+bool decode_block_range_impl(
     size_t b_start,
     size_t b_end,
     size_t n,
     size_t block_size,
+    size_t total_num_exceptions,
+    const uint8_t code_lut[16],
+    const uint8_t* sign_mass,
+    const uint8_t* exp_data,
+    const uint8_t* block_base_ptr,
+    const uint8_t* invalid_exp,
+    uint16_t* out) {
+    constexpr uint32_t kMask = (1u << NBITS) - 1u;
+    (void)total_num_exceptions;
+
+#if ACT_CODEC_USE_NEON
+    const uint8x16_t v_code_lut = vld1q_u8(code_lut);
+    const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
+#endif
+
+    for (size_t b = b_start; b < b_end; ++b) {
+        const size_t elem_start = b * block_size;
+        const size_t elem_end = std::min(n, elem_start + block_size);
+        size_t exc_cursor = (b == 0) ? 0u : static_cast<size_t>(read_u32_le(block_base_ptr + (b - 1) * 4));
+        const size_t exc_block_end = static_cast<size_t>(read_u32_le(block_base_ptr + b * 4));
+        size_t i = elem_start;
+
+#if ACT_CODEC_USE_NEON
+        if (exc_cursor == exc_block_end) {
+            for (; i + 16 <= elem_end; i += 16) {
+                const uint8x16_t codes = unpack_codes16_neon<NBITS>(exp_data + (i >> 3) * NBITS);
+                if (vminvq_u8(codes) == 0u) {
+                    return false;
+                }
+                const uint8x16_t exp = vqtbl1q_u8(v_code_lut, codes);
+                const uint8x16_t sm = vld1q_u8(sign_mass + i);
+                uint8x16x2_t res;
+                res.val[0] = vsliq_n_u8(sm, exp, 7);
+                res.val[1] = vsriq_n_u8(sm, exp, 1);
+                vst2q_u8(reinterpret_cast<uint8_t*>(out + i), res);
+            }
+        } else {
+            for (; i + 16 <= elem_end && exc_cursor + 16 <= total_num_exceptions; i += 16) {
+                const uint8x16_t codes = unpack_codes16_neon<NBITS>(exp_data + (i >> 3) * NBITS);
+                uint8x16_t exp = vqtbl1q_u8(v_code_lut, codes);
+                const uint8x16_t is_exc = vceqzq_u8(codes);
+                const uint16_t masks = neon_exc_masks(is_exc, v_bit_w);
+                const uint32_t mask_lo = masks & 0xFFu;
+                const uint32_t mask_hi = masks >> 8;
+                const uint8x8_t exc_lo = vtbl1_u8(vld1_u8(invalid_exp + exc_cursor), vld1_u8(kExpandTable[mask_lo].data()));
+                exc_cursor += kPopcnt8[mask_lo];
+                const uint8x8_t exc_hi = vtbl1_u8(vld1_u8(invalid_exp + exc_cursor), vld1_u8(kExpandTable[mask_hi].data()));
+                exc_cursor += kPopcnt8[mask_hi];
+                exp = vbslq_u8(is_exc, vcombine_u8(exc_lo, exc_hi), exp);
+
+                const uint8x16_t sm = vld1q_u8(sign_mass + i);
+                uint8x16x2_t res;
+                res.val[0] = vsliq_n_u8(sm, exp, 7);
+                res.val[1] = vsriq_n_u8(sm, exp, 1);
+                vst2q_u8(reinterpret_cast<uint8_t*>(out + i), res);
+            }
+        }
+#endif
+
+        // Full 8-element lane scalar loop.
+        for (; i + 8 <= elem_end; i += 8) {
+            const uint32_t packed = read_lane_scalar<NBITS>(exp_data + (i >> 3) * NBITS);
+            for (size_t inner = 0; inner < 8; ++inner) {
+                const uint32_t code = (packed >> ((7u - inner) * static_cast<uint32_t>(NBITS))) & kMask;
+                uint8_t exp;
+                if (code == 0u) {
+                    if (exc_cursor >= exc_block_end) {
+                        return false;
+                    }
+                    exp = invalid_exp[exc_cursor++];
+                } else {
+                    exp = code_lut[code];
+                }
+                const uint8_t sm = sign_mass[i + inner];
+                out[i + inner] = static_cast<uint16_t>(
+                    ((static_cast<uint16_t>(sm) & 0x80u) << 8) |
+                    (static_cast<uint16_t>(exp) << 7) |
+                    (static_cast<uint16_t>(sm) & 0x7Fu));
+            }
+        }
+
+        // Partial tail lane (1..7 elements, only possible on final block).
+        if (i < elem_end) {
+            const size_t count = elem_end - i;
+            const uint32_t packed = read_lane_scalar<NBITS>(exp_data + (i >> 3) * NBITS);
+            for (size_t inner = 0; inner < count; ++inner) {
+                const uint32_t code = (packed >> ((7u - inner) * static_cast<uint32_t>(NBITS))) & kMask;
+                uint8_t exp;
+                if (code == 0u) {
+                    if (exc_cursor >= exc_block_end) {
+                        return false;
+                    }
+                    exp = invalid_exp[exc_cursor++];
+                } else {
+                    exp = code_lut[code];
+                }
+                const uint8_t sm = sign_mass[i + inner];
+                out[i + inner] = static_cast<uint16_t>(
+                    ((static_cast<uint16_t>(sm) & 0x80u) << 8) |
+                    (static_cast<uint16_t>(exp) << 7) |
+                    (static_cast<uint16_t>(sm) & 0x7Fu));
+            }
+        }
+
+        if (exc_cursor != exc_block_end) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool dispatch_decode_block_range(
+    size_t b_start,
+    size_t b_end,
+    size_t n,
+    size_t block_size,
+    size_t total_num_exceptions,
     uint8_t nbits,
     const uint8_t code_lut[16],
     const uint8_t* sign_mass,
@@ -128,40 +946,60 @@ void decode_block_range(
     const uint8_t* block_base_ptr,
     const uint8_t* invalid_exp,
     uint16_t* out) {
-    const uint32_t mask = (1u << nbits) - 1u;
-    for (size_t b = b_start; b < b_end; ++b) {
-        const size_t elem_start = b * block_size;
-        const size_t elem_end = std::min(n, elem_start + block_size);
-        size_t exc_cursor = (b == 0) ? 0u : static_cast<size_t>(read_u32_le(block_base_ptr + (b - 1) * 4));
-
-        // block_size = 1 << block_shift (with block_shift >= 3) is always lane-aligned.
-        for (size_t i_base = elem_start; i_base < elem_end; i_base += 8) {
-            const size_t lane_idx = i_base >> 3;
-            const uint8_t* lane_ptr = exp_data + lane_idx * nbits;
-            uint32_t packed = 0;
-            for (uint8_t byte_i = 0; byte_i < nbits; ++byte_i) {
-                packed = (packed << 8) | static_cast<uint32_t>(lane_ptr[byte_i]);
-            }
-            const size_t count = std::min<size_t>(8, elem_end - i_base);
-            for (size_t inner = 0; inner < count; ++inner) {
-                const uint32_t code = (packed >> ((7u - inner) * nbits)) & mask;
-                const uint8_t exp = (code == 0u) ? invalid_exp[exc_cursor++] : code_lut[code];
-                const uint8_t sm = sign_mass[i_base + inner];
-                out[i_base + inner] = static_cast<uint16_t>(
-                    ((static_cast<uint16_t>(sm) & 0x80u) << 8) |
-                    (static_cast<uint16_t>(exp) << 7) |
-                    (static_cast<uint16_t>(sm) & 0x7Fu));
-            }
-        }
+    switch (nbits) {
+        case 1:
+            return decode_block_range_impl<1>(
+                b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
+        case 2:
+            return decode_block_range_impl<2>(
+                b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
+        case 3:
+            return decode_block_range_impl<3>(
+                b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
+        case 4:
+            return decode_block_range_impl<4>(
+                b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
+        default:
+            return false;
     }
 }
 
 }  // namespace
 
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
-    std::fill(hist, hist + 256, 0u);
-    for (size_t i = 0; i < n; ++i) {
-        hist[(data[i] >> 7) & 0xFFu] += 1;
+    uint32_t h0[256] = {0};
+    uint32_t h1[256] = {0};
+    uint32_t h2[256] = {0};
+    uint32_t h3[256] = {0};
+
+    size_t i = 0;
+#if ACT_CODEC_LITTLE_ENDIAN
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w0, w1;
+        std::memcpy(&w0, data + i, 8);
+        std::memcpy(&w1, data + i + 4, 8);
+        h0[(w0 >> 7) & 0xFFu] += 1;
+        h1[(w0 >> 23) & 0xFFu] += 1;
+        h2[(w0 >> 39) & 0xFFu] += 1;
+        h3[(w0 >> 55) & 0xFFu] += 1;
+        h0[(w1 >> 7) & 0xFFu] += 1;
+        h1[(w1 >> 23) & 0xFFu] += 1;
+        h2[(w1 >> 39) & 0xFFu] += 1;
+        h3[(w1 >> 55) & 0xFFu] += 1;
+    }
+#else
+    for (; i + 4 <= n; i += 4) {
+        h0[(data[i] >> 7) & 0xFFu] += 1;
+        h1[(data[i + 1] >> 7) & 0xFFu] += 1;
+        h2[(data[i + 2] >> 7) & 0xFFu] += 1;
+        h3[(data[i + 3] >> 7) & 0xFFu] += 1;
+    }
+#endif
+    for (; i < n; ++i) {
+        h0[(data[i] >> 7) & 0xFFu] += 1;
+    }
+    for (size_t e = 0; e < 256; ++e) {
+        hist[e] = h0[e] + h1[e] + h2[e] + h3[e];
     }
 }
 
@@ -171,106 +1009,12 @@ Prior fit_prior(
     Selector selector,
     uint8_t fixed_nbits,
     uint8_t codebook_version) {
-    Prior p;
-    p.codebook_version = codebook_version;
     if (n == 0) {
-        p.nbits = (fixed_nbits >= 1 && fixed_nbits <= 4) ? fixed_nbits : 3;
-        p.base_exp = 123;
-        p.zero_aware = false;
-        return p;
+        return fit_prior_from_hist(nullptr, 0, selector, fixed_nbits, codebook_version);
     }
-
     uint32_t hist[256];
     compute_exponent_histogram(data, n, hist);
-    const uint64_t total = static_cast<uint64_t>(n);
-
-    if (selector == Selector::AdacodeTopK) {
-        std::array<std::pair<uint32_t, uint32_t>, 256> ranked;
-        for (uint32_t e = 0; e < 256; ++e) {
-            ranked[e] = {hist[e], e};
-        }
-        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
-            if (a.first != b.first) return a.first > b.first;
-            return a.second > b.second;
-        });
-
-        std::array<uint8_t, 3> cands = {2, 3, 4};
-        uint64_t best_mem = total * 8ull;
-        uint8_t best_nb = (fixed_nbits >= 1 && fixed_nbits <= 4) ? fixed_nbits : 2;
-        uint32_t best_right = 129;
-
-        for (uint8_t nb : cands) {
-            if (fixed_nbits != 0 && nb != fixed_nbits) continue;
-            const uint32_t width = (1u << nb) - 1u;
-            uint64_t kept = 0;
-            uint32_t max_idx = 0;
-            for (uint32_t k = 0; k < width; ++k) {
-                if (ranked[k].first > 0) {
-                    kept += ranked[k].first;
-                    max_idx = std::max(max_idx, ranked[k].second);
-                }
-            }
-            const uint64_t outliers = total - kept;
-            const uint64_t mem = total * nb + outliers * 8ull;
-            if (fixed_nbits != 0 || mem < best_mem) {
-                best_mem = mem;
-                best_nb = nb;
-                best_right = max_idx;
-            }
-        }
-        const uint32_t width = (1u << best_nb) - 1u;
-        const uint32_t clamped_right = std::max(width - 1u, best_right);
-        p.nbits = best_nb;
-        p.base_exp = static_cast<uint8_t>(clamped_right - width + 1u);
-        p.zero_aware = false;
-        return p;
-    }
-
-    // ContiguousOpt (and baseline for ZeroAware fallback).
-    double best_bpv = std::numeric_limits<double>::infinity();
-    Prior best_std;
-    best_std.codebook_version = codebook_version;
-    for (uint8_t nb = 1; nb <= 4; ++nb) {
-        if (fixed_nbits != 0 && nb != fixed_nbits) continue;
-        const uint32_t width = (1u << nb) - 1u;
-        auto [base_exp, kept] = best_contiguous_window(hist, width, 0);
-        const double q = 1.0 - static_cast<double>(kept) / static_cast<double>(total);
-        const double bpv = static_cast<double>(8 + nb) + 8.0 * q;
-        if (bpv < best_bpv) {
-            best_bpv = bpv;
-            best_std.nbits = nb;
-            best_std.base_exp = base_exp;
-            best_std.zero_aware = false;
-        }
-    }
-
-    if (selector == Selector::ContiguousOpt) {
-        return best_std;
-    }
-
-    // Selector::ZeroAware
-    double best_za_bpv = std::numeric_limits<double>::infinity();
-    Prior best_za;
-    best_za.codebook_version = codebook_version;
-    for (uint8_t nb = 2; nb <= 4; ++nb) {
-        if (fixed_nbits != 0 && nb != fixed_nbits) continue;
-        const uint32_t nz_width = (1u << nb) - 2u;
-        auto [base_exp, nz_kept] = best_contiguous_window(hist, nz_width, 1);
-        const uint64_t kept = static_cast<uint64_t>(hist[0]) + nz_kept;
-        const double q = 1.0 - static_cast<double>(kept) / static_cast<double>(total);
-        const double bpv = static_cast<double>(8 + nb) + 8.0 * q;
-        if (bpv < best_za_bpv) {
-            best_za_bpv = bpv;
-            best_za.nbits = nb;
-            best_za.base_exp = base_exp;
-            best_za.zero_aware = true;
-        }
-    }
-
-    if (!std::isfinite(best_za_bpv) || (fixed_nbits == 0 && best_bpv <= best_za_bpv)) {
-        return best_std;
-    }
-    return best_za;
+    return fit_prior_from_hist(hist, n, selector, fixed_nbits, codebook_version);
 }
 
 void encode(
@@ -286,9 +1030,15 @@ void encode(
         return;
     }
 
-    Prior active = prior
-        ? *prior
-        : fit_prior(data, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
+    Prior active;
+    uint32_t hist[256];
+    const bool has_hist = (prior == nullptr);
+    if (has_hist) {
+        compute_exponent_histogram(data, n, hist);
+        active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
+    } else {
+        active = *prior;
+    }
 
     const uint8_t nbits = active.nbits;
     if (nbits < 1 || nbits > 4) {
@@ -300,74 +1050,75 @@ void encode(
     const uint8_t cb_ver = active.codebook_version;
     const uint8_t flags = zero_aware ? kFlagZeroAware : 0;
 
-    uint8_t lut[256] = {0};
-    if (zero_aware) {
-        lut[0] = 1;
-        const uint32_t width = (1u << nbits) - 2u;
-        const uint32_t end_e = std::min<uint32_t>(256u, static_cast<uint32_t>(base_exp) + width);
-        for (uint32_t e = std::max<uint32_t>(1u, base_exp); e < end_e; ++e) {
-            lut[e] = static_cast<uint8_t>(2u + (e - base_exp));
-        }
-    } else {
-        const uint32_t width = (1u << nbits) - 1u;
-        const uint32_t end_e = std::min<uint32_t>(256u, static_cast<uint32_t>(base_exp) + width);
-        for (uint32_t e = static_cast<uint32_t>(base_exp); e < end_e; ++e) {
-            lut[e] = static_cast<uint8_t>(1u + (e - base_exp));
-        }
-    }
-
     const size_t block_size = size_t{1} << bshift;
     const size_t num_blocks = (n + block_size - 1) / block_size;
     const size_t num_lanes = (n + 7) / 8;
     const size_t exp_bytes = num_lanes * nbits;
     const size_t bb_bytes = num_blocks * 4;
+    const size_t fixed_size = kAdacHeaderSize + n + exp_bytes + bb_bytes;
 
-    out.resize(kAdacHeaderSize + n + exp_bytes + bb_bytes);
+    if (opts.fallback_on_expansion && fixed_size >= n * 2) {
+        encode_raw_payload(data, n, cb_ver, bshift, out);
+        return;
+    }
+
+    size_t expected_exc = 0;
+    if (has_hist) {
+        expected_exc = estimate_exceptions_from_hist(hist, n, nbits, base_exp, zero_aware);
+        if (opts.fallback_on_expansion && (fixed_size + expected_exc >= n * 2)) {
+            encode_raw_payload(data, n, cb_ver, bshift, out);
+            return;
+        }
+    }
+
+    const size_t max_allowed_exc = (opts.fallback_on_expansion && (n * 2 > fixed_size))
+        ? (n * 2 - fixed_size - 1)
+        : std::numeric_limits<size_t>::max();
+
+    const size_t exc_reserve = has_hist ? expected_exc : (n / 8);
+    if (out.capacity() < fixed_size + exc_reserve) {
+        out.reserve(fixed_size + exc_reserve);
+    }
+    if (out.size() < fixed_size) {
+        out.resize(fixed_size);
+    }
+
     uint8_t* sign_mass = out.data() + kAdacHeaderSize;
     uint8_t* exp_data = sign_mass + n;
     uint8_t* block_base_ptr = exp_data + exp_bytes;
 
-    std::vector<uint8_t> invalid_exp;
-    invalid_exp.reserve(n / 16);
+    RawScratch& scratch = tls_scratch();
+    uint8_t* exc_buf = scratch.ensure(n + 16);
 
     uint32_t exc_count = 0;
-    size_t block_idx = 0;
-    size_t block_end = std::min(block_size, n);
-
-    for (size_t lane_idx = 0; lane_idx < num_lanes; ++lane_idx) {
-        const size_t base_i = lane_idx * 8;
-        const size_t lane_count = std::min<size_t>(8, n - base_i);
-        uint32_t packed = 0;
-        for (size_t inner = 0; inner < lane_count; ++inner) {
-            const size_t i = base_i + inner;
-            const uint16_t val = data[i];
-            sign_mass[i] = static_cast<uint8_t>(((val >> 8) & 0x80u) | (val & 0x7Fu));
-            const uint8_t exp = static_cast<uint8_t>((val >> 7) & 0xFFu);
-            const uint8_t code = lut[exp];
-            if (code == 0) {
-                invalid_exp.push_back(exp);
-                ++exc_count;
-            } else {
-                packed |= static_cast<uint32_t>(code) << ((7u - inner) * nbits);
-            }
-            if (i + 1 == block_end) {
-                write_u32_le(block_base_ptr + block_idx * 4, exc_count);
-                ++block_idx;
-                block_end = std::min(block_end + block_size, n);
-            }
-        }
-        uint8_t* out_lane = exp_data + lane_idx * nbits;
-        for (uint8_t b = 0; b < nbits; ++b) {
-            out_lane[b] = static_cast<uint8_t>((packed >> (8u * (nbits - 1u - b))) & 0xFFu);
-        }
+    const bool ok = dispatch_encode_block_range(
+        nbits,
+        zero_aware,
+        data,
+        n,
+        0,
+        num_blocks,
+        block_size,
+        base_exp,
+        sign_mass,
+        exp_data,
+        exc_buf,
+        block_base_ptr,
+        nullptr,
+        max_allowed_exc,
+        exc_count);
+    if (!ok || exc_count > max_allowed_exc) {
+        encode_raw_payload(data, n, cb_ver, bshift, out);
+        return;
     }
 
-    const size_t total_len = kAdacHeaderSize + n + exp_bytes + bb_bytes + invalid_exp.size();
+    const size_t total_len = fixed_size + exc_count;
     if (opts.fallback_on_expansion && total_len >= n * 2) {
         encode_raw_payload(data, n, cb_ver, bshift, out);
         return;
     }
 
+    out.resize(total_len);
     Header h;
     h.nbits = nbits;
     h.flags = flags;
@@ -378,9 +1129,173 @@ void encode(
     h.num_exceptions = exc_count;
     write_header(out.data(), h);
 
+    if (exc_count > 0) {
+        std::memcpy(out.data() + fixed_size, exc_buf, exc_count);
+    }
+}
+
+void encode_parallel(
+    const uint16_t* data,
+    size_t n,
+    std::vector<uint8_t>& out,
+    size_t num_threads,
+    const EncodeOptions& opts,
+    const Prior* prior) {
+    const uint8_t bshift = std::max<uint8_t>(3, std::min<uint8_t>(20, opts.block_shift));
+    if (n == 0) {
+        encode(data, n, out, opts, prior);
+        return;
+    }
+
+    if (num_threads == 0) {
+        num_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+    }
+    const size_t block_size = size_t{1} << bshift;
+    const size_t num_blocks = (n + block_size - 1) / block_size;
+    WorkerPool& pool = get_worker_pool();
+    const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
+    if (workers <= 1 || n < 4096) {
+        encode(data, n, out, opts, prior);
+        return;
+    }
+
+    Prior active;
+    uint32_t hist[256];
+    const bool has_hist = (prior == nullptr);
+    if (has_hist) {
+        std::vector<std::array<uint32_t, 256>> local_hists(workers);
+        pool.run(workers, [&](size_t tid, RawScratch&) {
+            const size_t i0 = (n * tid) / workers;
+            const size_t i1 = (n * (tid + 1)) / workers;
+            compute_exponent_histogram(data + i0, i1 - i0, local_hists[tid].data());
+        });
+        std::fill(hist, hist + 256, 0u);
+        for (size_t t = 0; t < workers; ++t) {
+            for (size_t e = 0; e < 256; ++e) {
+                hist[e] += local_hists[t][e];
+            }
+        }
+        active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
+    } else {
+        active = *prior;
+    }
+
+    const uint8_t nbits = active.nbits;
+    if (nbits < 1 || nbits > 4) {
+        encode_raw_payload(data, n, active.codebook_version, bshift, out);
+        return;
+    }
+    const bool zero_aware = active.zero_aware && (nbits >= 2);
+    const uint8_t base_exp = active.base_exp;
+    const uint8_t cb_ver = active.codebook_version;
+    const uint8_t flags = zero_aware ? kFlagZeroAware : 0;
+
+    const size_t num_lanes = (n + 7) / 8;
+    const size_t exp_bytes = num_lanes * nbits;
+    const size_t bb_bytes = num_blocks * 4;
+    const size_t fixed_size = kAdacHeaderSize + n + exp_bytes + bb_bytes;
+
+    if (opts.fallback_on_expansion && fixed_size >= n * 2) {
+        encode_raw_payload(data, n, cb_ver, bshift, out);
+        return;
+    }
+
+    size_t expected_exc = 0;
+    if (has_hist) {
+        expected_exc = estimate_exceptions_from_hist(hist, n, nbits, base_exp, zero_aware);
+        if (opts.fallback_on_expansion && (fixed_size + expected_exc >= n * 2)) {
+            encode_raw_payload(data, n, cb_ver, bshift, out);
+            return;
+        }
+    }
+
+    const size_t exc_reserve = has_hist ? expected_exc : (n / 8);
+    if (out.capacity() < fixed_size + exc_reserve) {
+        out.reserve(fixed_size + exc_reserve);
+    }
+    if (out.size() < fixed_size) {
+        out.resize(fixed_size);
+    }
+
+    uint8_t* sign_mass = out.data() + kAdacHeaderSize;
+    uint8_t* exp_data = sign_mass + n;
+    uint8_t* block_base_ptr = exp_data + exp_bytes;
+
+    std::vector<uint32_t> local_block_exc(num_blocks);
+    std::vector<const uint8_t*> worker_exc_ptrs(workers, nullptr);
+    std::vector<uint32_t> worker_exc_counts(workers, 0);
+
+    pool.run(workers, [&](size_t tid, RawScratch& scratch) {
+        const size_t b0 = (num_blocks * tid) / workers;
+        const size_t b1 = (num_blocks * (tid + 1)) / workers;
+        const size_t elem0 = b0 * block_size;
+        const size_t elem1 = std::min(n, b1 * block_size);
+        uint8_t* exc_buf = scratch.ensure((elem1 - elem0) + 16);
+        uint32_t w_exc = 0;
+        dispatch_encode_block_range(
+            nbits,
+            zero_aware,
+            data,
+            n,
+            b0,
+            b1,
+            block_size,
+            base_exp,
+            sign_mass,
+            exp_data,
+            exc_buf,
+            nullptr,
+            local_block_exc.data() + b0,
+            std::numeric_limits<size_t>::max(),
+            w_exc);
+        worker_exc_ptrs[tid] = exc_buf;
+        worker_exc_counts[tid] = w_exc;
+    });
+
+    std::vector<size_t> worker_exc_offsets(workers, 0);
+    size_t running_exc = 0;
+    for (size_t t = 0; t < workers; ++t) {
+        const size_t b0 = (num_blocks * t) / workers;
+        const size_t b1 = (num_blocks * (t + 1)) / workers;
+        worker_exc_offsets[t] = running_exc;
+        for (size_t b = b0; b < b1; ++b) {
+            write_u32_le(block_base_ptr + b * 4, static_cast<uint32_t>(running_exc + local_block_exc[b]));
+        }
+        running_exc += worker_exc_counts[t];
+    }
+
+    const size_t total_len = fixed_size + running_exc;
+    if (opts.fallback_on_expansion && total_len >= n * 2) {
+        encode_raw_payload(data, n, cb_ver, bshift, out);
+        return;
+    }
+
     out.resize(total_len);
-    if (!invalid_exp.empty()) {
-        std::memcpy(out.data() + kAdacHeaderSize + n + exp_bytes + bb_bytes, invalid_exp.data(), invalid_exp.size());
+    Header h;
+    h.nbits = nbits;
+    h.flags = flags;
+    h.base_exp = base_exp;
+    h.codebook_version = cb_ver;
+    h.block_shift = bshift;
+    h.num_elements = static_cast<uint32_t>(n);
+    h.num_exceptions = static_cast<uint32_t>(running_exc);
+    write_header(out.data(), h);
+
+    if (running_exc > 0) {
+        uint8_t* exc_dst = out.data() + fixed_size;
+        if (running_exc >= 262144) {
+            pool.run(workers, [&](size_t tid, RawScratch&) {
+                if (worker_exc_counts[tid] > 0) {
+                    std::memcpy(exc_dst + worker_exc_offsets[tid], worker_exc_ptrs[tid], worker_exc_counts[tid]);
+                }
+            });
+        } else {
+            for (size_t t = 0; t < workers; ++t) {
+                if (worker_exc_counts[t] > 0) {
+                    std::memcpy(exc_dst + worker_exc_offsets[t], worker_exc_ptrs[t], worker_exc_counts[t]);
+                }
+            }
+        }
     }
 }
 
@@ -416,9 +1331,13 @@ bool decode_parallel(
             return false;
         }
         const uint8_t* raw_ptr = in + kAdacHeaderSize;
+#if ACT_CODEC_LITTLE_ENDIAN
+        std::memcpy(out.data(), raw_ptr, n * 2);
+#else
         for (size_t i = 0; i < n; ++i) {
             out[i] = read_u16_le(raw_ptr + i * 2);
         }
+#endif
         return true;
     }
 
@@ -471,36 +1390,23 @@ bool decode_parallel(
     if (num_threads == 0) {
         num_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
     }
-    const size_t workers = std::min(num_threads, num_blocks);
+    WorkerPool& pool = get_worker_pool();
+    const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
     if (workers <= 1 || n < 4096) {
-        decode_block_range(0, num_blocks, n, block_size, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data());
-        return true;
+        return dispatch_decode_block_range(
+            0, num_blocks, n, block_size, h.num_exceptions, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data());
     }
 
-    std::vector<std::thread> threads;
-    threads.reserve(workers - 1);
-    for (size_t t = 1; t < workers; ++t) {
-        const size_t b0 = (num_blocks * t) / workers;
-        const size_t b1 = (num_blocks * (t + 1)) / workers;
-        threads.emplace_back(
-            decode_block_range,
-            b0,
-            b1,
-            n,
-            block_size,
-            h.nbits,
-            code_lut,
-            sign_mass,
-            exp_data,
-            block_base_ptr,
-            invalid_exp,
-            out.data());
-    }
-    decode_block_range(0, num_blocks / workers, n, block_size, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data());
-    for (auto& th : threads) {
-        th.join();
-    }
-    return true;
+    std::atomic<bool> all_ok{true};
+    pool.run(workers, [&](size_t tid, RawScratch&) {
+        const size_t b0 = (num_blocks * tid) / workers;
+        const size_t b1 = (num_blocks * (tid + 1)) / workers;
+        if (!dispatch_decode_block_range(
+                b0, b1, n, block_size, h.num_exceptions, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data())) {
+            all_ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    return all_ok.load(std::memory_order_acquire);
 }
 
 }  // namespace act_codec

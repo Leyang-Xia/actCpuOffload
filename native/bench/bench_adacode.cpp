@@ -97,10 +97,11 @@ int main() {
               << std::setw(8) << "Mode"
               << std::setw(10) << "CR"
               << std::setw(13) << "Enc_1T(GB/s)"
+              << std::setw(13) << "Enc_4T(GB/s)"
               << std::setw(13) << "Dec_1T(GB/s)"
               << std::setw(13) << "Dec_4T(GB/s)"
               << "BitExact\n";
-    std::cout << std::string(96, '-') << "\n";
+    std::cout << std::string(109, '-') << "\n";
 
     for (const auto& wl : workloads) {
         for (auto sel : {act_codec::Selector::AdacodeTopK, act_codec::Selector::ContiguousOpt, act_codec::Selector::ZeroAware}) {
@@ -119,8 +120,18 @@ int main() {
             const double enc_sec = std::chrono::duration<double>(t1 - t0).count();
             const double enc_gbps = (raw_gb * kIters) / enc_sec;
 
+            act_codec::encode_parallel(wl.data.data(), wl.data.size(), encoded, 4, opts, &prior);
+            auto t1p0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+                act_codec::encode_parallel(wl.data.data(), wl.data.size(), encoded, 4, opts, &prior);
+            }
+            auto t1p1 = std::chrono::steady_clock::now();
+            const double enc4_sec = std::chrono::duration<double>(t1p1 - t1p0).count();
+            const double enc4_gbps = (raw_gb * kIters) / enc4_sec;
+
             std::vector<uint16_t> decoded;
             act_codec::Header hdr;
+            act_codec::decode(encoded.data(), encoded.size(), decoded, &hdr);
             auto t2 = std::chrono::steady_clock::now();
             for (int it = 0; it < kIters; ++it) {
                 act_codec::decode(encoded.data(), encoded.size(), decoded, &hdr);
@@ -129,6 +140,7 @@ int main() {
             const double dec1_sec = std::chrono::duration<double>(t3 - t2).count();
             const double dec1_gbps = (raw_gb * kIters) / dec1_sec;
 
+            act_codec::decode_parallel(encoded.data(), encoded.size(), decoded, 4, &hdr);
             auto t4 = std::chrono::steady_clock::now();
             for (int it = 0; it < kIters; ++it) {
                 act_codec::decode_parallel(encoded.data(), encoded.size(), decoded, 4, &hdr);
@@ -146,6 +158,7 @@ int main() {
                       << std::setw(8) << mode
                       << std::setw(10) << (std::to_string(cr).substr(0, 5) + "x")
                       << std::setw(13) << std::fixed << std::setprecision(2) << enc_gbps
+                      << std::setw(13) << std::fixed << std::setprecision(2) << enc4_gbps
                       << std::setw(13) << std::fixed << std::setprecision(2) << dec1_gbps
                       << std::setw(13) << std::fixed << std::setprecision(2) << dec4_gbps
                       << (exact ? "PASS" : "FAIL") << "\n";

@@ -62,6 +62,16 @@ void encode(
     const EncodeOptions& opts = EncodeOptions{},
     const Prior* prior = nullptr);
 
+// Encode BF16 uint16 buffer in parallel across blocks into identical ADAC v1 wire format.
+// num_threads == 0 selects std::thread::hardware_concurrency().
+void encode_parallel(
+    const uint16_t* data,
+    size_t n,
+    std::vector<uint8_t>& out,
+    size_t num_threads = 0,
+    const EncodeOptions& opts = EncodeOptions{},
+    const Prior* prior = nullptr);
+
 // Decode ADAC v1 payload on a single thread. Returns false if header/payload is invalid.
 bool decode(
     const uint8_t* in,

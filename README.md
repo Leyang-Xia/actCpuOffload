@@ -20,6 +20,8 @@
 ```text
 actCpuOffload/
 ├── docs/
+│   ├── activation_adacode_experiment_report.md  # 4 架构 GPU 真机训练卸载与 AdaCode 综合实验报告
+│   ├── adacode_cpp_optimization_report.md       # C++17 AdaCode 优化、LZ4/Zstd/zlib 对比与硬件化分析
 │   ├── adacode_analysis.md         # [Priority #1] AdaCode 机制拆解、算法缺口与 CPU 适配分析
 │   ├── research_plan.md            # WP0–WP5 研究主线、量化目标与 P0/P1/P2 审查清单
 │   ├── architecture_comparison.md  # WP0: GPU/DMA/CPU/MC 四路径对比、带宽放大与服务器 TCO 模型
@@ -46,9 +48,12 @@ actCpuOffload/
 │   └── run_wp4_simulation.py       # WP4/WP5: LIFO 与 1F1B 下各调度/内存池策略的 Pareto 前沿对比
 ├── native/                         # C++17 原生 AdaCode 编解码器（与 Python 共享 ADAC v1 二进制格式）
 │   ├── include/act_codec/adacode.hpp
-│   ├── src/adacode.cpp             # 支持单线程 encode/decode 与基于 block_base 的无锁多线程 decode_parallel
-│   ├── tests/test_adacode.cpp      # 覆盖全部 65536 uint16、特殊浮点、Raw Fallback 与并行解码测试
-│   └── bench/bench_adacode.cpp     # 单线程/多线程 GB/s 吞吐微基准 + 选择器消融
+│   ├── src/adacode.cpp             # 无分支 ARM64 NEON / 标量编解码，支持持久化线程池 encode_parallel & decode_parallel
+│   ├── tests/test_adacode.cpp      # 覆盖 65536 uint16、特殊浮点、边界 prior、损坏包与基线逐字节等价校验
+│   └── bench/
+│       ├── adacode_baseline.hpp    # 原始 C++17 标量基线（用于差分测试与吞吐消融对比）
+│       ├── bench_adacode.cpp       # 单线程/多线程 GB/s 吞吐微基准 + 选择器消融
+│       └── bench_compare.cpp       # Baseline vs Optimized 消融与单核对比 LZ4 / Zstd / zlib
 ├── tests/                          # Python 零依赖单元测试（stdlib unittest）
 ├── data/                           # Trace 存放目录（data/raw/ 已 gitignore）
 └── results/                        # 实验输出目录
@@ -66,11 +71,12 @@ actCpuOffload/
 # Python 算法与在线调整器验证（位精确性、adacode_topk vs contiguous_opt vs zero_aware、10-step 漂移）
 python3 scripts/run_adacode_verify.py
 
-# 构建并运行 C++17 原生 AdaCode 测试与多线程吞吐基准
+# 构建并运行 C++17 原生 AdaCode 测试、多线程基准及跨库对比（LZ4 / Zstd / zlib）
 cmake -S native -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/bench_adacode
+./build/bench_compare
 ```
 
 ### 2. 运行全部单元测试
