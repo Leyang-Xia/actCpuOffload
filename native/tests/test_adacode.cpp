@@ -145,16 +145,16 @@ int main() {
         assert_roundtrip_and_equiv(specials, opts);
     }
 
-    // 3. Odd and boundary lengths around 8-element lanes, 16-element SIMD chunks, and blocks.
-    for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{32}, size_t{33}, size_t{1023}, size_t{1024}, size_t{1025}, size_t{4097}, size_t{16399}}) {
+    // 3. Odd and boundary lengths around 8-element lanes, 16/32/64-element SIMD chunks, and blocks.
+    for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{32}, size_t{33}, size_t{47}, size_t{48}, size_t{49}, size_t{63}, size_t{64}, size_t{65}, size_t{1023}, size_t{1024}, size_t{1025}, size_t{4097}, size_t{16399}}) {
         auto buf = make_narrow_bf16(len, 127, static_cast<uint32_t>(len + 17));
         act_codec::EncodeOptions opts;
         opts.selector = act_codec::Selector::ContiguousOpt;
         assert_roundtrip_and_equiv(buf, opts);
     }
 
-    // 4. Degenerate base_exp boundary priors (0, 1, 250, 254, 255) & small block_shift (3, 4).
-    for (uint8_t bshift : {uint8_t{3}, uint8_t{4}, uint8_t{10}}) {
+    // 4. Degenerate base_exp boundary priors (0, 1, 250, 254, 255) & small block_shift (3, 4, 5, 6).
+    for (uint8_t bshift : {uint8_t{3}, uint8_t{4}, uint8_t{5}, uint8_t{6}, uint8_t{10}}) {
         for (uint8_t base_exp : {uint8_t{0}, uint8_t{1}, uint8_t{250}, uint8_t{254}, uint8_t{255}}) {
             for (bool za : {false, true}) {
                 for (uint8_t nb = 1; nb <= 4; ++nb) {
@@ -233,6 +233,68 @@ int main() {
     auto bad_hdr = reused_enc;
     bad_hdr[0] = 'X';
     REQUIRE(!act_codec::decode(bad_hdr.data(), bad_hdr.size(), bad_out));
+
+    // 10. Zero-exception fast path (including invalid code=0 injection) & 100%-exception worst case.
+    constexpr size_t kZeroExcN = 4097;
+    std::vector<uint16_t> zero_exc_single(kZeroExcN);
+    std::vector<uint16_t> zero_exc_dual(kZeroExcN);
+    for (size_t i = 0; i < kZeroExcN; ++i) {
+        const uint16_t sm = static_cast<uint16_t>(((i & 1u) << 15) | ((i * 13u) & 0x7Fu));
+        zero_exc_single[i] = static_cast<uint16_t>(sm | (uint16_t{127} << 7));
+        const uint16_t exp = static_cast<uint16_t>((i % 2 == 0) ? 126u : 127u);
+        zero_exc_dual[i] = static_cast<uint16_t>(sm | (exp << 7));
+    }
+    for (bool za : {false, true}) {
+        for (uint8_t nb = 1; nb <= 4; ++nb) {
+            if (za && nb < 2) continue;
+            const auto& zbuf = (nb == 1) ? zero_exc_single : zero_exc_dual;
+            act_codec::Prior p;
+            p.nbits = nb;
+            p.base_exp = (nb == 1) ? 127 : 126;
+            p.zero_aware = za;
+            act_codec::EncodeOptions opts;
+            opts.fallback_on_expansion = false;
+            assert_roundtrip_and_equiv(zbuf, opts, &p);
+
+            std::vector<uint8_t> enc;
+            act_codec::encode(zbuf.data(), zbuf.size(), enc, opts, &p);
+            std::vector<uint16_t> dec;
+            act_codec::Header hdr;
+            REQUIRE(act_codec::decode(enc.data(), enc.size(), dec, &hdr));
+            REQUIRE(hdr.num_exceptions == 0);
+
+            // Corrupt first packed exponent byte to 0 (injects code=0 in a 0-exception block).
+            enc[act_codec::kAdacHeaderSize + kZeroExcN] = 0;
+            REQUIRE(!act_codec::decode(enc.data(), enc.size(), bad_out));
+            REQUIRE(!act_codec::decode_parallel(enc.data(), enc.size(), bad_out, 2));
+        }
+    }
+
+    constexpr size_t kAllExcN = 1025;
+    std::vector<uint16_t> all_exc_buf(kAllExcN);
+    for (size_t i = 0; i < kAllExcN; ++i) {
+        const uint16_t sm = static_cast<uint16_t>(((i & 1u) << 15) | ((i * 7u) & 0x7Fu));
+        all_exc_buf[i] = static_cast<uint16_t>(sm | (uint16_t{200} << 7));
+    }
+    for (bool za : {false, true}) {
+        for (uint8_t nb = 1; nb <= 4; ++nb) {
+            if (za && nb < 2) continue;
+            act_codec::Prior p;
+            p.nbits = nb;
+            p.base_exp = 100;
+            p.zero_aware = za;
+            act_codec::EncodeOptions opts;
+            opts.fallback_on_expansion = false;
+            assert_roundtrip_and_equiv(all_exc_buf, opts, &p);
+
+            std::vector<uint8_t> enc;
+            act_codec::encode(all_exc_buf.data(), all_exc_buf.size(), enc, opts, &p);
+            std::vector<uint16_t> dec;
+            act_codec::Header hdr;
+            REQUIRE(act_codec::decode(enc.data(), enc.size(), dec, &hdr));
+            REQUIRE(hdr.num_exceptions == kAllExcN);
+        }
+    }
 
     std::cout << "test_adacode: ALL TESTS PASSED (SIMD=" << act_codec::simd_backend_name()
               << ", byte-for-byte baseline equivalence)\n";

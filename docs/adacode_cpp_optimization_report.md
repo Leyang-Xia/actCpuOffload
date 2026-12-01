@@ -114,9 +114,11 @@
 #endif
 ```
 
-* **x86 与 ARM64 对等设计**：复用同一套 2 KiB `kCompactTable` / `kExpandTable`（x86 `_mm_shuffle_epi8` 与 ARM64 `vtbl1_u8` 对 `0xFF` 索引均自动清零），彻底消除高熵异常流分支预测失败；
-* **16 元素 BF16 拆并**：AVX2 路通过 256-bit `_mm256_packus_epi16` + `_mm256_permute4x64_epi64(..., 0xD8)` 单次拆出 `sign_mass` 与 `exp`，SSSE3 路以两条 128-bit 向量完成，解码统一用 `_mm_unpacklo_epi8` / `_mm_unpackhi_epi8` 重组写回；
-* **打包与解包**：`1b` 借字节反转 + `_mm_movemask_epi8` 产出 2 字节；`2b`/`3b`/`4b` 编码利用 `_mm_maddubs_epi16` + `_mm_madd_epi16` 归约并用 `_mm_shuffle_epi8` 精确写出 4 / 6 / 8 字节；`3b` 解码采用 `_mm256_mulhi_epu16` / `_mm_mulhi_epu16` 定点乘法右移一次解出全部 16 个 3-bit 码字；
+* **满血 32 元素（256-bit / 64B）AVX2 主路径**（独立于 16 元素 SSSE3 保底路径，对齐 Intel Raptor Cove / AMD Zen Port 5 瓶颈缓解）：
+  * **In-lane `exp_perm` 免 `vpermq`**：编码加载两条 `__m256i`（32 个 BF16），仅对 `sign_mass` 做一次 `_mm256_permute4x64_epi64(..., 0xD8)` 恢复顺序并 256-bit 写回；`exp_perm` 维持 `_mm256_packus_epi16` 的 `[L0, L2 | L1, L3]` 布局直接完成 32 路无符号映射、32-bit `_mm256_movemask_epi8` 掩码提取与四模式编码打包，省去关键路径跨 Lane 置换。
+  * **32 元素精确字节打包 / 解包**：`1b` 一次 `_mm256_movemask_epi8` + 字节微调写 4B；`2b` 写入 8B；`3b` 编码利用 `_mm256_maddubs_epi16` + `_mm256_madd_epi16` + `vpshufb` 合并写 12B，解码通过两路 8B 加载广播 `_mm256_broadcastq_epi64` + `_mm256_mulhi_epu16` 定点乘法右移一次解出全部 32 个 3-bit 码字；`4b` 归约写 16B。
+  * **无分支异常流压实与单一 `vpshufb` 展开**：编码端用 `kCompactTable[m] | 8` 省去 `_mm_srli_si128` 分离高半部；解码端零异常块直走 32 元素快路径，含异常块以两段 contiguous 16B 载入（`invalid_exp + o0` 与 `invalid_exp + o2`）叠加 `vpaddusb(kExpandTable, kAddByte8[c])`（利用 `0xFF` 饱和特性保持 `vpshufb` 非异常位清零），仅用**单条 256-bit `_mm256_shuffle_epi8` + `_mm256_or_si256`** 融合码表查找结果与异常指数，再以 `_mm256_permute2x128_si256` 256-bit 重组写回 32 个 BF16。
+* **x86 SSSE3（16 元素）与 ARM64 NEON 对等设计**：复用同一套 2 KiB `kCompactTable` / `kExpandTable`（x86 `_mm_shuffle_epi8` 与 ARM64 `vtbl1_u8` 对 `0xFF` 索引均自动清零），在不支持 AVX2 的老旧 x86 CPU 上通过 128-bit SSSE3 内核保证同等无分支鲁棒性；
 * **CMake 控制选项**（[CMakeLists.txt](../native/CMakeLists.txt#L13-L15)）：在 x86_64 目标上默认自动开启 `-mavx2`（`/arch:AVX2`），可通过 `-DACT_CODEC_ENABLE_AVX2=OFF` 切到 `-mssse3`，或 `-DACT_CODEC_FORCE_SCALAR=ON` 强制标量。
 
 ---
@@ -129,11 +131,11 @@
 
 | 验证项目 | 覆盖范围与构建配置 | 结果 |
 |---|---|---|
-| **Release ARM64-NEON 差分测试** | `ctest`（[test_adacode.cpp](file:///Users/leyang/Projects/actCpuOffload/native/tests/test_adacode.cpp)）：65,536 全 `uint16` 位型、特殊浮点（`±0.0`/Subnormal/`±Inf`/各 `NaN`）、奇偶长度（`0..16399`）、边界 `base_exp ∈ {0,1,250,254,255}`、`block_shift ∈ {3,4,10}`、ReLU 52%/96.3%、损坏包拒识；`encode`/`encode_parallel(2T,4T)` 与基线逐字节比对 | **0 警告，PASS** |
-| **x86_64 AVX2 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64` 编译（`SIMD=x86-AVX2`）+ `arch -x86_64` 运行 `test_adacode` 及 `Python ↔ x86_64 adacode_cli` 全 24 组算子×选择器逐字节对比 | **0 警告，PASS（24/24 一致）** |
-| **x86_64 SSSE3 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64 -DACT_CODEC_ENABLE_AVX2=OFF` 编译（`SIMD=x86-SSSE3`）+ `arch -x86_64` 运行 `test_adacode` 与 `bench_adacode`（Rosetta 2 下无 256-bit 拆分惩罚，单核达 `8.3–13.0 GB/s` 编 / `9.7–14.0 GB/s` 解，4T 达 `25.4–30.4` / `28.4–37.4 GB/s`） | **0 警告，PASS** |
-| **强制标量路径回归** | `-DACT_CODEC_FORCE_SCALAR=ON` 编译（`SIMD=Scalar`）并运行 `test_adacode` | **0 警告，PASS** |
-| **ASan + UBSan 内存与并发检查** | `-DCMAKE_BUILD_TYPE=RelWithDebInfo -fsanitize=address,undefined` 编译并运行 `ctest` | **0 越界/UB/数据竞争，PASS（0.86s）** |
+| **Release ARM64-NEON 差分测试** | `ctest`（[test_adacode.cpp](file:///Users/leyang/Projects/actCpuOffload/native/tests/test_adacode.cpp)）：65,536 全 `uint16` 位型、特殊浮点（`±0.0`/Subnormal/`±Inf`/各 `NaN`）、奇偶长度（`0..16399`，含 `31/32/33/47/48/49/63/64/65`）、边界 `base_exp ∈ {0,1,250,254,255}`、`block_shift ∈ {3,4,5,6,10}`、ReLU 52%/96.3%、0% 异常快路径、100% 异常最坏路径及损坏包拒识；`encode`/`encode_parallel(2T,4T)` 与基线逐字节比对 | **0 警告，PASS（0.76s）** |
+| **x86_64 满血 AVX2 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64` Release（`SIMD=x86-AVX2`）与 `-fsanitize=undefined` UBSan 构建，经 `arch -x86_64` 运行扩展版 `test_adacode` 及 `Python ↔ x86_64 adacode_cli` 全 24 组算子×选择器逐字节对比 | **0 警告，PASS（UBSan PASS，24/24 一致）** |
+| **x86_64 SSSE3 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64 -DACT_CODEC_ENABLE_AVX2=OFF` 编译（`SIMD=x86-SSSE3`）+ `arch -x86_64` 运行扩展版 `test_adacode` | **0 警告，PASS** |
+| **强制标量路径回归** | `-DACT_CODEC_FORCE_SCALAR=ON` 编译（`SIMD=Scalar`）并运行扩展版 `test_adacode` | **0 警告，PASS** |
+| **ASan + UBSan 内存与并发检查** | `-DCMAKE_BUILD_TYPE=RelWithDebInfo -fsanitize=address,undefined` 编译并运行 `ctest` | **0 越界/UB/数据竞争，PASS（0.97s）** |
 | **Python ↔ C++ 跨语言逐字节互通** | 全 8 类合成算子 × 3 选择器 = 24 组用例对比 `AdaCodeCodec` 与 C++ `adacode_cli` 产物及交叉解码；`python3 -m unittest discover -s tests -v` | **24/24 逐字节一致，Python 23/23 OK** |
 
 ### 5.2 优化前后消融对比（[bench_compare.cpp](file:///Users/leyang/Projects/actCpuOffload/native/bench/bench_compare.cpp) Part A，20 次迭代预分配缓冲）

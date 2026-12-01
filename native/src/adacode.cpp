@@ -261,6 +261,9 @@ alignas(64) constexpr auto kPopcnt8 = make_popcnt8();
 alignas(64) constexpr auto kCompactTable = make_compact_table();
 alignas(64) constexpr auto kExpandTable = make_expand_table();
 
+#endif
+
+#if ACT_CODEC_USE_NEON || ACT_CODEC_USE_SSSE3
 alignas(16) constexpr uint8_t kMsbBitWeights[16] = {
     128, 64, 32, 16, 8, 4, 2, 1,
     128, 64, 32, 16, 8, 4, 2, 1,
@@ -316,7 +319,87 @@ alignas(16) constexpr int8_t kUnpack3LoShift[16] = {
 };
 #endif
 
-#if ACT_CODEC_USE_X86_SIMD
+#if ACT_CODEC_USE_AVX2
+alignas(32) constexpr uint8_t kMsbBitWeights256[32] = {
+    128, 64, 32, 16, 8, 4, 2, 1,
+    128, 64, 32, 16, 8, 4, 2, 1,
+    128, 64, 32, 16, 8, 4, 2, 1,
+    128, 64, 32, 16, 8, 4, 2, 1,
+};
+alignas(32) constexpr uint8_t kDup1Idx256[32] = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3,
+};
+alignas(32) constexpr int8_t kRev8Idx256[32] = {
+    7, 6, 5, 4, 3, 2, 1, 0,
+    15, 14, 13, 12, 11, 10, 9, 8,
+    7, 6, 5, 4, 3, 2, 1, 0,
+    15, 14, 13, 12, 11, 10, 9, 8,
+};
+alignas(32) constexpr int8_t kMul2A256[32] = {
+    4, 1, 4, 1, 4, 1, 4, 1,
+    4, 1, 4, 1, 4, 1, 4, 1,
+    4, 1, 4, 1, 4, 1, 4, 1,
+    4, 1, 4, 1, 4, 1, 4, 1,
+};
+alignas(32) constexpr int16_t kMul2B256[16] = {
+    16, 1, 16, 1, 16, 1, 16, 1,
+    16, 1, 16, 1, 16, 1, 16, 1,
+};
+alignas(32) constexpr int8_t kPack2Idx256[32] = {
+    0, 4, 8, 12, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 4, 8, 12, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+};
+alignas(32) constexpr int8_t kMul3A256[32] = {
+    8, 1, 8, 1, 8, 1, 8, 1,
+    8, 1, 8, 1, 8, 1, 8, 1,
+    8, 1, 8, 1, 8, 1, 8, 1,
+    8, 1, 8, 1, 8, 1, 8, 1,
+};
+alignas(32) constexpr int16_t kMul3B256[16] = {
+    64, 1, 64, 1, 64, 1, 64, 1,
+    64, 1, 64, 1, 64, 1, 64, 1,
+};
+alignas(32) constexpr int8_t kPack3Idx256[32] = {
+    2, 1, 0, 10, 9, 8, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+    2, 1, 0, 10, 9, 8, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1,
+};
+alignas(32) constexpr int8_t kMul4A256[32] = {
+    16, 1, 16, 1, 16, 1, 16, 1,
+    16, 1, 16, 1, 16, 1, 16, 1,
+    16, 1, 16, 1, 16, 1, 16, 1,
+    16, 1, 16, 1, 16, 1, 16, 1,
+};
+alignas(32) constexpr int8_t kUnpack3Shuf256[32] = {
+    1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 2, 1, 2, 1, -1, 2,
+    4, 3, 4, 3, 4, 3, 5, 4, 5, 4, 5, 4, 5, 4, -1, 5,
+};
+alignas(32) constexpr int8_t kUnpack3Shuf256Hi[32] = {
+    3, 2, 3, 2, 3, 2, 4, 3, 4, 3, 4, 3, 4, 3, -1, 4,
+    6, 5, 6, 5, 6, 5, 7, 6, 7, 6, 7, 6, 7, 6, -1, 7,
+};
+alignas(32) constexpr uint16_t kUnpack3Mul256[16] = {
+    8, 64, 512, 16, 128, 1024, 8192, 256,
+    8, 64, 512, 16, 128, 1024, 8192, 256,
+};
+alignas(64) constexpr uint8_t kAddByte8[9][8] = {
+    {0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 1, 1, 1, 1, 1, 1, 1},
+    {2, 2, 2, 2, 2, 2, 2, 2},
+    {3, 3, 3, 3, 3, 3, 3, 3},
+    {4, 4, 4, 4, 4, 4, 4, 4},
+    {5, 5, 5, 5, 5, 5, 5, 5},
+    {6, 6, 6, 6, 6, 6, 6, 6},
+    {7, 7, 7, 7, 7, 7, 7, 7},
+    {8, 8, 8, 8, 8, 8, 8, 8},
+};
+#elif ACT_CODEC_USE_SSSE3
 alignas(16) constexpr int8_t kRev8Idx[16] = {
     7, 6, 5, 4, 3, 2, 1, 0,
     15, 14, 13, 12, 11, 10, 9, 8,
@@ -347,16 +430,6 @@ alignas(16) constexpr int8_t kMul4A[16] = {
     16, 1, 16, 1, 16, 1, 16, 1,
     16, 1, 16, 1, 16, 1, 16, 1,
 };
-#if ACT_CODEC_USE_AVX2
-alignas(32) constexpr int8_t kUnpack3Shuf256[32] = {
-    1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 2, 1, 2, 1, 6, 2,
-    4, 3, 4, 3, 4, 3, 5, 4, 5, 4, 5, 4, 5, 4, 6, 5,
-};
-alignas(32) constexpr uint16_t kUnpack3Mul256[16] = {
-    8, 64, 512, 16, 128, 1024, 8192, 256,
-    8, 64, 512, 16, 128, 1024, 8192, 256,
-};
-#else
 alignas(16) constexpr int8_t kUnpack3ShufLo[16] = {
     1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 2, 1, 2, 1, 6, 2,
 };
@@ -366,7 +439,6 @@ alignas(16) constexpr int8_t kUnpack3ShufHi[16] = {
 alignas(16) constexpr uint16_t kUnpack3Mul128[8] = {
     8, 64, 512, 16, 128, 1024, 8192, 256,
 };
-#endif
 #endif
 
 std::pair<uint8_t, uint64_t> best_contiguous_window(const uint32_t hist[256], uint32_t width, uint32_t min_exp) {
@@ -709,18 +781,142 @@ inline uint8x16_t unpack_codes16_neon(const uint8_t* exp_ptr) {
         return vcombine_u8(vzip1_u8(hi, lo), vzip2_u8(hi, lo));
     }
 }
-#elif ACT_CODEC_USE_X86_SIMD
-inline void split_bf16_16_x86(const uint16_t* ptr, __m128i& sm, __m128i& exp) {
-#if ACT_CODEC_USE_AVX2
-    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
-    const __m256i sm16 = _mm256_or_si256(
-        _mm256_and_si256(_mm256_srli_epi16(v, 8), _mm256_set1_epi16(0x0080)),
-        _mm256_and_si256(v, _mm256_set1_epi16(0x007F)));
-    const __m256i exp16 = _mm256_and_si256(_mm256_srli_epi16(v, 7), _mm256_set1_epi16(0x00FF));
-    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(sm16, exp16), 0xD8);
-    sm = _mm256_castsi256_si128(packed);
-    exp = _mm256_extracti128_si256(packed, 1);
-#else
+#elif ACT_CODEC_USE_AVX2
+inline __m256i combine_128_avx2(__m128i lo, __m128i hi) {
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+inline void split_bf16_32_avx2(const uint16_t* ptr, __m256i& sm, __m256i& exp_perm) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 16));
+    const __m256i m80 = _mm256_set1_epi16(0x0080);
+    const __m256i m7f = _mm256_set1_epi16(0x007F);
+    const __m256i mff = _mm256_set1_epi16(0x00FF);
+    const __m256i sm16_0 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v0, 8), m80), _mm256_and_si256(v0, m7f));
+    const __m256i sm16_1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v1, 8), m80), _mm256_and_si256(v1, m7f));
+    const __m256i ex16_0 = _mm256_and_si256(_mm256_srli_epi16(v0, 7), mff);
+    const __m256i ex16_1 = _mm256_and_si256(_mm256_srli_epi16(v1, 7), mff);
+    sm = _mm256_permute4x64_epi64(_mm256_packus_epi16(sm16_0, sm16_1), 0xD8);
+    // Keep in-lane layout [L0(0..7), L2(16..23) | L1(8..15), L3(24..31)] to avoid an extra vpermq.
+    exp_perm = _mm256_packus_epi16(ex16_0, ex16_1);
+}
+
+template <int NBITS>
+inline void pack_codes32_avx2(__m256i codes_perm, uint8_t* exp_out) {
+    if constexpr (NBITS == 1) {
+        const __m256i rev = _mm256_shuffle_epi8(
+            codes_perm, _mm256_load_si256(reinterpret_cast<const __m256i*>(kRev8Idx256)));
+        const __m256i shifted = _mm256_slli_epi16(rev, 7);
+        const uint32_t raw = static_cast<uint32_t>(_mm256_movemask_epi8(shifted));
+        const uint32_t out4 = (raw & 0xFF0000FFu) |
+                              ((raw & 0x00FF0000u) >> 8) |
+                              ((raw & 0x0000FF00u) << 8);
+        std::memcpy(exp_out, &out4, 4);
+    } else if constexpr (NBITS == 2) {
+        const __m256i t1 = _mm256_maddubs_epi16(
+            codes_perm, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMul2A256)));
+        const __m256i t2 = _mm256_madd_epi16(
+            t1, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMul2B256)));
+        const __m256i shuf = _mm256_shuffle_epi8(
+            t2, _mm256_load_si256(reinterpret_cast<const __m256i*>(kPack2Idx256)));
+        const uint32_t w02 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(shuf)));
+        const uint32_t w13 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(shuf, 1)));
+        const uint64_t out8 = static_cast<uint64_t>(w02 & 0xFFFFu) |
+                              (static_cast<uint64_t>(w13 & 0xFFFFu) << 16) |
+                              (static_cast<uint64_t>(w02 >> 16) << 32) |
+                              (static_cast<uint64_t>(w13 >> 16) << 48);
+        std::memcpy(exp_out, &out8, 8);
+    } else if constexpr (NBITS == 3) {
+        const __m256i t1 = _mm256_maddubs_epi16(
+            codes_perm, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMul3A256)));
+        const __m256i t2 = _mm256_madd_epi16(
+            t1, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMul3B256)));
+        const __m256i pk = _mm256_or_si256(_mm256_slli_epi64(t2, 12), _mm256_srli_epi64(t2, 32));
+        const __m256i shuf = _mm256_shuffle_epi8(
+            pk, _mm256_load_si256(reinterpret_cast<const __m256i*>(kPack3Idx256)));
+        const uint64_t p02 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm256_castsi256_si128(shuf)));
+        const uint64_t p13 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm256_extracti128_si256(shuf, 1)));
+        const uint64_t l0 = p02 & 0xFFFFFFULL;
+        const uint64_t l2 = (p02 >> 24) & 0xFFFFFFULL;
+        const uint64_t l1 = p13 & 0xFFFFFFULL;
+        const uint64_t l3 = (p13 >> 24) & 0xFFFFFFULL;
+        const uint64_t out_lo8 = l0 | (l1 << 24) | (l2 << 48);
+        const uint32_t out_hi4 = static_cast<uint32_t>((l2 >> 16) | (l3 << 8));
+        std::memcpy(exp_out, &out_lo8, 8);
+        std::memcpy(exp_out + 8, &out_hi4, 4);
+    } else {
+        const __m256i t1 = _mm256_maddubs_epi16(
+            codes_perm, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMul4A256)));
+        const __m128i p = _mm_packus_epi16(
+            _mm256_castsi256_si128(t1), _mm256_extracti128_si256(t1, 1));
+        const __m128i res = _mm_shuffle_epi32(p, _MM_SHUFFLE(3, 1, 2, 0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(exp_out), res);
+    }
+}
+
+template <int NBITS>
+inline __m256i unpack_codes32_avx2(const uint8_t* exp_ptr) {
+    if constexpr (NBITS == 1) {
+        uint32_t raw32;
+        std::memcpy(&raw32, exp_ptr, 4);
+        const __m256i dup = _mm256_shuffle_epi8(
+            _mm256_set1_epi32(static_cast<int>(raw32)),
+            _mm256_load_si256(reinterpret_cast<const __m256i*>(kDup1Idx256)));
+        const __m256i msb_w = _mm256_load_si256(reinterpret_cast<const __m256i*>(kMsbBitWeights256));
+        return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(dup, msb_w), msb_w), _mm256_set1_epi8(1));
+    } else if constexpr (NBITS == 2) {
+        uint32_t lo32;
+        uint32_t hi32;
+        std::memcpy(&lo32, exp_ptr, 4);
+        std::memcpy(&hi32, exp_ptr + 4, 4);
+        const __m256i v = combine_128_avx2(
+            _mm_cvtsi32_si128(static_cast<int>(lo32)),
+            _mm_cvtsi32_si128(static_cast<int>(hi32)));
+        const __m256i m3 = _mm256_set1_epi8(0x03);
+        const __m256i g0 = _mm256_and_si256(_mm256_srli_epi16(v, 6), m3);
+        const __m256i g1 = _mm256_and_si256(_mm256_srli_epi16(v, 4), m3);
+        const __m256i g2 = _mm256_and_si256(_mm256_srli_epi16(v, 2), m3);
+        const __m256i g3 = _mm256_and_si256(v, m3);
+        return _mm256_unpacklo_epi16(_mm256_unpacklo_epi8(g0, g1), _mm256_unpacklo_epi8(g2, g3));
+    } else if constexpr (NBITS == 3) {
+        const __m256i raw0 = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(exp_ptr)));
+        const __m256i raw1 = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(exp_ptr + 4)));
+        const __m256i mul256 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Mul256));
+        const __m256i seven16 = _mm256_set1_epi16(7);
+        const __m256i m0 = _mm256_and_si256(
+            _mm256_mulhi_epu16(
+                _mm256_shuffle_epi8(raw0, _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Shuf256))),
+                mul256),
+            seven16);
+        const __m256i m1 = _mm256_and_si256(
+            _mm256_mulhi_epu16(
+                _mm256_shuffle_epi8(raw1, _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Shuf256Hi))),
+                mul256),
+            seven16);
+        return _mm256_permute4x64_epi64(_mm256_packus_epi16(m0, m1), 0xD8);
+    } else {
+        const __m256i v = combine_128_avx2(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(exp_ptr)),
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(exp_ptr + 8)));
+        const __m256i m0f = _mm256_set1_epi8(0x0F);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+        const __m256i lo = _mm256_and_si256(v, m0f);
+        return _mm256_unpacklo_epi8(hi, lo);
+    }
+}
+
+inline void reassemble_bf16_32_avx2(__m256i sm, __m256i exp, uint16_t* out_ptr) {
+    const __m256i m7f = _mm256_set1_epi8(0x7F);
+    const __m256i m80 = _mm256_set1_epi8(static_cast<char>(0x80));
+    const __m256i lo_b = _mm256_or_si256(_mm256_and_si256(sm, m7f), _mm256_and_si256(_mm256_slli_epi16(exp, 7), m80));
+    const __m256i hi_b = _mm256_or_si256(_mm256_and_si256(sm, m80), _mm256_and_si256(_mm256_srli_epi16(exp, 1), m7f));
+    const __m256i u_lo = _mm256_unpacklo_epi8(lo_b, hi_b);
+    const __m256i u_hi = _mm256_unpackhi_epi8(lo_b, hi_b);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr), _mm256_permute2x128_si256(u_lo, u_hi, 0x20));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr + 16), _mm256_permute2x128_si256(u_lo, u_hi, 0x31));
+}
+#elif ACT_CODEC_USE_SSSE3
+inline void split_bf16_16_ssse3(const uint16_t* ptr, __m128i& sm, __m128i& exp) {
     const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
     const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 8));
     const __m128i m80 = _mm_set1_epi16(0x0080);
@@ -732,11 +928,10 @@ inline void split_bf16_16_x86(const uint16_t* ptr, __m128i& sm, __m128i& exp) {
     const __m128i ex1 = _mm_and_si128(_mm_srli_epi16(v1, 7), mff);
     sm = _mm_packus_epi16(sm0, sm1);
     exp = _mm_packus_epi16(ex0, ex1);
-#endif
 }
 
 template <int NBITS>
-inline void pack_codes16_x86(__m128i codes, uint8_t* exp_out) {
+inline void pack_codes16_ssse3(__m128i codes, uint8_t* exp_out) {
     if constexpr (NBITS == 1) {
         const __m128i rev = _mm_shuffle_epi8(codes, _mm_load_si128(reinterpret_cast<const __m128i*>(kRev8Idx)));
         const __m128i shifted = _mm_slli_epi16(rev, 7);
@@ -763,7 +958,7 @@ inline void pack_codes16_x86(__m128i codes, uint8_t* exp_out) {
 }
 
 template <int NBITS>
-inline __m128i unpack_codes16_x86(const uint8_t* exp_ptr) {
+inline __m128i unpack_codes16_ssse3(const uint8_t* exp_ptr) {
     if constexpr (NBITS == 1) {
         uint16_t raw16;
         std::memcpy(&raw16, exp_ptr, 2);
@@ -788,16 +983,6 @@ inline __m128i unpack_codes16_x86(const uint8_t* exp_ptr) {
         std::memcpy(&w0, exp_ptr, 4);
         std::memcpy(&w1, exp_ptr + 4, 2);
         const uint64_t raw64 = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
-#if ACT_CODEC_USE_AVX2
-        const __m256i raw256 = _mm256_broadcastq_epi64(_mm_cvtsi64_si128(static_cast<int64_t>(raw64)));
-        const __m256i words = _mm256_shuffle_epi8(
-            raw256, _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Shuf256)));
-        const __m256i shifted = _mm256_mulhi_epu16(
-            words, _mm256_load_si256(reinterpret_cast<const __m256i*>(kUnpack3Mul256)));
-        const __m256i masked = _mm256_and_si256(shifted, _mm256_set1_epi16(7));
-        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(masked, masked), 0xD8);
-        return _mm256_castsi256_si128(packed);
-#else
         const __m128i raw128 = _mm_cvtsi64_si128(static_cast<int64_t>(raw64));
         const __m128i mul128 = _mm_load_si128(reinterpret_cast<const __m128i*>(kUnpack3Mul128));
         const __m128i seven16 = _mm_set1_epi16(7);
@@ -808,7 +993,6 @@ inline __m128i unpack_codes16_x86(const uint8_t* exp_ptr) {
             _mm_mulhi_epu16(_mm_shuffle_epi8(raw128, _mm_load_si128(reinterpret_cast<const __m128i*>(kUnpack3ShufHi))), mul128),
             seven16);
         return _mm_packus_epi16(w_lo, w_hi);
-#endif
     } else {
         const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(exp_ptr));
         const __m128i m0f = _mm_set1_epi8(0x0F);
@@ -818,7 +1002,7 @@ inline __m128i unpack_codes16_x86(const uint8_t* exp_ptr) {
     }
 }
 
-inline void reassemble_bf16_16_x86(__m128i sm, __m128i exp, uint16_t* out_ptr) {
+inline void reassemble_bf16_16_ssse3(__m128i sm, __m128i exp, uint16_t* out_ptr) {
     const __m128i m7f = _mm_set1_epi8(0x7F);
     const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
     const __m128i lo_b = _mm_or_si128(_mm_and_si128(sm, m7f), _mm_and_si128(_mm_slli_epi16(exp, 7), m80));
@@ -856,7 +1040,14 @@ bool encode_block_range_impl(
     const uint8x16_t v_one = vdupq_n_u8(1u);
     const uint8x16_t v_two = vdupq_n_u8(2u);
     const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
-#elif ACT_CODEC_USE_X86_SIMD
+#elif ACT_CODEC_USE_AVX2
+    const __m256i v_base = _mm256_set1_epi8(static_cast<char>(base_exp));
+    const __m256i v_eff_m1 = _mm256_set1_epi8(static_cast<char>(eff_width - 1u));
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_one = _mm256_set1_epi8(1);
+    const __m256i v_two = _mm256_set1_epi8(2);
+    const __m128i v_eight128 = _mm_set1_epi8(8);
+#elif ACT_CODEC_USE_SSSE3
     const __m128i v_base = _mm_set1_epi8(static_cast<char>(base_exp));
     const __m128i v_eff_m1 = _mm_set1_epi8(static_cast<char>(eff_width - 1u));
     const __m128i v_zero = _mm_setzero_si128();
@@ -904,10 +1095,59 @@ bool encode_block_range_impl(
             vst1_u8(exc_ptr, packed_hi);
             exc_ptr += kPopcnt8[mask_hi];
         }
-#elif ACT_CODEC_USE_X86_SIMD
+#elif ACT_CODEC_USE_AVX2
+        for (; i + 32 <= elem_end; i += 32) {
+            __m256i sm, exp_perm;
+            split_bf16_32_avx2(data + i, sm, exp_perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sign_mass + i), sm);
+
+            const __m256i diff = _mm256_sub_epi8(exp_perm, v_base);
+            const __m256i in_win = _mm256_cmpeq_epi8(_mm256_subs_epu8(diff, v_eff_m1), v_zero);
+            __m256i codes_perm;
+            if constexpr (ZERO_AWARE) {
+                const __m256i is_zero = _mm256_cmpeq_epi8(exp_perm, v_zero);
+                const __m256i in_nz = _mm256_andnot_si256(is_zero, in_win);
+                const __m256i nz_code = _mm256_and_si256(_mm256_add_epi8(diff, v_two), in_nz);
+                codes_perm = _mm256_or_si256(_mm256_and_si256(is_zero, v_one), nz_code);
+            } else {
+                codes_perm = _mm256_and_si256(_mm256_add_epi8(diff, v_one), in_win);
+            }
+
+            pack_codes32_avx2<NBITS>(codes_perm, exp_data + (i >> 3) * NBITS);
+
+            const uint32_t masks = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(codes_perm, v_zero)));
+            // exp_perm / codes_perm layout is [L0(0..7), L2(16..23) | L1(8..15), L3(24..31)].
+            const uint32_t m0 = masks & 0xFFu;
+            const uint32_t m2 = (masks >> 8) & 0xFFu;
+            const uint32_t m1 = (masks >> 16) & 0xFFu;
+            const uint32_t m3 = masks >> 24;
+            const __m128i e_lo = _mm256_castsi256_si128(exp_perm);
+            const __m128i e_hi = _mm256_extracti128_si256(exp_perm, 1);
+
+            const __m128i p0 = _mm_shuffle_epi8(
+                e_lo, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kCompactTable[m0].data())));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(exc_ptr), p0);
+            exc_ptr += kPopcnt8[m0];
+
+            const __m128i p1 = _mm_shuffle_epi8(
+                e_hi, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kCompactTable[m1].data())));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(exc_ptr), p1);
+            exc_ptr += kPopcnt8[m1];
+
+            const __m128i p2 = _mm_shuffle_epi8(
+                e_lo, _mm_or_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kCompactTable[m2].data())), v_eight128));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(exc_ptr), p2);
+            exc_ptr += kPopcnt8[m2];
+
+            const __m128i p3 = _mm_shuffle_epi8(
+                e_hi, _mm_or_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kCompactTable[m3].data())), v_eight128));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(exc_ptr), p3);
+            exc_ptr += kPopcnt8[m3];
+        }
+#elif ACT_CODEC_USE_SSSE3
         for (; i + 16 <= elem_end; i += 16) {
             __m128i sm, exp;
-            split_bf16_16_x86(data + i, sm, exp);
+            split_bf16_16_ssse3(data + i, sm, exp);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(sign_mass + i), sm);
 
             const __m128i diff = _mm_sub_epi8(exp, v_base);
@@ -922,7 +1162,7 @@ bool encode_block_range_impl(
                 codes = _mm_and_si128(_mm_add_epi8(diff, v_one), in_win);
             }
 
-            pack_codes16_x86<NBITS>(codes, exp_data + (i >> 3) * NBITS);
+            pack_codes16_ssse3<NBITS>(codes, exp_data + (i >> 3) * NBITS);
 
             const uint32_t masks = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(codes, v_zero)));
             const uint32_t mask_lo = masks & 0xFFu;
@@ -1066,7 +1306,11 @@ bool decode_block_range_impl(
 #if ACT_CODEC_USE_NEON
     const uint8x16_t v_code_lut = vld1q_u8(code_lut);
     const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
-#elif ACT_CODEC_USE_X86_SIMD
+#elif ACT_CODEC_USE_AVX2
+    const __m256i v_code_lut = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(code_lut)));
+    const __m256i v_zero = _mm256_setzero_si256();
+#elif ACT_CODEC_USE_SSSE3
     const __m128i v_code_lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(code_lut));
     const __m128i v_zero = _mm_setzero_si128();
 #endif
@@ -1113,20 +1357,69 @@ bool decode_block_range_impl(
                 vst2q_u8(reinterpret_cast<uint8_t*>(out + i), res);
             }
         }
-#elif ACT_CODEC_USE_X86_SIMD
+#elif ACT_CODEC_USE_AVX2
+        if (exc_cursor == exc_block_end) {
+            for (; i + 32 <= elem_end; i += 32) {
+                const __m256i codes = unpack_codes32_avx2<NBITS>(exp_data + (i >> 3) * NBITS);
+                if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(codes, v_zero)) != 0) {
+                    return false;
+                }
+                const __m256i exp = _mm256_shuffle_epi8(v_code_lut, codes);
+                const __m256i sm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sign_mass + i));
+                reassemble_bf16_32_avx2(sm, exp, out + i);
+            }
+        } else {
+            for (; i + 32 <= elem_end && exc_cursor + 32 <= total_num_exceptions; i += 32) {
+                const __m256i codes = unpack_codes32_avx2<NBITS>(exp_data + (i >> 3) * NBITS);
+                const __m256i base_exp_v = _mm256_shuffle_epi8(v_code_lut, codes);
+                const uint32_t masks = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(codes, v_zero)));
+                const uint32_t m0 = masks & 0xFFu;
+                const uint32_t m1 = (masks >> 8) & 0xFFu;
+                const uint32_t m2 = (masks >> 16) & 0xFFu;
+                const uint32_t m3 = masks >> 24;
+                const uint32_t c0 = kPopcnt8[m0];
+                const uint32_t c1 = kPopcnt8[m1];
+                const uint32_t c2 = kPopcnt8[m2];
+                const uint32_t c3 = kPopcnt8[m3];
+                const size_t o0 = exc_cursor;
+                const size_t o2 = o0 + c0 + c1;
+                exc_cursor = o2 + c2 + c3;
+
+                const __m256i raw_all = combine_128_avx2(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(invalid_exp + o0)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(invalid_exp + o2)));
+                const __m128i idx01 = _mm_unpacklo_epi64(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kExpandTable[m0].data())),
+                    _mm_adds_epu8(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kExpandTable[m1].data())),
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kAddByte8[c0]))));
+                const __m128i idx23 = _mm_unpacklo_epi64(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kExpandTable[m2].data())),
+                    _mm_adds_epu8(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kExpandTable[m3].data())),
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kAddByte8[c2]))));
+                const __m256i exc_vals = _mm256_shuffle_epi8(raw_all, combine_128_avx2(idx01, idx23));
+                // code_lut[0] == 0 and kExpandTable uses 0xFF (zero output on vpshufb), so OR merges cleanly.
+                const __m256i exp = _mm256_or_si256(base_exp_v, exc_vals);
+
+                const __m256i sm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sign_mass + i));
+                reassemble_bf16_32_avx2(sm, exp, out + i);
+            }
+        }
+#elif ACT_CODEC_USE_SSSE3
         if (exc_cursor == exc_block_end) {
             for (; i + 16 <= elem_end; i += 16) {
-                const __m128i codes = unpack_codes16_x86<NBITS>(exp_data + (i >> 3) * NBITS);
+                const __m128i codes = unpack_codes16_ssse3<NBITS>(exp_data + (i >> 3) * NBITS);
                 if (_mm_movemask_epi8(_mm_cmpeq_epi8(codes, v_zero)) != 0) {
                     return false;
                 }
                 const __m128i exp = _mm_shuffle_epi8(v_code_lut, codes);
                 const __m128i sm = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sign_mass + i));
-                reassemble_bf16_16_x86(sm, exp, out + i);
+                reassemble_bf16_16_ssse3(sm, exp, out + i);
             }
         } else {
             for (; i + 16 <= elem_end && exc_cursor + 16 <= total_num_exceptions; i += 16) {
-                const __m128i codes = unpack_codes16_x86<NBITS>(exp_data + (i >> 3) * NBITS);
+                const __m128i codes = unpack_codes16_ssse3<NBITS>(exp_data + (i >> 3) * NBITS);
                 __m128i exp = _mm_shuffle_epi8(v_code_lut, codes);
                 const __m128i is_exc = _mm_cmpeq_epi8(codes, v_zero);
                 const uint32_t masks = static_cast<uint32_t>(_mm_movemask_epi8(is_exc));
@@ -1144,7 +1437,7 @@ bool decode_block_range_impl(
                 exp = _mm_or_si128(_mm_and_si128(is_exc, exc_vals), _mm_andnot_si128(is_exc, exp));
 
                 const __m128i sm = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sign_mass + i));
-                reassemble_bf16_16_x86(sm, exp, out + i);
+                reassemble_bf16_16_ssse3(sm, exp, out + i);
             }
         }
 #endif
@@ -1368,7 +1661,7 @@ void encode(
     uint8_t* block_base_ptr = exp_data + exp_bytes;
 
     RawScratch& scratch = tls_scratch();
-    uint8_t* exc_buf = scratch.ensure(n + 16);
+    uint8_t* exc_buf = scratch.ensure(n + 32);
 
     uint32_t exc_count = 0;
     const bool ok = dispatch_encode_block_range(
@@ -1510,7 +1803,7 @@ void encode_parallel(
         const size_t b1 = (num_blocks * (tid + 1)) / workers;
         const size_t elem0 = b0 * block_size;
         const size_t elem1 = std::min(n, b1 * block_size);
-        uint8_t* exc_buf = scratch.ensure((elem1 - elem0) + 16);
+        uint8_t* exc_buf = scratch.ensure((elem1 - elem0) + 32);
         uint32_t w_exc = 0;
         dispatch_encode_block_range(
             nbits,
