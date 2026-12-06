@@ -13,6 +13,21 @@
 2. **能否在 CPU 上高速完成无损编解码？**（AdaCode / Contiguous Short Code / Huffman / BitPlane 的压缩率、SIMD 与多核并行吞吐、Raw Fallback）
 3. **压缩后能否真正降低服务器 DRAM 需求与系统代价？**（DRAM 流量放大 $(4 + 2/r)D$、变长 Arena / LIFO 内存池、$Q_{0.99}$ 预分配、生命周期与 Backward Deadline 感知调度）
 
+## 本地 CUDA + GPU AdaCode Offload 实验
+
+`scripts/run_cuda_adacode_offload.py` 提供一个不依赖 Transformers 下载的端到端 toy Transformer 实验。它通过 PyTorch `saved_tensors_hooks` 捕获真实反向所需的 CUDA 激活，执行 GPU→Pinned CPU、AdaCode v1 编码、反向按需解码和 CPU→GPU 搬运，并同时输出原始 CPU offload 基线。
+
+```bash
+# 需要安装带 CUDA 的 PyTorch，并在有 NVIDIA GPU 的环境执行
+python scripts/run_cuda_adacode_offload.py \
+  --mode both \
+  --steps 3 --batch-size 2 --seq-len 128 \
+  --hidden-size 512 --layers 4 \
+  --output results/cuda_adacode_offload.json
+```
+
+输出 JSON 包含两组的峰值显存、步时、D2H/H2D 字节数、AdaCode 编解码耗时、存储压缩比和 bit-exact codec 路径所需的完整训练 loss。`--mode raw` 可单独跑未压缩基线，`--selector contiguous_opt` 是训练激活的默认连续指数窗口选择器。该入口使用同步搬运，便于先验证正确性和收益，后续可在同一 hook 接入 CUDA stream overlap。
+
 ---
 
 ## 仓库结构（对应 WP0–WP5）
