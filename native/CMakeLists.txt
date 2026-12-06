@@ -21,17 +21,19 @@ if(PkgConfig_FOUND)
     pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
 endif()
 
-add_library(act_codec STATIC
+add_library(act_codec_objects OBJECT
     src/adacode.cpp
+    src/adacode_capi.cpp
 )
-target_include_directories(act_codec PUBLIC
+set_target_properties(act_codec_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(act_codec_objects PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_compile_options(act_codec PRIVATE
+target_compile_options(act_codec_objects PRIVATE
     -Wall -Wextra -Wpedantic
 )
 if(ACT_CODEC_FORCE_SCALAR)
-    target_compile_definitions(act_codec PRIVATE ACT_CODEC_FORCE_SCALAR=1)
+    target_compile_definitions(act_codec_objects PRIVATE ACT_CODEC_FORCE_SCALAR=1)
 else()
     set(_act_is_x86 OFF)
     if(CMAKE_OSX_ARCHITECTURES)
@@ -44,18 +46,30 @@ else()
     if(_act_is_x86)
         if(MSVC)
             if(ACT_CODEC_ENABLE_AVX2)
-                target_compile_options(act_codec PRIVATE /arch:AVX2)
+                target_compile_options(act_codec_objects PRIVATE /arch:AVX2)
             endif()
         else()
             if(ACT_CODEC_ENABLE_AVX2)
-                target_compile_options(act_codec PRIVATE -mavx2)
+                target_compile_options(act_codec_objects PRIVATE -mavx2)
             elseif(ACT_CODEC_ENABLE_SSSE3)
-                target_compile_options(act_codec PRIVATE -mssse3)
+                target_compile_options(act_codec_objects PRIVATE -mssse3)
             endif()
         endif()
     endif()
 endif()
+
+add_library(act_codec STATIC $<TARGET_OBJECTS:act_codec_objects>)
+target_include_directories(act_codec PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
 target_link_libraries(act_codec PUBLIC Threads::Threads)
+
+add_library(act_codec_shared SHARED $<TARGET_OBJECTS:act_codec_objects>)
+target_include_directories(act_codec_shared PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(act_codec_shared PUBLIC Threads::Threads)
+set_target_properties(act_codec_shared PROPERTIES OUTPUT_NAME act_codec)
 
 add_executable(test_adacode tests/test_adacode.cpp)
 target_link_libraries(test_adacode PRIVATE act_codec)

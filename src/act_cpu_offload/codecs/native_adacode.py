@@ -1,0 +1,156 @@
+"""ctypes bridge to the C++ AdaCode library in ``native/src/adacode.cpp``."""
+
+from __future__ import annotations
+
+from array import array
+import ctypes
+from pathlib import Path
+import struct
+from typing import Sequence
+
+from .adacode import ADAC_HEADER_FMT, ADAC_HEADER_SIZE, ADAC_MAGIC
+from .base import EncodedBlock
+
+_SELECTORS = {"adacode_topk": 0, "contiguous_opt": 1, "zero_aware": 2}
+_LIB: ctypes.CDLL | None = None
+
+
+def _candidate_libraries() -> list[Path]:
+    root = Path(__file__).resolve().parents[3]
+    build = root / "native" / "build"
+    return [
+        build / "libact_codec.so",
+        build / "libact_codec.dylib",
+        build / "Release" / "libact_codec.so",
+    ]
+
+
+def load_library() -> ctypes.CDLL:
+    """Load the shared AdaCode library, building nothing implicitly."""
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    for path in _candidate_libraries():
+        if path.is_file():
+            lib = ctypes.CDLL(str(path))
+            break
+    else:
+        searched = ", ".join(str(path) for path in _candidate_libraries())
+        raise OSError(
+            "C++ AdaCode library was not found. Build it with: "
+            "cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && "
+            "cmake --build native/build -j --target act_codec_shared. "
+            f"Looked in {searched}"
+        )
+    lib.actc_simd_backend.argtypes = []
+    lib.actc_simd_backend.restype = ctypes.c_char_p
+    lib.actc_encode.argtypes = [
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.actc_encode.restype = ctypes.c_size_t
+    lib.actc_decode.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.c_size_t,
+        ctypes.c_int,
+    ]
+    lib.actc_decode.restype = ctypes.c_size_t
+    _LIB = lib
+    return lib
+
+
+def simd_backend_name() -> str:
+    raw = load_library().actc_simd_backend()
+    return raw.decode() if raw else "unknown"
+
+
+class NativeAdaCodeCodec:
+    """AdaCode codec whose encode and decode run in the C++ library."""
+
+    name = "adacode-cpp"
+
+    def __init__(
+        self,
+        selector: str = "contiguous_opt",
+        block_shift: int = 10,
+        threads: int = 0,
+    ) -> None:
+        if selector not in _SELECTORS:
+            raise ValueError(f"Unsupported selector: {selector!r}")
+        if block_shift < 3 or block_shift > 20:
+            raise ValueError(f"block_shift must be in [3, 20], got {block_shift}")
+        self.selector = selector
+        self.block_shift = block_shift
+        self.threads = threads
+        self._lib = load_library()
+        self.simd_backend = simd_backend_name()
+
+    def encode(self, u16_values: Sequence[int] | array, *, prior: object = None) -> EncodedBlock:
+        del prior  # The C++ entry fits its own prior from this buffer.
+        values = u16_values if isinstance(u16_values, array) and u16_values.typecode == "H" else array("H", u16_values)
+        count = len(values)
+        capacity = ADAC_HEADER_SIZE + count * 2
+        encoded = bytearray(capacity)
+        written = int(
+            self._lib.actc_encode(
+                (ctypes.c_uint16 * count).from_buffer(values) if count else None,
+                count,
+                (ctypes.c_uint8 * capacity).from_buffer(encoded),
+                capacity,
+                _SELECTORS[self.selector],
+                self.block_shift,
+                self.threads,
+            )
+        )
+        if written < ADAC_HEADER_SIZE:
+            raise RuntimeError("C++ AdaCode encode returned a short payload")
+        payload = bytes(encoded[:written])
+        magic, _version, nbits, _flags, base_exp, cb_ver, block_shift, _pad, elements, exceptions = struct.unpack(
+            ADAC_HEADER_FMT, payload[:ADAC_HEADER_SIZE]
+        )
+        if magic != ADAC_MAGIC:
+            raise RuntimeError("C++ AdaCode encode did not emit an ADAC header")
+        return EncodedBlock(
+            codec_name=self.name,
+            payload=payload,
+            raw_bytes=count * 2,
+            num_elements=count,
+            codebook_version=int(cb_ver),
+            raw_fallback=int(nbits) == 0,
+            metadata={
+                "selector": self.selector,
+                "nbits": int(nbits),
+                "base_exp": int(base_exp),
+                "num_exceptions": int(exceptions),
+                "block_shift": int(block_shift),
+                "num_elements": int(elements),
+                "simd_backend": self.simd_backend,
+            },
+        )
+
+    def decode(self, block: EncodedBlock | bytes) -> array:
+        payload = block.payload if isinstance(block, EncodedBlock) else block
+        if len(payload) < ADAC_HEADER_SIZE:
+            raise RuntimeError("ADAC payload is shorter than the header")
+        count = struct.unpack_from("<I", payload, 12)[0]
+        decoded = array("H", [0]) * count
+        source = bytearray(payload)
+        got = int(
+            self._lib.actc_decode(
+                (ctypes.c_uint8 * len(source)).from_buffer(source),
+                len(source),
+                (ctypes.c_uint16 * count).from_buffer(decoded) if count else None,
+                count,
+                self.threads,
+            )
+        )
+        if got != count:
+            raise RuntimeError(f"C++ AdaCode decode returned {got} values, expected {count}")
+        return decoded

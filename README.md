@@ -15,18 +15,21 @@
 
 ## 本地 CUDA + GPU AdaCode Offload 实验
 
-`scripts/run_cuda_adacode_offload.py` 提供一个不依赖 Transformers 下载的端到端 toy Transformer 实验。它通过 PyTorch `saved_tensors_hooks` 捕获真实反向所需的 CUDA 激活，执行 GPU→Pinned CPU、AdaCode v1 编码、反向按需解码和 CPU→GPU 搬运，并同时输出原始 CPU offload 基线。
+`scripts/run_cuda_adacode_offload.py` 在本地 CUDA 上跑三组对照：`resident` 把 saved tensor 留在 GPU，`raw` 卸载成锁页副本，`adacode` 在 D2H 之后用 C++ AdaCode v1 编码和解码。toy Transformer 不依赖 Transformers。同一条 hook 还会回放合成算子激活，检查 bit-exact。
 
 ```bash
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build -j --target act_codec_shared
 # 需要安装带 CUDA 的 PyTorch，并在有 NVIDIA GPU 的环境执行
 python scripts/run_cuda_adacode_offload.py \
-  --mode both \
-  --steps 3 --batch-size 2 --seq-len 128 \
-  --hidden-size 512 --layers 4 \
-  --output results/cuda_adacode_offload.json
+  --mode all \
+  --steps 3 --warmup 1 --batch-size 4 --seq-len 256 \
+  --hidden-size 768 --layers 6 \
+  --output results/cuda_adacode_offload.json \
+  --html docs/cuda_adacode_offload.html
 ```
 
-输出 JSON 包含两组的峰值显存、步时、D2H/H2D 字节数、AdaCode 编解码耗时、存储压缩比和 bit-exact codec 路径所需的完整训练 loss。`--mode raw` 可单独跑未压缩基线，`--selector contiguous_opt` 是训练激活的默认连续指数窗口选择器。该入口使用同步搬运，便于先验证正确性和收益，后续可在同一 hook 接入 CUDA stream overlap。
+JSON 和 HTML 把四类数分开：GPU `max_memory_allocated`、未压缩 D2H/H2D 流量、ADAC header、主机驻留峰值（锁页与压缩块）。压缩比的分母含 header，header 不计入 D2H。`--selector contiguous_opt` 是默认连续指数窗口。搬运是同步的，便于核对正确性；后续可以在同一 hook 上加重叠流。最近一次本地运行的页面在 `docs/cuda_adacode_offload.html`。
 
 ---
 

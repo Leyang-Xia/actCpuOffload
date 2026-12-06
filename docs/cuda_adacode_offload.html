@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>CUDA AdaCode Activation Offload</title>
+  <style>
+    html, body { margin: 0; background: transparent; }
+    body {
+      color: var(--foreground, #1c1917);
+      font-family: var(--font-sans, "Segoe UI", sans-serif);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .page { display: flex; flex-direction: column; gap: 12px; }
+    h1 { font-size: 22px; line-height: 1.25; margin: 0; font-weight: 650; }
+    h2 { font-size: 15px; margin: 0 0 8px; font-weight: 650; }
+    p { margin: 0; }
+    .sub, .note { color: var(--muted-foreground, #57534e); font-size: 12px; }
+    .kpis, .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .card {
+      background: var(--card, #ffffff);
+      color: var(--card-foreground, inherit);
+      border-radius: var(--radius, 12px);
+      padding: 16px;
+    }
+    .kpi-label { color: var(--muted-foreground, #57534e); font-size: 12px; }
+    .kpi-value {
+      font-family: var(--font-mono, ui-monospace, monospace);
+      font-size: 22px;
+      margin: 4px 0;
+    }
+    .kpi-detail { color: var(--muted-foreground, #57534e); font-size: 12px; }
+    .chart { height: 220px; }
+    .chart svg, .ops svg { width: 100%; display: block; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+    th, td { text-align: right; padding: 6px 6px; border-bottom: 1px solid var(--border, #e7e5e4); white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--muted-foreground, #57534e); font-weight: 600; }
+    @media (max-width: 640px) {
+      .kpis, .charts { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header>
+      <h1>CUDA 上的 AdaCode 激活卸载</h1>
+      <p class="sub">NVIDIA GeForce RTX 5070 Ti · PyTorch 2.11.0+cu128 · CUDA 12.8 · codec c++ x86-AVX2 · selector contiguous_opt · batch 4 · seq 256 · hidden 768 · 6 层 · 测量 3 步</p>
+    </header>
+    <section class="kpis"><section class="card"><div class="kpi-label">GPU 峰值差</div><div class="kpi-value">47.3 MiB</div><div class="kpi-detail">驻留 GPU − 原始卸载。正值表示卸载腾出了显存。</div></section><section class="card"><div class="kpi-label">主机峰值差</div><div class="kpi-value">35.2 MiB</div><div class="kpi-detail">原始卸载 − AdaCode。正值表示压缩降低了主机驻留。</div></section><section class="card"><div class="kpi-label">AdaCode 压缩比</div><div class="kpi-value">1.305×</div><div class="kpi-detail">原始激活字节 / 主机存储字节，header 算在存储里。</div></section><section class="card"><div class="kpi-label">末端 loss 绝对差</div><div class="kpi-value">0</div><div class="kpi-detail">同一随机种子下，原始卸载与 AdaCode 的 loss_end。</div></section></section>
+    <section class="charts">
+      <article class="card">
+        <h2>GPU 分配峰值</h2>
+        <p class="note">max_memory_allocated，单位 MiB。只反映显存，不含主机锁页和压缩块。</p>
+        <div class="chart"><svg viewBox="0 0 640 220" height="220" role="img" preserveAspectRatio="xMidYMid meet"><line x1="52" y1="172.0" x2="628" y2="172.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="176.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">0</text><line x1="52" y1="133.0" x2="628" y2="133.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="137.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">125</text><line x1="52" y1="94.0" x2="628" y2="94.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="98.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">250</text><line x1="52" y1="55.0" x2="628" y2="55.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="59.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">375</text><line x1="52" y1="16.0" x2="628" y2="16.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="20.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">500</text><rect x="134.0" y="94.7" width="28.0" height="77.3" rx="3" fill="var(--chart-1, #0f766e)"/><text x="148.0" y="90.7" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">248</text><text x="148.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">驻留 GPU</text><rect x="326.0" y="109.4" width="28.0" height="62.6" rx="3" fill="var(--chart-1, #0f766e)"/><text x="340.0" y="105.4" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">201</text><text x="340.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">原始卸载</text><rect x="518.0" y="109.8" width="28.0" height="62.2" rx="3" fill="var(--chart-1, #0f766e)"/><text x="532.0" y="105.8" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">199</text><text x="532.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">AdaCode</text><rect x="52" y="208" width="10" height="10" rx="2" fill="var(--chart-1, #0f766e)"/><text x="66" y="217" fill="var(--muted-foreground, #57534e)" font-size="11">峰值</text></svg></div>
+      </article>
+      <article class="card">
+        <h2>主机驻留峰值</h2>
+        <p class="note">锁页是在途或未压缩副本，压缩块是 AdaCode 存储。两者相加才是主机峰值。</p>
+        <div class="chart"><svg viewBox="0 0 640 220" height="220" role="img" preserveAspectRatio="xMidYMid meet"><line x1="52" y1="172.0" x2="628" y2="172.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="176.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">0</text><line x1="52" y1="133.0" x2="628" y2="133.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="137.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">50</text><line x1="52" y1="94.0" x2="628" y2="94.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="98.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">100</text><line x1="52" y1="55.0" x2="628" y2="55.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="59.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">150</text><line x1="52" y1="16.0" x2="628" y2="16.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="20.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">200</text><rect x="118.0" y="172.0" width="28.0" height="0.0" rx="3" fill="var(--chart-1, #0f766e)"/><text x="132.0" y="168.0" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">0.00</text><rect x="150.0" y="172.0" width="28.0" height="0.0" rx="3" fill="var(--chart-2, #b45309)"/><text x="164.0" y="168.0" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">0.00</text><text x="148.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">驻留 GPU</text><rect x="310.0" y="54.6" width="28.0" height="117.4" rx="3" fill="var(--chart-1, #0f766e)"/><text x="324.0" y="50.6" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">151</text><rect x="342.0" y="172.0" width="28.0" height="0.0" rx="3" fill="var(--chart-2, #b45309)"/><text x="356.0" y="168.0" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">0.00</text><text x="340.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">原始卸载</text><rect x="502.0" y="147.0" width="28.0" height="25.0" rx="3" fill="var(--chart-1, #0f766e)"/><text x="516.0" y="143.0" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">32.1</text><rect x="534.0" y="107.0" width="28.0" height="65.0" rx="3" fill="var(--chart-2, #b45309)"/><text x="548.0" y="103.0" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">83.3</text><text x="532.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">AdaCode</text><rect x="52" y="208" width="10" height="10" rx="2" fill="var(--chart-1, #0f766e)"/><text x="66" y="217" fill="var(--muted-foreground, #57534e)" font-size="11">锁页</text><rect x="98" y="208" width="10" height="10" rx="2" fill="var(--chart-2, #b45309)"/><text x="112" y="217" fill="var(--muted-foreground, #57534e)" font-size="11">压缩块</text></svg></div>
+      </article>
+      <article class="card">
+        <h2>单步耗时</h2>
+        <p class="note">预热后同步计时，单位 ms。原始卸载步时是驻留的 1.9 倍，AdaCode 步时是原始卸载的 4.1 倍。编解码走 C++ x86-AVX2。</p>
+        <div class="chart"><svg viewBox="0 0 640 220" height="220" role="img" preserveAspectRatio="xMidYMid meet"><line x1="52" y1="172.0" x2="628" y2="172.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="176.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">0</text><line x1="52" y1="133.0" x2="628" y2="133.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="137.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">50</text><line x1="52" y1="94.0" x2="628" y2="94.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="98.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">100</text><line x1="52" y1="55.0" x2="628" y2="55.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="59.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">150</text><line x1="52" y1="16.0" x2="628" y2="16.0" stroke="var(--border, #e7e5e4)" stroke-width="1"/><text x="44" y="20.0" text-anchor="end" fill="var(--muted-foreground, #57534e)" font-size="11">200</text><rect x="134.0" y="160.3" width="28.0" height="11.7" rx="3" fill="var(--chart-1, #0f766e)"/><text x="148.0" y="156.3" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">14.9</text><text x="148.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">驻留 GPU</text><rect x="326.0" y="150.1" width="28.0" height="21.9" rx="3" fill="var(--chart-1, #0f766e)"/><text x="340.0" y="146.1" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">28.1</text><text x="340.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">原始卸载</text><rect x="518.0" y="81.8" width="28.0" height="90.2" rx="3" fill="var(--chart-1, #0f766e)"/><text x="532.0" y="77.8" text-anchor="middle" fill="var(--muted-foreground, #57534e)" font-size="10">116</text><text x="532.0" y="202" text-anchor="middle" fill="var(--foreground, #1c1917)" font-size="12">AdaCode</text><rect x="52" y="208" width="10" height="10" rx="2" fill="var(--chart-1, #0f766e)"/><text x="66" y="217" fill="var(--muted-foreground, #57534e)" font-size="11">步时</text></svg></div>
+      </article>
+      <article class="card">
+        <h2>计量边界</h2>
+        <p class="note">训练步里的 AdaCode 码宽：3 bit × 129。BF16 编码 129 个，非 BF16 或不足阈值仍走锁页 51 个，raw fallback 0 个。</p>
+        <p style="margin-top:8px">D2H / H2D 按未压缩激活累计，不把 20 字节 ADAC header 算进搬运。header 只计入主机存储和压缩比分母。GPU 峰值来自 caching allocator 的分配高水位，原始卸载和 AdaCode 都会丢掉 saved tensor 的 GPU 引用，所以两组显存应接近，压缩收益在主机侧。</p>
+      </article>
+    </section>
+    <section class="card">
+      <h2>三组对照</h2>
+      <p class="note">主机峰值是锁页与压缩块同时在场的最大值。D2H 按步平均后与原始卸载的主机峰值一致，header 不在其中。压缩比的分母含 header。</p>
+      <div class="table-wrap"><table>
+        <thead>
+          <tr>
+            <th>模式</th><th>GPU MiB</th><th>主机 MiB</th><th>锁页 MiB</th><th>压缩块 MiB</th>
+            <th>压缩比</th><th>步时 ms</th><th>loss</th>
+          </tr>
+        </thead>
+        <tbody><tr><td>驻留 GPU</td><td>247.8</td><td>0.0</td><td>0.0</td><td>0.0</td><td>1.000×</td><td>14.9</td><td>9.5252</td></tr><tr><td>原始卸载</td><td>200.5</td><td>150.6</td><td>150.6</td><td>0.0</td><td>1.000×</td><td>28.1</td><td>9.5252</td></tr><tr><td>AdaCode</td><td>199.4</td><td>115.4</td><td>32.1</td><td>83.3</td><td>1.305×</td><td>115.7</td><td>9.5252</td></tr></tbody>
+      </table></div>
+    </section>
+    
+        <section class="card">
+          <h2>算子回放</h2>
+          <p class="note">同一条 saved-tensor hook 搬运合成 BF16 激活。D2H 流量等于原始字节，header 只出现在主机存储里。bit-exact 8/8。</p>
+          <div class="ops"><svg viewBox="0 0 640 240" height="240" role="img" preserveAspectRatio="xMidYMid meet"><text x="124" y="24" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">rmsnorm</text><rect x="132" y="14" width="327.7" height="14" rx="3" fill="var(--chart-1, #0f766e)"/><text x="465.7" y="25" fill="var(--muted-foreground, #57534e)" font-size="11">1.456×</text><text x="124" y="52" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">qkv_proj</text><rect x="132" y="42" width="322.8" height="14" rx="3" fill="var(--chart-2, #b45309)"/><text x="460.8" y="53" fill="var(--muted-foreground, #57534e)" font-size="11">1.435×</text><text x="124" y="80" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">mlp_up</text><rect x="132" y="70" width="321.7" height="14" rx="3" fill="var(--chart-3, #1d4ed8)"/><text x="459.7" y="81" fill="var(--muted-foreground, #57534e)" font-size="11">1.430×</text><text x="124" y="108" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">swiglu</text><rect x="132" y="98" width="313.9" height="14" rx="3" fill="var(--chart-4, #be123c)"/><text x="451.9" y="109" fill="var(--muted-foreground, #57534e)" font-size="11">1.395×</text><text x="124" y="136" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">residual_add</text><rect x="132" y="126" width="299.2" height="14" rx="3" fill="var(--chart-5, #6d28d9)"/><text x="437.2" y="137" fill="var(--muted-foreground, #57534e)" font-size="11">1.330×</text><text x="124" y="164" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">relu_sparse</text><rect x="132" y="154" width="280.0" height="14" rx="3" fill="var(--chart-6, #0e7490)"/><text x="418.0" y="165" fill="var(--muted-foreground, #57534e)" font-size="11">1.244×</text><text x="124" y="192" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">moe_expert</text><rect x="132" y="182" width="309.6" height="14" rx="3" fill="var(--chart-1, #0f766e)"/><text x="447.6" y="193" fill="var(--muted-foreground, #57534e)" font-size="11">1.376×</text><text x="124" y="220" text-anchor="end" fill="var(--foreground, #1c1917)" font-size="12">incompressible_noise</text><rect x="132" y="210" width="225.0" height="14" rx="3" fill="var(--chart-2, #b45309)"/><text x="363.0" y="221" fill="var(--muted-foreground, #57534e)" font-size="11">1.000×</text></svg></div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>算子</th><th>原始 KiB</th><th>存储 KiB</th><th>header B</th><th>nbits</th><th>raw fallback</th><th>压缩比</th><th>往返</th></tr></thead>
+            <tbody><tr><td>rmsnorm</td><td>512</td><td>351.6</td><td>20</td><td>2</td><td>否</td><td>1.456×</td><td>通过</td></tr><tr><td>qkv_proj</td><td>512</td><td>356.9</td><td>20</td><td>3</td><td>否</td><td>1.435×</td><td>通过</td></tr><tr><td>mlp_up</td><td>512</td><td>358.1</td><td>20</td><td>3</td><td>否</td><td>1.430×</td><td>通过</td></tr><tr><td>swiglu</td><td>512</td><td>367.0</td><td>20</td><td>3</td><td>否</td><td>1.395×</td><td>通过</td></tr><tr><td>residual_add</td><td>512</td><td>385.0</td><td>20</td><td>4</td><td>否</td><td>1.330×</td><td>通过</td></tr><tr><td>relu_sparse</td><td>512</td><td>411.5</td><td>20</td><td>1</td><td>否</td><td>1.244×</td><td>通过</td></tr><tr><td>moe_expert</td><td>512</td><td>372.0</td><td>20</td><td>3</td><td>否</td><td>1.376×</td><td>通过</td></tr><tr><td>incompressible_noise</td><td>512</td><td>512.0</td><td>20</td><td>0</td><td>是</td><td>1.000×</td><td>通过</td></tr></tbody>
+          </table></div>
+        </section>
+        
+  </main>
+</body>
+</html>
