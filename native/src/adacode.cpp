@@ -137,9 +137,13 @@ class WorkerPool {
 
     size_t max_workers() const { return threads_.size() + 1; }
 
+    std::unique_lock<std::recursive_mutex> acquire_session() {
+        return std::unique_lock<std::recursive_mutex>(call_mtx_);
+    }
+
     template <typename Fn>
     void run(size_t requested_workers, Fn&& fn) {
-        std::lock_guard<std::mutex> call_lk(call_mtx_);
+        std::lock_guard<std::recursive_mutex> call_lk(call_mtx_);
         const size_t workers = std::min(requested_workers, threads_.size() + 1);
         std::function<void(size_t, RawScratch&)> wrapped(std::forward<Fn>(fn));
         const size_t active = workers - 1;
@@ -196,7 +200,7 @@ class WorkerPool {
         }
     }
 
-    std::mutex call_mtx_;
+    std::recursive_mutex call_mtx_;
     std::mutex mtx_;
     std::condition_variable cv_work_;
     std::mutex done_mtx_;
@@ -1798,6 +1802,7 @@ void encode_parallel(
     std::vector<const uint8_t*> worker_exc_ptrs(workers, nullptr);
     std::vector<uint32_t> worker_exc_counts(workers, 0);
 
+    auto session_lock = pool.acquire_session();
     pool.run(workers, [&](size_t tid, RawScratch& scratch) {
         const size_t b0 = (num_blocks * tid) / workers;
         const size_t b1 = (num_blocks * (tid + 1)) / workers;

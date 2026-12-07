@@ -6,6 +6,7 @@ from array import array
 import ctypes
 from pathlib import Path
 import struct
+import sys
 from typing import Sequence
 
 from .adacode import ADAC_HEADER_FMT, ADAC_HEADER_SIZE, ADAC_MAGIC
@@ -92,26 +93,7 @@ class NativeAdaCodeCodec:
         self._lib = load_library()
         self.simd_backend = simd_backend_name()
 
-    def encode(self, u16_values: Sequence[int] | array, *, prior: object = None) -> EncodedBlock:
-        del prior  # The C++ entry fits its own prior from this buffer.
-        values = u16_values if isinstance(u16_values, array) and u16_values.typecode == "H" else array("H", u16_values)
-        count = len(values)
-        capacity = ADAC_HEADER_SIZE + count * 2
-        encoded = bytearray(capacity)
-        written = int(
-            self._lib.actc_encode(
-                (ctypes.c_uint16 * count).from_buffer(values) if count else None,
-                count,
-                (ctypes.c_uint8 * capacity).from_buffer(encoded),
-                capacity,
-                _SELECTORS[self.selector],
-                self.block_shift,
-                self.threads,
-            )
-        )
-        if written < ADAC_HEADER_SIZE:
-            raise RuntimeError("C++ AdaCode encode returned a short payload")
-        payload = bytes(encoded[:written])
+    def _parse_encoded_block(self, payload: bytes, count: int) -> EncodedBlock:
         magic, _version, nbits, _flags, base_exp, cb_ver, block_shift, _pad, elements, exceptions = struct.unpack(
             ADAC_HEADER_FMT, payload[:ADAC_HEADER_SIZE]
         )
@@ -135,6 +117,53 @@ class NativeAdaCodeCodec:
             },
         )
 
+    def encode(self, u16_values: Sequence[int] | array, *, prior: object = None) -> EncodedBlock:
+        del prior  # The C++ entry fits its own prior from this buffer.
+        values = u16_values if isinstance(u16_values, array) and u16_values.typecode == "H" else array("H", u16_values)
+        count = len(values)
+        capacity = ADAC_HEADER_SIZE + count * 2
+        encoded = bytearray(capacity)
+        written = int(
+            self._lib.actc_encode(
+                (ctypes.c_uint16 * count).from_buffer(values) if count else None,
+                count,
+                (ctypes.c_uint8 * capacity).from_buffer(encoded),
+                capacity,
+                _SELECTORS[self.selector],
+                self.block_shift,
+                self.threads,
+            )
+        )
+        if written < ADAC_HEADER_SIZE:
+            raise RuntimeError("C++ AdaCode encode returned a short payload")
+        return self._parse_encoded_block(bytes(encoded[:written]), count)
+
+    def encode_from_ptr(self, data_ptr: int, count: int) -> EncodedBlock:
+        """Encode contiguous uint16/BF16 host memory without intermediate Python array copies."""
+        if sys.byteorder != "little":  # pragma: no cover - CUDA hosts are little endian
+            raise RuntimeError("encode_from_ptr requires little-endian host memory")
+        count = int(count)
+        if count < 0:
+            raise ValueError(f"count must be non-negative, got {count}")
+        capacity = ADAC_HEADER_SIZE + count * 2
+        encoded = bytearray(capacity)
+        src_ptr = ctypes.cast(int(data_ptr), ctypes.POINTER(ctypes.c_uint16)) if count else None
+        dst_buf = (ctypes.c_uint8 * capacity).from_buffer(encoded)
+        written = int(
+            self._lib.actc_encode(
+                src_ptr,
+                count,
+                dst_buf,
+                capacity,
+                _SELECTORS[self.selector],
+                self.block_shift,
+                self.threads,
+            )
+        )
+        if written < ADAC_HEADER_SIZE:
+            raise RuntimeError("C++ AdaCode encode returned a short payload")
+        return self._parse_encoded_block(bytes(encoded[:written]), count)
+
     def decode(self, block: EncodedBlock | bytes) -> array:
         payload = block.payload if isinstance(block, EncodedBlock) else block
         if len(payload) < ADAC_HEADER_SIZE:
@@ -154,3 +183,25 @@ class NativeAdaCodeCodec:
         if got != count:
             raise RuntimeError(f"C++ AdaCode decode returned {got} values, expected {count}")
         return decoded
+
+    def decode_into_ptr(self, block: EncodedBlock | bytes, out_ptr: int, count: int) -> int:
+        """Decode an ADAC block directly into preallocated uint16/BF16 host memory."""
+        if sys.byteorder != "little":  # pragma: no cover - CUDA hosts are little endian
+            raise RuntimeError("decode_into_ptr requires little-endian host memory")
+        payload = block.payload if isinstance(block, EncodedBlock) else block
+        if len(payload) < ADAC_HEADER_SIZE:
+            raise RuntimeError("ADAC payload is shorter than the header")
+        expected_count = int(struct.unpack_from("<I", payload, 12)[0])
+        count = int(count)
+        if expected_count != count:
+            raise RuntimeError(f"ADAC payload element count {expected_count} does not match expected {count}")
+        if count == 0:
+            return 0
+        payload_ref = ctypes.c_char_p(payload)
+        src_ptr = ctypes.cast(payload_ref, ctypes.POINTER(ctypes.c_uint8))
+        dst_ptr = ctypes.cast(int(out_ptr), ctypes.POINTER(ctypes.c_uint16))
+        got = int(self._lib.actc_decode(src_ptr, len(payload), dst_ptr, count, self.threads))
+        del payload_ref
+        if got != count:
+            raise RuntimeError(f"C++ AdaCode decode returned {got} values, expected {count}")
+        return got

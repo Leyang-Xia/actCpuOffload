@@ -1,10 +1,12 @@
 #include "act_codec/adacode.hpp"
 #include "../bench/adacode_baseline.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <vector>
 
 #define REQUIRE(cond)                                                                         \
@@ -294,6 +296,36 @@ int main() {
             REQUIRE(act_codec::decode(enc.data(), enc.size(), dec, &hdr));
             REQUIRE(hdr.num_exceptions == kAllExcN);
         }
+    }
+
+    {
+        constexpr size_t kConcurrentThreads = 4;
+        constexpr size_t kConcurrentIters = 16;
+        constexpr size_t kConcurrentN = 8192;
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> threads;
+        threads.reserve(kConcurrentThreads);
+        for (size_t t = 0; t < kConcurrentThreads; ++t) {
+            threads.emplace_back([t, &ok]() {
+                for (size_t iter = 0; iter < kConcurrentIters; ++iter) {
+                    const uint32_t seed = static_cast<uint32_t>(1000u + t * 100u + iter);
+                    const auto src = make_narrow_bf16(kConcurrentN, static_cast<uint8_t>(125 + (t % 3)), seed);
+                    act_codec::EncodeOptions opts;
+                    opts.selector = act_codec::Selector::ContiguousOpt;
+                    std::vector<uint8_t> enc;
+                    act_codec::encode_parallel(src.data(), src.size(), enc, 2, opts, nullptr);
+                    std::vector<uint16_t> dec;
+                    if (!act_codec::decode_parallel(enc.data(), enc.size(), dec, 2, nullptr) || dec != src) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        REQUIRE(ok.load(std::memory_order_acquire));
     }
 
     std::cout << "test_adacode: ALL TESTS PASSED (SIMD=" << act_codec::simd_backend_name()

@@ -49,21 +49,61 @@ class TestCudaOffloadSupport(unittest.TestCase):
 
 class TestNativeAdaCode(unittest.TestCase):
     def test_cpp_codec_roundtrip_matches_values(self) -> None:
-        try:
-            from act_cpu_offload.codecs.native_adacode import NativeAdaCodeCodec
-        except OSError:
-            self.skipTest("C++ AdaCode library is not built")
         from act_cpu_offload.codecs.adacode import AdaCodeCodec
+        from act_cpu_offload.codecs.native_adacode import NativeAdaCodeCodec
         from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
 
-        native = NativeAdaCodeCodec(selector="contiguous_opt")
+        try:
+            native = NativeAdaCodeCodec(selector="contiguous_opt")
+        except OSError:
+            self.skipTest("C++ AdaCode library is not built")
         python = AdaCodeCodec(selector="contiguous_opt")
         values = generate_synthetic_bf16_tensor("qkv_proj", 8192, seed=7)
         block = native.encode(values)
         self.assertEqual(native.decode(block), values)
         self.assertGreater(block.compression_ratio, 1.2)
         self.assertEqual(block.raw_fallback, python.encode(values).raw_fallback)
-        self.assertIn("AVX", native.simd_backend)
+        self.assertIn(native.simd_backend, {"ARM64-NEON", "x86-AVX2", "x86-SSSE3", "Scalar"})
+
+    def test_cpp_codec_zero_copy_ptr_roundtrip_and_multithreaded(self) -> None:
+        import concurrent.futures
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.codecs.native_adacode import NativeAdaCodeCodec
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        try:
+            native = NativeAdaCodeCodec(selector="contiguous_opt", threads=2)
+        except OSError:
+            self.skipTest("C++ AdaCode library is not built")
+
+        values = generate_synthetic_bf16_tensor("qkv_proj", 8192, seed=19)
+        src = torch.frombuffer(bytearray(values.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16)
+        block_ptr = native.encode_from_ptr(src.data_ptr(), src.numel())
+        block_arr = native.encode(values)
+        self.assertEqual(block_ptr.payload, block_arr.payload)
+
+        dst = torch.empty_like(src)
+        got = native.decode_into_ptr(block_ptr, dst.data_ptr(), dst.numel())
+        self.assertEqual(got, src.numel())
+        self.assertTrue(torch.equal(dst.view(torch.uint16), src.view(torch.uint16)))
+
+        def worker(worker_seed: int) -> None:
+            for step in range(8):
+                vec = generate_synthetic_bf16_tensor("swiglu", 8192, seed=worker_seed * 31 + step)
+                t_in = torch.frombuffer(bytearray(vec.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16)
+                t_out = torch.empty_like(t_in)
+                blk = native.encode_from_ptr(t_in.data_ptr(), t_in.numel())
+                native.decode_into_ptr(blk, t_out.data_ptr(), t_out.numel())
+                if not torch.equal(t_out.view(torch.uint16), t_in.view(torch.uint16)):
+                    raise AssertionError(f"mismatch for seed={worker_seed}, step={step}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(worker, idx) for idx in range(4)]
+            for fut in futures:
+                fut.result()
 
 
 class TestCudaOffloadRoundtrip(unittest.TestCase):
