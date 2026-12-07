@@ -13,23 +13,27 @@
 2. **能否在 CPU 上高速完成无损编解码？**（AdaCode / Contiguous Short Code / Huffman / BitPlane 的压缩率、SIMD 与多核并行吞吐、Raw Fallback）
 3. **压缩后能否真正降低服务器 DRAM 需求与系统代价？**（DRAM 流量放大 $(4 + 2/r)D$、变长 Arena / LIFO 内存池、$Q_{0.99}$ 预分配、生命周期与 Backward Deadline 感知调度）
 
-## 本地 CUDA + GPU AdaCode Offload 实验
+## CUDA + GPU AdaCode Offload 实验（同步与异步预取）
 
-`scripts/run_cuda_adacode_offload.py` 在本地 CUDA 上跑三组对照：`resident` 把 saved tensor 留在 GPU，`raw` 卸载成锁页副本，`adacode` 在 D2H 之后用 C++ AdaCode v1 编码和解码。toy Transformer 不依赖 Transformers。同一条 hook 还会回放合成算子激活，检查 bit-exact。
+`scripts/run_cuda_adacode_offload.py` 支持五组对照：`resident` 把 saved tensor 留在 GPU，`raw` / `async_raw` 卸载成锁页副本，`adacode` / `async_adacode` 在 D2H 之后用 C++ AdaCode v1 编码与反向预取解码。toy Transformer 不依赖 Transformers；同一条 hook 还会回放合成算子激活，检查 bit-exact。
 
 ```bash
 cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
-cmake --build native/build -j --target act_codec_shared
+cmake --build native/build -j --target act_codec_shared test_adacode
 # 需要安装带 CUDA 的 PyTorch，并在有 NVIDIA GPU 的环境执行
-python scripts/run_cuda_adacode_offload.py \
+PYTHONPATH=src python3 scripts/run_cuda_adacode_offload.py \
   --mode all \
-  --steps 3 --warmup 1 --batch-size 4 --seq-len 256 \
+  --steps 5 --warmup 2 --batch-size 4 --seq-len 256 \
   --hidden-size 768 --layers 6 \
-  --output results/cuda_adacode_offload.json \
-  --html docs/cuda_adacode_offload.html
+  --prefetch-depth 2 --bf16-fallback auto \
+  --output results/async_adacode_colab_t4.json \
+  --html docs/async_adacode_colab_t4.html
 ```
 
-JSON 和 HTML 把四类数分开：GPU `max_memory_allocated`、未压缩 D2H/H2D 流量、ADAC header、主机驻留峰值（锁页与压缩块）。压缩比的分母含 header，header 不计入 D2H。`--selector contiguous_opt` 是默认连续指数窗口。搬运是同步的，便于核对正确性；后续可以在同一 hook 上加重叠流。最近一次本地运行的页面在 `docs/cuda_adacode_offload.html`。
+JSON 和 HTML 把四类数分开：GPU `max_memory_allocated`、未压缩 D2H/H2D 流量、ADAC header、主机驻留峰值（锁页与压缩块），并在异步模式下额外统计预取命中率、`deadline_wait_s`、排队等待与编码旁路数量。
+
+- 同步三模式本地 RTX 5070 Ti 归档页面：[docs/cuda_adacode_offload.html](docs/cuda_adacode_offload.html)
+- 异步五模式 Colab Tesla T4 实测报告：[docs/async_adacode_experiment_report.md](docs/async_adacode_experiment_report.md)（交互页面：[docs/async_adacode_colab_t4.html](docs/async_adacode_colab_t4.html)，Colab 复现指南：[docs/async_adacode_colab.md](docs/async_adacode_colab.md)，Notebook：[notebooks/async_adacode_colab_t4.ipynb](notebooks/async_adacode_colab_t4.ipynb)）
 
 ---
 
@@ -39,6 +43,8 @@ JSON 和 HTML 把四类数分开：GPU `max_memory_allocated`、未压缩 D2H/H2
 actCpuOffload/
 ├── docs/
 │   ├── activation_adacode_experiment_report.md  # 4 架构 GPU 真机训练卸载与 AdaCode 综合实验报告
+│   ├── async_adacode_experiment_report.md       # Colab T4 异步 AdaCode 预取五模式实测报告与根因剖析
+│   ├── async_adacode_colab.md                   # Colab T4 复现手册（配套 notebooks/async_adacode_colab_t4.ipynb）
 │   ├── adacode_cpp_optimization_report.md       # C++17 AdaCode 优化、LZ4/Zstd/zlib 对比与硬件化分析
 │   ├── adacode_analysis.md         # [Priority #1] AdaCode 机制拆解、算法缺口与 CPU 适配分析
 │   ├── research_plan.md            # WP0–WP5 研究主线、量化目标与 P0/P1/P2 审查清单

@@ -1,0 +1,106 @@
+{
+  "experiment": "cuda_adacode_activation_offload",
+  "codec_impl": "c++",
+  "simd_backend": "x86-AVX2",
+  "collected_at": "2026-12-07T07:44:34.802582+00:00",
+  "git_commit": "6867728",
+  "cpu_count": 2,
+  "gpu_name": "Tesla T4",
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "bf16_compute_mode": "native",
+  "selector": "contiguous_opt",
+  "cases": [
+    {
+      "mode": "async_adacode",
+      "device": "cuda",
+      "gpu_name": "Tesla T4",
+      "config": {
+        "steps": 5,
+        "warmup": 2,
+        "batch_size": 4,
+        "seq_len": 256,
+        "hidden_size": 768,
+        "layers": 6,
+        "vocab_size": 4096,
+        "selector": "contiguous_opt",
+        "min_elements": 256,
+        "pin_memory": true,
+        "prefetch_depth": 0,
+        "codec_threads": 0,
+        "max_workers": 2,
+        "bypass_unstarted_encode": false,
+        "bf16_compute_mode": "native"
+      },
+      "training": {
+        "loss_start": 9.52508544921875,
+        "loss_end": 9.525171279907227,
+        "step_time_mean_s": 0.19872901360000128,
+        "step_time_p50_s": 0.19341793699999243,
+        "step_time_p95_s": 0.21382724620001453,
+        "step_times_s": [
+          0.20072912699998824,
+          0.21710177600002112,
+          0.18909860799999478,
+          0.19341793699999243,
+          0.19329762000000983
+        ],
+        "peak_gpu_allocated_bytes": 213960704,
+        "peak_gpu_allocated_gib": 0.1992664337158203
+      },
+      "offload": {
+        "packed_tensors": 300,
+        "unpacked_tensors": 300,
+        "skipped_parameters": 215,
+        "skipped_non_cuda": 0,
+        "resident_tensors": 0,
+        "resident_bytes": 0,
+        "raw_tensors": 85,
+        "adacode_tensors": 215,
+        "raw_fallback_tensors": 0,
+        "raw_bytes": 789381140,
+        "compressed_bytes": 604834975,
+        "header_bytes": 4300,
+        "payload_bytes": 604830675,
+        "gpu_to_cpu_bytes": 789381140,
+        "cpu_to_gpu_bytes": 789381140,
+        "peak_pinned_bytes": 112263172,
+        "peak_compressed_bytes": 81798350,
+        "peak_host_bytes": 144324883,
+        "encode_time_s": 1.0664855299995963,
+        "decode_time_s": 0.24983787800005075,
+        "d2h_time_s": 0.08825510394200697,
+        "h2d_time_s": 0.07341046389285473,
+        "nbits_counts": {
+          "3": 215
+        },
+        "prefetch_depth": 0,
+        "prefetch_requests": 300,
+        "prefetch_hits": 0,
+        "prefetch_waits": 300,
+        "deadline_wait_s": 0.5796728489999055,
+        "encode_queue_wait_s": 8.570329662000034,
+        "decode_queue_wait_s": 0.09396474199982663,
+        "encode_bypassed_tensors": 0,
+        "compression_ratio": 1.3051182101365748,
+        "prefetch_hit_rate": 0.0
+      },
+      "prefetch": {
+        "prefetch_depth": 0,
+        "prefetch_requests": 300,
+        "prefetch_hits": 0,
+        "prefetch_waits": 300,
+        "prefetch_hit_rate": 0.0,
+        "deadline_wait_s": 0.5796728489999055,
+        "encode_queue_wait_s": 8.570329662000034,
+        "decode_queue_wait_s": 0.09396474199982663,
+        "encode_bypassed_tensors": 0
+      }
+    }
+  ],
+  "comparison": {
+    "async_adacode_prefetch_hit_rate": 0.0,
+    "async_adacode_deadline_wait_ms": 579.6728489999055,
+    "async_adacode_compression_ratio": 1.3051182101365748
+  }
+}
