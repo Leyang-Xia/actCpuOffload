@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Run a local CUDA activation-offload A/B/C experiment.
+"""Run a local or Colab CUDA activation-offload experiment.
 
-``resident`` leaves saved tensors on GPU, ``raw`` offloads uncompressed pinned
-copies, and ``adacode`` encodes BF16 activations after the D2H copy.  The toy
-model keeps this entry point independent of Transformers.  A second pass
-replays synthetic operator tensors through the same hook.
+Supports five modes: ``resident``, synchronous ``raw``, ``async_raw``,
+synchronous ``adacode``, and ``async_adacode``.  A second pass replays
+synthetic operator tensors through the AdaCode offload hook.
 """
 
 from __future__ import annotations
@@ -12,7 +11,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
+import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 from typing import Any
@@ -23,6 +25,50 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+ALL_MODES = ("resident", "raw", "async_raw", "adacode", "async_adacode")
+SYNC_MODES = ("resident", "raw", "adacode")
+
+
+def resolve_modes(mode: str) -> tuple[str, ...]:
+    if mode == "all":
+        return ALL_MODES
+    if mode == "sync":
+        return SYNC_MODES
+    if mode == "both":
+        return ("raw", "adacode")
+    return (mode,)
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (float(pct) / 100.0) * (len(ordered) - 1)
+    lo = int(rank)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = rank - lo
+    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
+
+
+def _git_commit() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    if proc.returncode == 0:
+        sha = proc.stdout.strip()
+        if sha:
+            return sha
+    return "unknown"
 
 
 def _torch() -> Any:
@@ -58,6 +104,7 @@ class _CaptureSaved:
                 def backward(ctx: Any, grad: Any) -> tuple[Any, None]:
                     from act_cpu_offload.offload.cuda_adacode import _bf16_to_u16
 
+                    del grad
                     (tensor,) = ctx.saved_tensors
                     ctx.sink.append(_bf16_to_u16(tensor.detach().to("cpu")))
                     return torch.zeros_like(tensor), None
@@ -66,11 +113,69 @@ class _CaptureSaved:
         return cls.impl.apply(activation, box)
 
 
+class _EmulatedBF16LinearHolder:
+    fn_cls: Any = None
+
+    @classmethod
+    def get_fn(cls) -> Any:
+        if cls.fn_cls is None:
+            torch, _ = _torch()
+
+            class EmulatedBF16LinearFn(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx: Any, input_t: Any, weight_t: Any) -> Any:
+                    ctx.save_for_backward(input_t, weight_t)
+                    out = torch.nn.functional.linear(input_t.float(), weight_t.float())
+                    return out.to(input_t.dtype)
+
+                @staticmethod
+                def backward(ctx: Any, grad_output: Any) -> tuple[Any, Any]:
+                    input_t, weight_t = ctx.saved_tensors
+                    grad_f = grad_output.float()
+                    grad_input = (grad_f @ weight_t.float()).to(input_t.dtype)
+                    grad_weight = (
+                        grad_f.reshape(-1, grad_f.shape[-1]).t()
+                        @ input_t.float().reshape(-1, input_t.shape[-1])
+                    ).to(weight_t.dtype)
+                    return grad_input, grad_weight
+
+            cls.fn_cls = EmulatedBF16LinearFn
+        return cls.fn_cls
+
+
+class BF16EmulatedLinear:
+    """Linear layer that stores BF16 weights/activations while executing GEMMs in FP32."""
+
+    def __new__(cls, in_features: int, out_features: int, bias: bool = False) -> Any:
+        torch, nn = _torch()
+        if bias:
+            raise ValueError("BF16EmulatedLinear only supports bias=False")
+
+        class Layer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.empty((out_features, in_features)))
+                nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+            def forward(self, x: Any) -> Any:
+                return _EmulatedBF16LinearHolder.get_fn().apply(x, self.weight)
+
+        return Layer()
+
+
 class ToyTransformer:
     """Small decoder-like network that produces saved BF16 tensors."""
 
-    def __new__(cls, vocab_size: int, hidden_size: int, layers: int) -> Any:
+    def __new__(
+        cls,
+        vocab_size: int,
+        hidden_size: int,
+        layers: int,
+        *,
+        emulate_bf16_linear: bool = False,
+    ) -> Any:
         torch, nn = _torch()
+        linear_cls = BF16EmulatedLinear if emulate_bf16_linear else nn.Linear
 
         class Model(nn.Module):
             def __init__(self) -> None:
@@ -81,17 +186,17 @@ class ToyTransformer:
                         nn.ModuleDict(
                             {
                                 "norm": nn.LayerNorm(hidden_size),
-                                "q_proj": nn.Linear(hidden_size, hidden_size, bias=False),
-                                "k_proj": nn.Linear(hidden_size, hidden_size, bias=False),
-                                "v_proj": nn.Linear(hidden_size, hidden_size, bias=False),
-                                "up": nn.Linear(hidden_size, hidden_size * 4, bias=False),
-                                "down": nn.Linear(hidden_size * 4, hidden_size, bias=False),
+                                "q_proj": linear_cls(hidden_size, hidden_size, bias=False),
+                                "k_proj": linear_cls(hidden_size, hidden_size, bias=False),
+                                "v_proj": linear_cls(hidden_size, hidden_size, bias=False),
+                                "up": linear_cls(hidden_size, hidden_size * 4, bias=False),
+                                "down": linear_cls(hidden_size * 4, hidden_size, bias=False),
                             }
                         )
                         for _ in range(layers)
                     ]
                 )
-                self.head = nn.Linear(hidden_size, vocab_size, bias=False)
+                self.head = linear_cls(hidden_size, vocab_size, bias=False)
 
             def forward(self, input_ids: Any, labels: Any) -> Any:
                 hidden = self.embed(input_ids)
@@ -116,13 +221,45 @@ def _prepare_runtime(torch: Any) -> None:
     torch.backends.cudnn.benchmark = False
 
 
+def _probe_bf16_linear(torch: Any, device: Any) -> bool:
+    """Return True if native CUDA BF16 Linear forward+backward executes on ``device``."""
+    try:
+        model = ToyTransformer(64, 64, 1, emulate_bf16_linear=False).to(device=device, dtype=torch.bfloat16)
+        inputs = torch.randint(64, (2, 16), device=device)
+        labels = torch.randint(64, (2, 16), device=device)
+        loss = model(inputs, labels)
+        loss.backward()
+        torch.cuda.synchronize(device)
+    except RuntimeError:
+        return False
+    finally:
+        torch.cuda.empty_cache()
+    return True
+
+
+def _resolve_bf16_compute_mode(torch: Any, device: Any, policy: str) -> tuple[bool, str]:
+    if policy == "native":
+        return False, "native"
+    if policy == "emulated":
+        return True, "emulated"
+    if _probe_bf16_linear(torch, device):
+        return False, "native"
+    return True, "emulated"
+
+
 def _sync_reset(torch: Any, device: Any, offloader: Any) -> None:
     torch.cuda.synchronize(device)
     offloader.reset_measurements()
     torch.cuda.reset_peak_memory_stats(device)
 
 
-def run_case(args: argparse.Namespace, mode: str) -> dict[str, Any]:
+def run_case(
+    args: argparse.Namespace,
+    mode: str,
+    *,
+    emulate_bf16_linear: bool = False,
+    bf16_compute_mode: str = "native",
+) -> dict[str, Any]:
     torch, _ = _torch()
     if not torch.cuda.is_available():
         raise RuntimeError("No CUDA device is available")
@@ -130,23 +267,50 @@ def run_case(args: argparse.Namespace, mode: str) -> dict[str, Any]:
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     device = torch.device(args.device)
-    model = ToyTransformer(args.vocab_size, args.hidden_size, args.layers).to(device=device, dtype=torch.bfloat16)
+    model = ToyTransformer(
+        args.vocab_size,
+        args.hidden_size,
+        args.layers,
+        emulate_bf16_linear=emulate_bf16_linear,
+    ).to(device=device, dtype=torch.bfloat16)
     optimizer = torch.optim.SGD(model.parameters(), lr=args.learning_rate)
     inputs = torch.randint(args.vocab_size, (args.batch_size, args.seq_len), device=device)
     labels = torch.randint(args.vocab_size, (args.batch_size, args.seq_len), device=device)
-    from act_cpu_offload.offload import CudaAdaCodeOffload
+    from act_cpu_offload.offload import AsyncCudaAdaCodeOffload, CudaAdaCodeOffload
 
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
     losses: list[float] = []
     step_times: list[float] = []
-    with CudaAdaCodeOffload(
-        model,
-        mode=mode,
-        selector=args.selector,
-        min_elements=args.min_elements,
-        pin_memory=not args.no_pin_memory,
-    ) as offloader:
+
+    is_async = mode in ("async_raw", "async_adacode")
+    prefetch_depth = int(getattr(args, "prefetch_depth", 2))
+    codec_threads = int(getattr(args, "codec_threads", 0))
+    max_workers = int(getattr(args, "max_workers", 2))
+    bypass_unstarted_encode = not bool(getattr(args, "no_encode_bypass", False))
+
+    if is_async:
+        hook_ctx: Any = AsyncCudaAdaCodeOffload(
+            model,
+            mode=mode,
+            selector=args.selector,
+            min_elements=args.min_elements,
+            pin_memory=not args.no_pin_memory,
+            prefetch_depth=prefetch_depth,
+            codec_threads=codec_threads,
+            max_workers=max_workers,
+            bypass_unstarted_encode=bypass_unstarted_encode,
+        )
+    else:
+        hook_ctx = CudaAdaCodeOffload(
+            model,
+            mode=mode,
+            selector=args.selector,
+            min_elements=args.min_elements,
+            pin_memory=not args.no_pin_memory,
+        )
+
+    with hook_ctx as offloader:
         for step in range(args.warmup + args.steps):
             optimizer.zero_grad(set_to_none=True)
             if step == args.warmup:
@@ -164,7 +328,7 @@ def run_case(args: argparse.Namespace, mode: str) -> dict[str, Any]:
             raise RuntimeError(f"{mode} packed/unpacked mismatch: {offloader.stats.as_dict()}")
 
     peak_bytes = int(torch.cuda.max_memory_allocated(device))
-    result = {
+    result: dict[str, Any] = {
         "mode": mode,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(device),
@@ -179,16 +343,26 @@ def run_case(args: argparse.Namespace, mode: str) -> dict[str, Any]:
             "selector": args.selector,
             "min_elements": args.min_elements,
             "pin_memory": not args.no_pin_memory,
+            "prefetch_depth": prefetch_depth if is_async else 0,
+            "codec_threads": codec_threads if is_async else 0,
+            "max_workers": max_workers if is_async else 0,
+            "bypass_unstarted_encode": bypass_unstarted_encode if is_async else False,
+            "bf16_compute_mode": bf16_compute_mode,
         },
         "training": {
             "loss_start": losses[0],
             "loss_end": losses[-1],
             "step_time_mean_s": sum(step_times) / len(step_times),
+            "step_time_p50_s": _percentile(step_times, 50.0),
+            "step_time_p95_s": _percentile(step_times, 95.0),
+            "step_times_s": step_times,
             "peak_gpu_allocated_bytes": peak_bytes,
             "peak_gpu_allocated_gib": peak_bytes / (1024**3),
         },
         "offload": offloader.stats.as_dict(),
     }
+    if is_async:
+        result["prefetch"] = offloader.stats.prefetch_summary()
     del optimizer, model
     torch.cuda.empty_cache()
     return result
@@ -294,12 +468,91 @@ def _comparison(results: list[dict[str, Any]]) -> dict[str, Any]:
         comparison["step_time_offload_overhead_pct"] = (
             raw["training"]["step_time_mean_s"] / resident["training"]["step_time_mean_s"] - 1.0
         ) * 100.0
+
+    if "resident" in by_mode and "async_raw" in by_mode:
+        resident = by_mode["resident"]
+        async_raw = by_mode["async_raw"]
+        comparison["async_raw_vs_resident_pct"] = (
+            async_raw["training"]["step_time_mean_s"] / resident["training"]["step_time_mean_s"] - 1.0
+        ) * 100.0
+
+    if "raw" in by_mode and "async_raw" in by_mode:
+        raw = by_mode["raw"]
+        async_raw = by_mode["async_raw"]
+        comparison["async_raw_vs_raw_pct"] = (
+            async_raw["training"]["step_time_mean_s"] / raw["training"]["step_time_mean_s"] - 1.0
+        ) * 100.0
+        comparison["async_raw_speedup_vs_raw"] = (
+            raw["training"]["step_time_mean_s"] / async_raw["training"]["step_time_mean_s"]
+        )
+        comparison["loss_end_abs_delta_raw_vs_async_raw"] = abs(
+            async_raw["training"]["loss_end"] - raw["training"]["loss_end"]
+        )
+
+    if "async_raw" in by_mode and "async_adacode" in by_mode:
+        async_raw = by_mode["async_raw"]
+        async_ada = by_mode["async_adacode"]
+        comparison["async_adacode_vs_async_raw_pct"] = (
+            async_ada["training"]["step_time_mean_s"] / async_raw["training"]["step_time_mean_s"] - 1.0
+        ) * 100.0
+        comparison["async_peak_host_saved_mib"] = (
+            async_raw["offload"]["peak_host_bytes"] - async_ada["offload"]["peak_host_bytes"]
+        ) / 2**20
+        comparison["loss_end_abs_delta_async_raw_vs_async_adacode"] = abs(
+            async_ada["training"]["loss_end"] - async_raw["training"]["loss_end"]
+        )
+
+    if "adacode" in by_mode and "async_adacode" in by_mode:
+        ada = by_mode["adacode"]
+        async_ada = by_mode["async_adacode"]
+        comparison["async_adacode_vs_adacode_pct"] = (
+            async_ada["training"]["step_time_mean_s"] / ada["training"]["step_time_mean_s"] - 1.0
+        ) * 100.0
+        comparison["async_adacode_speedup_vs_adacode"] = (
+            ada["training"]["step_time_mean_s"] / async_ada["training"]["step_time_mean_s"]
+        )
+        comparison["loss_end_abs_delta_adacode_vs_async_adacode"] = abs(
+            async_ada["training"]["loss_end"] - ada["training"]["loss_end"]
+        )
+
+    if "raw" in by_mode and "async_adacode" in by_mode:
+        raw = by_mode["raw"]
+        async_ada = by_mode["async_adacode"]
+        comparison["async_adacode_vs_raw_pct"] = (
+            async_ada["training"]["step_time_mean_s"] / raw["training"]["step_time_mean_s"] - 1.0
+        ) * 100.0
+        comparison["loss_end_abs_delta_raw_vs_async_adacode"] = abs(
+            async_ada["training"]["loss_end"] - raw["training"]["loss_end"]
+        )
+
+    if "resident" in by_mode and "async_adacode" in by_mode:
+        resident = by_mode["resident"]
+        async_ada = by_mode["async_adacode"]
+        comparison["async_adacode_vs_resident_pct"] = (
+            async_ada["training"]["step_time_mean_s"] / resident["training"]["step_time_mean_s"] - 1.0
+        ) * 100.0
+
+    if "async_raw" in by_mode:
+        stats = by_mode["async_raw"]["offload"]
+        comparison["async_raw_prefetch_hit_rate"] = float(stats.get("prefetch_hit_rate", 0.0))
+        comparison["async_raw_deadline_wait_ms"] = float(stats.get("deadline_wait_s", 0.0)) * 1000.0
+
+    if "async_adacode" in by_mode:
+        stats = by_mode["async_adacode"]["offload"]
+        comparison["async_adacode_prefetch_hit_rate"] = float(stats.get("prefetch_hit_rate", 0.0))
+        comparison["async_adacode_deadline_wait_ms"] = float(stats.get("deadline_wait_s", 0.0)) * 1000.0
+        comparison["async_adacode_compression_ratio"] = float(stats["compression_ratio"])
+
     return comparison
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="CUDA GPU AdaCode activation-offload experiment")
-    parser.add_argument("--mode", choices=("resident", "raw", "adacode", "both", "all"), default="all")
+    parser.add_argument(
+        "--mode",
+        choices=("resident", "raw", "async_raw", "adacode", "async_adacode", "both", "sync", "all"),
+        default="all",
+    )
     parser.add_argument("--output", default="results/cuda_adacode_offload.json")
     parser.add_argument("--html", default="docs/cuda_adacode_offload.html")
     parser.add_argument("--device", default="cuda")
@@ -315,18 +568,21 @@ def main() -> int:
     parser.add_argument("--min-elements", type=int, default=256)
     parser.add_argument("--op-elements", type=int, default=262144)
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--prefetch-depth", type=int, default=2)
+    parser.add_argument("--codec-threads", type=int, default=0)
+    parser.add_argument("--max-workers", type=int, default=2)
+    parser.add_argument("--no-encode-bypass", action="store_true")
+    parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")
     parser.add_argument("--no-pin-memory", action="store_true")
     parser.add_argument("--skip-operators", action="store_true")
+    parser.add_argument("--no-archive", action="store_true")
     args = parser.parse_args()
     if args.steps < 1 or args.warmup < 0:
         raise SystemExit("--steps must be >= 1 and --warmup must be >= 0")
+    if args.prefetch_depth < 0 or args.codec_threads < 0 or args.max_workers < 1:
+        raise SystemExit("--prefetch-depth >= 0, --codec-threads >= 0, and --max-workers >= 1 are required")
 
-    if args.mode == "all":
-        modes = ("resident", "raw", "adacode")
-    elif args.mode == "both":
-        modes = ("raw", "adacode")
-    else:
-        modes = (args.mode,)
+    modes = resolve_modes(args.mode)
 
     torch, _ = _torch()
     if not torch.cuda.is_available():
@@ -334,25 +590,39 @@ def main() -> int:
     _prepare_runtime(torch)
     device = torch.device(args.device)
     warm = torch.randn(256, 256, device=device, dtype=torch.bfloat16)
-    (warm @ warm).sum().item()
+    (warm * warm).sum().item()
     torch.cuda.synchronize(device)
     del warm
-    results = [run_case(args, mode) for mode in modes]
+
+    emulate_bf16_linear, bf16_compute_mode = _resolve_bf16_compute_mode(torch, device, args.bf16_fallback)
+
+    results = [
+        run_case(
+            args,
+            mode,
+            emulate_bf16_linear=emulate_bf16_linear,
+            bf16_compute_mode=bf16_compute_mode,
+        )
+        for mode in modes
+    ]
     payload: dict[str, Any] = {
         "experiment": "cuda_adacode_activation_offload",
         "codec_impl": "c++",
         "simd_backend": _simd_backend(),
         "collected_at": datetime.now(timezone.utc).isoformat(),
-        "gpu_name": torch.cuda.get_device_name(torch.device(args.device)),
+        "git_commit": _git_commit(),
+        "cpu_count": os.cpu_count() or 1,
+        "gpu_name": torch.cuda.get_device_name(device),
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
+        "bf16_compute_mode": bf16_compute_mode,
         "selector": args.selector,
         "cases": results,
     }
     comparison = _comparison(results)
     if comparison:
         payload["comparison"] = comparison
-    if not args.skip_operators and "adacode" in modes:
+    if not args.skip_operators and ("adacode" in modes or "async_adacode" in modes):
         payload["operator_replay"] = run_operator_replay(args)
 
     output = Path(args.output)
@@ -363,20 +633,29 @@ def main() -> int:
     html_path = Path(args.html)
     write_report(payload, html_path)
     archive = ROOT / "docs" / "cuda_adacode_offload.json"
-    if archive.resolve() != output.resolve():
+    if not args.no_archive and archive.resolve() != output.resolve():
         archive.write_text(output.read_text(encoding="utf-8"), encoding="utf-8")
 
     for case in results:
         stats = case["offload"]
+        extra = ""
+        if "prefetch" in case:
+            pref = case["prefetch"]
+            extra = (
+                f", hit={pref['prefetch_hit_rate'] * 100:.1f}%"
+                f", wait={pref['deadline_wait_s'] * 1000:.2f} ms"
+            )
         print(
             f"{case['mode']}: gpu={case['training']['peak_gpu_allocated_bytes'] / 2**20:.1f} MiB, "
             f"host={stats['peak_host_bytes'] / 2**20:.1f} MiB, "
-            f"step={case['training']['step_time_mean_s'] * 1000:.1f} ms, "
+            f"step={case['training']['step_time_mean_s'] * 1000:.1f} ms "
+            f"(p50={case['training']['step_time_p50_s'] * 1000:.1f} ms, "
+            f"p95={case['training']['step_time_p95_s'] * 1000:.1f} ms), "
             f"d2h={stats['gpu_to_cpu_bytes'] / 2**20:.1f} MiB, "
             f"stored={stats['compressed_bytes'] / 2**20:.1f} MiB, "
             f"header={stats['header_bytes']} B, "
             f"CR={stats['compression_ratio']:.3f}x, "
-            f"loss={case['training']['loss_end']:.4f}"
+            f"loss={case['training']['loss_end']:.4f}{extra}"
         )
     print(f"wrote {output}")
     print(f"wrote {html_path}")

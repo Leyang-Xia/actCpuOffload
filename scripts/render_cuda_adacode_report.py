@@ -10,10 +10,13 @@ import math
 from pathlib import Path
 from typing import Any
 
+MODE_ORDER = ("resident", "raw", "async_raw", "adacode", "async_adacode")
 MODE_LABELS = {
     "resident": "驻留 GPU",
     "raw": "原始卸载",
+    "async_raw": "异步 Raw",
     "adacode": "AdaCode",
+    "async_adacode": "异步 AdaCode",
 }
 CHART_COLORS = (
     "var(--chart-1, #0f766e)",
@@ -165,8 +168,9 @@ def _kpi(label: str, value: str, detail: str) -> str:
 
 def render_html(payload: dict[str, Any]) -> str:
     cases = _case_map(payload)
-    order = [mode for mode in ("resident", "raw", "adacode") if mode in cases]
-    labels = [MODE_LABELS[mode] for mode in order]
+    order = [mode for mode in MODE_ORDER if mode in cases]
+    labels = [MODE_LABELS.get(mode, mode) for mode in order]
+    has_async = any(mode in cases for mode in ("async_raw", "async_adacode"))
     comparison = payload.get("comparison") or {}
     operators = payload.get("operator_replay") or []
     gpu = html.escape(str(payload.get("gpu_name", "CUDA")))
@@ -175,10 +179,22 @@ def render_html(payload: dict[str, Any]) -> str:
     selector = html.escape(str(payload.get("selector", "contiguous_opt")))
     codec_impl = html.escape(str(payload.get("codec_impl", "c++")))
     simd_backend = html.escape(str(payload.get("simd_backend", "")))
+    git_commit = str(payload.get("git_commit", "")).strip()
+    cpu_count = payload.get("cpu_count")
+    bf16_mode = str(payload.get("bf16_compute_mode", "")).strip()
     codec_note = f"编解码走 C++ {simd_backend}。" if codec_impl == "c++" else "编解码走 Python。"
-    config = {}
+    config: dict[str, Any] = {}
     if order:
         config = cases[order[0]].get("config") or {}
+
+    extra_meta = []
+    if bf16_mode:
+        extra_meta.append(f"bf16 {html.escape(bf16_mode)}")
+    if cpu_count:
+        extra_meta.append(f"CPU {cpu_count} 核")
+    if git_commit:
+        extra_meta.append(f"commit {html.escape(git_commit)}")
+    extra_meta_text = f" · {' · '.join(extra_meta)}" if extra_meta else ""
 
     gpu_values = [cases[mode]["training"]["peak_gpu_allocated_bytes"] / 2**20 for mode in order]
     pinned_values = [cases[mode]["offload"]["peak_pinned_bytes"] / 2**20 for mode in order]
@@ -187,8 +203,10 @@ def render_html(payload: dict[str, Any]) -> str:
 
     gpu_saved = comparison.get("peak_gpu_offload_saved_mib")
     host_saved = comparison.get("peak_host_saved_mib")
-    ratio = comparison.get("adacode_compression_ratio")
+    ratio = comparison.get("adacode_compression_ratio") or comparison.get("async_adacode_compression_ratio")
     loss_delta = comparison.get("loss_end_abs_delta_raw_vs_adacode")
+    if loss_delta is None:
+        loss_delta = comparison.get("loss_end_abs_delta_async_raw_vs_async_adacode")
     kpis = [
         _kpi(
             "GPU 峰值差",
@@ -217,16 +235,20 @@ def render_html(payload: dict[str, Any]) -> str:
         case = cases[mode]
         train = case["training"]
         stats = case["offload"]
-        steps = max(1, int(case["config"]["steps"]))
+        p50 = train.get("step_time_p50_s")
+        p95 = train.get("step_time_p95_s")
+        p50_cell = f"<td>{p50 * 1000:.1f}</td>" if p50 is not None else ("<td>—</td>" if has_async else "")
+        p95_cell = f"<td>{p95 * 1000:.1f}</td>" if p95 is not None else ("<td>—</td>" if has_async else "")
         rows.append(
             "<tr>"
-            f"<td>{html.escape(MODE_LABELS[mode])}</td>"
+            f"<td>{html.escape(MODE_LABELS.get(mode, mode))}</td>"
             f"<td>{train['peak_gpu_allocated_bytes'] / 2**20:.1f}</td>"
             f"<td>{_fmt_mib(stats['peak_host_bytes'])}</td>"
             f"<td>{_fmt_mib(stats['peak_pinned_bytes'])}</td>"
             f"<td>{_fmt_mib(stats['peak_compressed_bytes'])}</td>"
             f"<td>{stats['compression_ratio']:.3f}×</td>"
             f"<td>{train['step_time_mean_s'] * 1000:.1f}</td>"
+            f"{p50_cell}{p95_cell}"
             f"<td>{train['loss_end']:.4f}</td>"
             "</tr>"
         )
@@ -252,18 +274,18 @@ def render_html(payload: dict[str, Any]) -> str:
             "</tr>"
         )
 
+    codec_case = cases.get("adacode") or cases.get("async_adacode")
     nbits = {}
-    if "adacode" in cases:
-        nbits = cases["adacode"]["offload"].get("nbits_counts") or {}
-    nbits_text = "、".join(f"{bits} bit × {count}" for bits, count in nbits.items()) or "无"
     fallback_count = 0
     ada_count = 0
     raw_count = 0
-    if "adacode" in cases:
-        offload_stats = cases["adacode"]["offload"]
+    if codec_case is not None:
+        offload_stats = codec_case["offload"]
+        nbits = offload_stats.get("nbits_counts") or {}
         fallback_count = int(offload_stats.get("raw_fallback_tensors", 0))
         ada_count = int(offload_stats.get("adacode_tensors", 0))
         raw_count = int(offload_stats.get("raw_tensors", 0))
+    nbits_text = "、".join(f"{bits} bit × {count}" for bits, count in nbits.items()) or "无"
 
     overhead = comparison.get("step_time_codec_overhead_pct")
     offload_overhead = comparison.get("step_time_offload_overhead_pct")
@@ -276,6 +298,65 @@ def render_html(payload: dict[str, Any]) -> str:
 
     overhead_text = _fmt_overhead(overhead)
     offload_overhead_text = _fmt_overhead(offload_overhead)
+    async_step_note = ""
+    if has_async:
+        parts: list[str] = []
+        if "async_raw_speedup_vs_raw" in comparison:
+            parts.append(f"异步 Raw 相对同步 Raw 加速 {comparison['async_raw_speedup_vs_raw']:.2f}×")
+        if "async_adacode_speedup_vs_adacode" in comparison:
+            parts.append(f"异步 AdaCode 相对同步 AdaCode 加速 {comparison['async_adacode_speedup_vs_adacode']:.2f}×")
+        if "async_adacode_vs_raw_pct" in comparison:
+            parts.append(f"相对同步 Raw 步时差 {comparison['async_adacode_vs_raw_pct']:+.1f}%")
+        if parts:
+            async_step_note = " " + "，".join(parts) + "。"
+
+    async_section = ""
+    if has_async:
+        async_rows = []
+        for mode in ("async_raw", "async_adacode"):
+            if mode not in cases:
+                continue
+            case = cases[mode]
+            stats = case["offload"]
+            train = case["training"]
+            speedup = "—"
+            if mode == "async_raw" and "async_raw_speedup_vs_raw" in comparison:
+                speedup = f"{comparison['async_raw_speedup_vs_raw']:.2f}×"
+            elif mode == "async_adacode" and "async_adacode_speedup_vs_adacode" in comparison:
+                speedup = f"{comparison['async_adacode_speedup_vs_adacode']:.2f}×"
+            async_rows.append(
+                "<tr>"
+                f"<td>{html.escape(MODE_LABELS[mode])}</td>"
+                f"<td>{int(stats.get('prefetch_depth', 0))}</td>"
+                f"<td>{int(stats.get('prefetch_requests', 0))}</td>"
+                f"<td>{int(stats.get('prefetch_hits', 0))}</td>"
+                f"<td>{int(stats.get('prefetch_waits', 0))}</td>"
+                f"<td>{float(stats.get('prefetch_hit_rate', 0.0)) * 100:.1f}%</td>"
+                f"<td>{float(stats.get('deadline_wait_s', 0.0)) * 1000:.2f}</td>"
+                f"<td>{float(stats.get('encode_queue_wait_s', 0.0)) * 1000:.2f}</td>"
+                f"<td>{float(stats.get('decode_queue_wait_s', 0.0)) * 1000:.2f}</td>"
+                f"<td>{int(stats.get('encode_bypassed_tensors', 0))}</td>"
+                f"<td>{float(train.get('step_time_p50_s', train['step_time_mean_s'])) * 1000:.1f}</td>"
+                f"<td>{float(train.get('step_time_p95_s', train['step_time_mean_s'])) * 1000:.1f}</td>"
+                f"<td>{speedup}</td>"
+                "</tr>"
+            )
+        async_section = f"""
+        <section class="card">
+          <h2>异步预取与调度遥测</h2>
+          <p class="note">反序窗口预取命中、deadline 阻塞等待（ms）、编解码队列等待与相对同步基线加速比。</p>
+          <div class="table-wrap"><table>
+            <thead>
+              <tr>
+                <th>模式</th><th>窗口</th><th>请求</th><th>命中</th><th>等待</th><th>命中率</th>
+                <th>deadline ms</th><th>encode 排队 ms</th><th>decode 排队 ms</th><th>旁路编码</th>
+                <th>p50 ms</th><th>p95 ms</th><th>相对同步加速</th>
+              </tr>
+            </thead>
+            <tbody>{''.join(async_rows)}</tbody>
+          </table></div>
+        </section>
+        """
 
     operator_section = ""
     if op_rows:
@@ -290,6 +371,9 @@ def render_html(payload: dict[str, Any]) -> str:
           </table></div>
         </section>
         """
+
+    p_headers = "<th>p50 ms</th><th>p95 ms</th>" if has_async else ""
+    table_title = "三组对照" if len(order) == 3 else f"{len(order)}组对照"
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -339,7 +423,7 @@ def render_html(payload: dict[str, Any]) -> str:
   <main class="page">
     <header>
       <h1>CUDA 上的 AdaCode 激活卸载</h1>
-      <p class="sub">{gpu} · PyTorch {torch_version} · CUDA {cuda_version} · codec {codec_impl} {simd_backend} · selector {selector} · batch {config.get("batch_size", "—")} · seq {config.get("seq_len", "—")} · hidden {config.get("hidden_size", "—")} · {config.get("layers", "—")} 层 · 测量 {config.get("steps", "—")} 步</p>
+      <p class="sub">{gpu} · PyTorch {torch_version} · CUDA {cuda_version} · codec {codec_impl} {simd_backend} · selector {selector} · batch {config.get("batch_size", "—")} · seq {config.get("seq_len", "—")} · hidden {config.get("hidden_size", "—")} · {config.get("layers", "—")} 层 · 测量 {config.get("steps", "—")} 步{extra_meta_text}</p>
     </header>
     <section class="kpis">{''.join(kpis)}</section>
     <section class="charts">
@@ -355,7 +439,7 @@ def render_html(payload: dict[str, Any]) -> str:
       </article>
       <article class="card">
         <h2>单步耗时</h2>
-        <p class="note">预热后同步计时，单位 ms。原始卸载步时是驻留的 {offload_overhead_text}，AdaCode 步时是原始卸载的 {overhead_text}。{codec_note}</p>
+        <p class="note">预热后同步计时，单位 ms。原始卸载步时是驻留的 {offload_overhead_text}，AdaCode 步时是原始卸载的 {overhead_text}。{codec_note}{async_step_note}</p>
         <div class="chart">{_svg_grouped_bars(labels, [("步时", step_values)])}</div>
       </article>
       <article class="card">
@@ -365,18 +449,19 @@ def render_html(payload: dict[str, Any]) -> str:
       </article>
     </section>
     <section class="card">
-      <h2>三组对照</h2>
+      <h2>{table_title}</h2>
       <p class="note">主机峰值是锁页与压缩块同时在场的最大值。D2H 按步平均后与原始卸载的主机峰值一致，header 不在其中。压缩比的分母含 header。</p>
       <div class="table-wrap"><table>
         <thead>
           <tr>
             <th>模式</th><th>GPU MiB</th><th>主机 MiB</th><th>锁页 MiB</th><th>压缩块 MiB</th>
-            <th>压缩比</th><th>步时 ms</th><th>loss</th>
+            <th>压缩比</th><th>步时 ms</th>{p_headers}<th>loss</th>
           </tr>
         </thead>
         <tbody>{''.join(rows)}</tbody>
       </table></div>
     </section>
+    {async_section}
     {operator_section}
   </main>
 </body>

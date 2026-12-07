@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+from pathlib import Path
 import threading
 import unittest
 from typing import Any
@@ -129,16 +131,20 @@ class TestCudaOffloadRoundtrip(unittest.TestCase):
         device = torch.device("cuda")
 
         class Net(torch.nn.Module):
-            def __init__(self) -> None:
+            def __init__(self, linear_cls: Any) -> None:
                 super().__init__()
-                self.lin = torch.nn.Linear(32, 32, bias=False)
+                self.lin = linear_cls(32, 32, bias=False)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 return torch.nn.functional.silu(self.lin(x)).sum()
 
+        from scripts.run_cuda_adacode_offload import BF16EmulatedLinear, _probe_bf16_linear
+
+        linear_cls = torch.nn.Linear if _probe_bf16_linear(torch, device) else BF16EmulatedLinear
+
         def once(mode: str) -> tuple[float, OffloadStats]:
             torch.manual_seed(2026)
-            model = Net().to(device=device, dtype=torch.bfloat16)
+            model = Net(linear_cls).to(device=device, dtype=torch.bfloat16)
             opt = torch.optim.SGD(model.parameters(), lr=1e-3)
             x = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
             with CudaAdaCodeOffload(model, mode=mode, min_elements=1, pin_memory=True) as hook:
@@ -583,10 +589,10 @@ class TestAsyncCudaOffload(unittest.TestCase):
         device = torch.device("cuda")
 
         class DeepNet(torch.nn.Module):
-            def __init__(self) -> None:
+            def __init__(self, linear_cls: Any) -> None:
                 super().__init__()
                 self.layers = torch.nn.ModuleList(
-                    [torch.nn.Linear(64, 64, bias=False) for _ in range(4)]
+                    [linear_cls(64, 64, bias=False) for _ in range(4)]
                 )
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -594,9 +600,13 @@ class TestAsyncCudaOffload(unittest.TestCase):
                     x = torch.nn.functional.silu(layer(x))
                 return x.float().sum()
 
+        from scripts.run_cuda_adacode_offload import BF16EmulatedLinear, _probe_bf16_linear
+
+        linear_cls = torch.nn.Linear if _probe_bf16_linear(torch, device) else BF16EmulatedLinear
+
         def run_mode(mode: str) -> tuple[float, Any]:
             torch.manual_seed(2026)
-            model = DeepNet().to(device=device, dtype=torch.bfloat16)
+            model = DeepNet(linear_cls).to(device=device, dtype=torch.bfloat16)
             opt = torch.optim.SGD(model.parameters(), lr=1e-3)
             x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
             if mode in ("resident", "raw", "adacode"):
@@ -635,6 +645,173 @@ class TestAsyncCudaOffload(unittest.TestCase):
         self.assertGreater(aada_stats.header_bytes, 0)
         self.assertGreater(aada_stats.prefetch_requests, 0)
         self.assertIsInstance(aada_stats, AsyncOffloadStats)
+
+
+class TestCudaBenchmarkSchema(unittest.TestCase):
+    def _synthetic_case(
+        self,
+        mode: str,
+        *,
+        step_ms: float,
+        gpu_mib: float,
+        pinned_mib: float,
+        compressed_mib: float,
+        header_bytes: int,
+        hit_rate: float = 0.0,
+        deadline_ms: float = 0.0,
+    ) -> dict[str, Any]:
+        host_bytes = int((pinned_mib + compressed_mib) * 2**20)
+        raw_bytes = 100 * 2**20
+        stored_bytes = int(raw_bytes / 1.35) if "adacode" in mode else raw_bytes
+        return {
+            "mode": mode,
+            "device": "cuda",
+            "gpu_name": "Tesla T4",
+            "config": {
+                "steps": 5,
+                "warmup": 2,
+                "batch_size": 4,
+                "seq_len": 256,
+                "hidden_size": 768,
+                "layers": 6,
+                "vocab_size": 4096,
+                "selector": "contiguous_opt",
+                "min_elements": 256,
+                "pin_memory": True,
+                "prefetch_depth": 2 if "async" in mode else 0,
+            },
+            "training": {
+                "loss_start": 9.5,
+                "loss_end": 9.25,
+                "step_time_mean_s": step_ms / 1000.0,
+                "step_time_p50_s": step_ms / 1000.0,
+                "step_time_p95_s": (step_ms * 1.1) / 1000.0,
+                "step_times_s": [step_ms / 1000.0],
+                "peak_gpu_allocated_bytes": int(gpu_mib * 2**20),
+                "peak_gpu_allocated_gib": gpu_mib / 1024.0,
+            },
+            "offload": {
+                "packed_tensors": 0 if mode == "resident" else 180,
+                "unpacked_tensors": 0 if mode == "resident" else 180,
+                "raw_tensors": 180 if "raw" in mode else 51,
+                "adacode_tensors": 129 if "adacode" in mode else 0,
+                "raw_fallback_tensors": 0,
+                "raw_bytes": 0 if mode == "resident" else raw_bytes,
+                "compressed_bytes": 0 if mode == "resident" else stored_bytes,
+                "header_bytes": header_bytes,
+                "payload_bytes": 0 if mode == "resident" else stored_bytes - header_bytes,
+                "gpu_to_cpu_bytes": 0 if mode == "resident" else raw_bytes,
+                "cpu_to_gpu_bytes": 0 if mode == "resident" else raw_bytes,
+                "peak_pinned_bytes": int(pinned_mib * 2**20),
+                "peak_compressed_bytes": int(compressed_mib * 2**20),
+                "peak_host_bytes": host_bytes,
+                "nbits_counts": {"3": 129} if "adacode" in mode else {},
+                "compression_ratio": (raw_bytes / stored_bytes) if ("adacode" in mode and mode != "resident") else 1.0,
+                "prefetch_depth": 2 if "async" in mode else 0,
+                "prefetch_requests": 180 if "async" in mode else 0,
+                "prefetch_hits": int(180 * hit_rate) if "async" in mode else 0,
+                "prefetch_waits": 180 - int(180 * hit_rate) if "async" in mode else 0,
+                "prefetch_hit_rate": hit_rate if "async" in mode else 0.0,
+                "deadline_wait_s": deadline_ms / 1000.0,
+                "encode_queue_wait_s": 0.002,
+                "decode_queue_wait_s": 0.001,
+                "encode_bypassed_tensors": 3 if mode == "async_adacode" else 0,
+            },
+        }
+
+    def test_resolve_modes_and_percentile(self) -> None:
+        from scripts.run_cuda_adacode_offload import _percentile, resolve_modes
+
+        self.assertEqual(resolve_modes("all"), ("resident", "raw", "async_raw", "adacode", "async_adacode"))
+        self.assertEqual(resolve_modes("sync"), ("resident", "raw", "adacode"))
+        self.assertEqual(resolve_modes("both"), ("raw", "adacode"))
+        self.assertEqual(resolve_modes("async_adacode"), ("async_adacode",))
+        self.assertAlmostEqual(_percentile([10.0], 95.0), 10.0)
+        self.assertAlmostEqual(_percentile([10.0, 20.0, 30.0], 50.0), 20.0)
+        self.assertAlmostEqual(_percentile([10.0, 20.0, 30.0, 40.0, 50.0], 95.0), 48.0)
+
+    def test_five_way_comparison_and_html_render(self) -> None:
+        from scripts.render_cuda_adacode_report import render_html
+        from scripts.run_cuda_adacode_offload import _comparison
+
+        cases = [
+            self._synthetic_case("resident", step_ms=15.0, gpu_mib=250.0, pinned_mib=0.0, compressed_mib=0.0, header_bytes=0),
+            self._synthetic_case("raw", step_ms=28.0, gpu_mib=200.0, pinned_mib=150.0, compressed_mib=0.0, header_bytes=0),
+            self._synthetic_case(
+                "async_raw", step_ms=19.0, gpu_mib=205.0, pinned_mib=150.0, compressed_mib=0.0, header_bytes=0, hit_rate=0.9, deadline_ms=1.2
+            ),
+            self._synthetic_case("adacode", step_ms=115.0, gpu_mib=200.0, pinned_mib=30.0, compressed_mib=85.0, header_bytes=2580),
+            self._synthetic_case(
+                "async_adacode",
+                step_ms=32.0,
+                gpu_mib=206.0,
+                pinned_mib=34.0,
+                compressed_mib=84.0,
+                header_bytes=2580,
+                hit_rate=0.85,
+                deadline_ms=4.5,
+            ),
+        ]
+        comp = _comparison(cases)
+        self.assertAlmostEqual(comp["async_raw_vs_resident_pct"], (19.0 / 15.0 - 1.0) * 100.0)
+        self.assertAlmostEqual(comp["async_adacode_vs_async_raw_pct"], (32.0 / 19.0 - 1.0) * 100.0)
+        self.assertAlmostEqual(comp["async_adacode_vs_adacode_pct"], (32.0 / 115.0 - 1.0) * 100.0)
+        self.assertAlmostEqual(comp["async_adacode_prefetch_hit_rate"], 0.85)
+        self.assertAlmostEqual(comp["async_adacode_deadline_wait_ms"], 4.5)
+        self.assertAlmostEqual(comp["loss_end_abs_delta_raw_vs_adacode"], 0.0)
+        self.assertAlmostEqual(comp["loss_end_abs_delta_async_raw_vs_async_adacode"], 0.0)
+
+        payload = {
+            "experiment": "cuda_adacode_activation_offload",
+            "codec_impl": "c++",
+            "simd_backend": "x86-AVX2",
+            "git_commit": "abc1234",
+            "cpu_count": 2,
+            "gpu_name": "Tesla T4",
+            "torch_version": "2.6.0+cu124",
+            "cuda_version": "12.4",
+            "bf16_compute_mode": "emulated",
+            "selector": "contiguous_opt",
+            "cases": cases,
+            "comparison": comp,
+        }
+        page = render_html(payload)
+        self.assertIn("异步 Raw", page)
+        self.assertIn("异步 AdaCode", page)
+        self.assertIn("异步预取与调度遥测", page)
+        self.assertIn("p50 ms", page)
+        self.assertIn("p95 ms", page)
+        self.assertIn("<svg", page)
+
+        legacy_json = Path(__file__).resolve().parents[1] / "docs" / "cuda_adacode_offload.json"
+        if legacy_json.is_file():
+            legacy_payload = json.loads(legacy_json.read_text(encoding="utf-8"))
+            legacy_html = render_html(legacy_payload)
+            self.assertIn("三组对照", legacy_html)
+            self.assertNotIn("异步预取与调度遥测", legacy_html)
+
+    def test_emulated_bf16_linear_preserves_bf16_activations(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from scripts.run_cuda_adacode_offload import ToyTransformer
+
+        model = ToyTransformer(64, 32, 2, emulate_bf16_linear=True).to(dtype=torch.bfloat16)
+        inputs = torch.randint(64, (2, 8))
+        labels = torch.randint(64, (2, 8))
+        saved_dtypes: list[Any] = []
+
+        def pack_probe(t: Any) -> Any:
+            saved_dtypes.append(t.dtype)
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(pack_probe, lambda x: x):
+            loss = model(inputs, labels)
+            loss.backward()
+
+        self.assertIn(torch.bfloat16, saved_dtypes)
+        self.assertTrue(all(p.grad is not None for p in model.parameters()))
 
 
 if __name__ == "__main__":
