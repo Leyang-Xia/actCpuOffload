@@ -1,8 +1,18 @@
-"""Tests for the CUDA offload harness."""
+"""Tests for the CUDA offload harness (sync, async mocked, and CUDA-gated)."""
 
+from __future__ import annotations
+
+import contextlib
+import threading
 import unittest
+from typing import Any
 
-from act_cpu_offload.offload import CudaAdaCodeOffload, OffloadStats
+from act_cpu_offload.offload import (
+    AsyncCudaAdaCodeOffload,
+    AsyncOffloadStats,
+    CudaAdaCodeOffload,
+    OffloadStats,
+)
 
 
 class TestCudaOffloadSupport(unittest.TestCase):
@@ -154,6 +164,477 @@ class TestCudaOffloadRoundtrip(unittest.TestCase):
         self.assertGreater(ada.peak_host_bytes, 0)
         self.assertLessEqual(ada.peak_host_bytes, raw.peak_host_bytes)
         self.assertEqual(raw.cpu_to_gpu_bytes, raw.gpu_to_cpu_bytes)
+
+
+class _FakeEvent:
+    def __init__(self, *, completed: bool = False) -> None:
+        self.completed = completed
+        self.recorded_on: Any = None
+        self.elapsed_s_value = 0.00025
+        self.done = threading.Event()
+        if completed:
+            self.done.set()
+
+    def complete(self) -> None:
+        self.completed = True
+        self.done.set()
+
+
+class _FakeStream:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.waited_streams: list[Any] = []
+        self.waited_events: list[_FakeEvent] = []
+
+
+class _FakeCudaBackend:
+    """In-process fake CUDA backend backed by CPU PyTorch tensors for non-CUDA hosts."""
+
+    def __init__(self, *, allow_h2d_complete: bool = True) -> None:
+        import torch
+
+        self.torch = torch
+        self.allow_h2d_complete = allow_h2d_complete
+        self.compute_stream = _FakeStream("compute")
+        self.created_streams: list[_FakeStream] = []
+        self.events: list[_FakeEvent] = []
+        self.record_stream_calls: list[tuple[int, str]] = []
+        self._lock = threading.Lock()
+
+    def require_cuda(self) -> None:
+        return None
+
+    def is_cuda_tensor(self, tensor: Any) -> bool:
+        return isinstance(tensor, self.torch.Tensor)
+
+    def is_bf16(self, tensor: Any) -> bool:
+        return tensor.dtype == self.torch.bfloat16
+
+    def current_stream(self, device: Any) -> _FakeStream:
+        del device
+        return self.compute_stream
+
+    def create_stream(self, device: Any) -> _FakeStream:
+        stream = _FakeStream(f"stream-{len(self.created_streams)}-{device}")
+        self.created_streams.append(stream)
+        return stream
+
+    def create_event(self) -> _FakeEvent:
+        ev = _FakeEvent(completed=False)
+        with self._lock:
+            self.events.append(ev)
+        return ev
+
+    @contextlib.contextmanager
+    def device_context(self, device: Any) -> Any:
+        del device
+        yield
+
+    @contextlib.contextmanager
+    def stream_context(self, stream: _FakeStream) -> Any:
+        del stream
+        yield
+
+    def empty_pinned(self, shape: tuple[int, ...], dtype: Any, pin_memory: bool) -> Any:
+        del pin_memory
+        return self.torch.empty(shape, dtype=dtype, device="cpu")
+
+    def empty_device(self, shape: tuple[int, ...], dtype: Any, device: Any) -> Any:
+        del device
+        return self.torch.empty(shape, dtype=dtype, device="cpu")
+
+    def copy_async(self, dst: Any, src: Any) -> None:
+        dst.copy_(src)
+
+    def record_stream(self, tensor: Any, stream: _FakeStream) -> None:
+        self.record_stream_calls.append((int(tensor.untyped_storage().data_ptr()), stream.name))
+
+    def wait_stream(self, dst_stream: _FakeStream, src_stream: _FakeStream) -> None:
+        dst_stream.waited_streams.append(src_stream)
+
+    def wait_event(self, stream: _FakeStream, event: _FakeEvent) -> None:
+        stream.waited_events.append(event)
+
+    def record_event(self, event: _FakeEvent, stream: _FakeStream) -> None:
+        event.recorded_on = stream
+        is_h2d = stream.name.startswith("stream-") and len(self.created_streams) >= 2 and stream is self.created_streams[1]
+        if not is_h2d or self.allow_h2d_complete:
+            event.complete()
+
+    def event_query(self, event: _FakeEvent) -> bool:
+        return event.completed
+
+    def event_synchronize(self, event: _FakeEvent) -> None:
+        if not event.completed:
+            event.complete()
+
+    def event_elapsed_s(self, start_event: _FakeEvent, end_event: _FakeEvent) -> float:
+        del start_event, end_event
+        return 0.00025
+
+    def stream_synchronize(self, stream: _FakeStream) -> None:
+        del stream
+        self.complete_all_events()
+
+    def complete_all_events(self) -> None:
+        with self._lock:
+            for ev in self.events:
+                ev.complete()
+
+    def saved_tensors_hooks(self, pack: Any, unpack: Any) -> Any:
+        return self.torch.autograd.graph.saved_tensors_hooks(pack, unpack)
+
+
+class TestAsyncCudaOffloadMocked(unittest.TestCase):
+    def _require_torch_and_codec(self) -> tuple[Any, Any]:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.codecs.native_adacode import NativeAdaCodeCodec
+
+        try:
+            codec = NativeAdaCodeCodec(selector="contiguous_opt", threads=1)
+        except OSError:
+            self.skipTest("C++ AdaCode library is not built")
+        return torch, codec
+
+    def test_async_raw_and_adacode_bit_exact_roundtrip(self) -> None:
+        torch, codec = self._require_torch_and_codec()
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        class DummyModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+
+        model = DummyModel()
+        tensors = []
+        for idx, op in enumerate(("rmsnorm", "qkv_proj", "mlp_up", "swiglu")):
+            vec = generate_synthetic_bf16_tensor(op, 4096, seed=100 + idx)
+            t = torch.frombuffer(bytearray(vec.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16).reshape(64, 64)
+            tensors.append(t)
+
+        for mode in ("async_raw", "async_adacode"):
+            backend = _FakeCudaBackend()
+            with AsyncCudaAdaCodeOffload(
+                model,
+                mode=mode,
+                prefetch_depth=2,
+                max_workers=2,
+                bypass_unstarted_encode=False,
+                _backend=backend,
+                _codec=codec if mode == "async_adacode" else None,
+            ) as offloader:
+                packed = [offloader._pack(t) for t in tensors]
+                restored = [offloader._unpack(p) for p in reversed(packed)]
+                restored.reverse()
+
+            for orig, got in zip(tensors, restored):
+                self.assertTrue(torch.equal(orig.view(torch.uint16), got.view(torch.uint16)))
+            stats = offloader.stats
+            self.assertEqual(stats.packed_tensors, len(tensors))
+            self.assertEqual(stats.unpacked_tensors, len(tensors))
+            self.assertEqual(stats.gpu_to_cpu_bytes, stats.raw_bytes)
+            self.assertEqual(stats.cpu_to_gpu_bytes, stats.raw_bytes)
+            self.assertEqual(stats.prefetch_requests, len(tensors))
+            if mode == "async_adacode":
+                self.assertGreater(stats.header_bytes, 0)
+                self.assertEqual(stats.compressed_bytes, stats.header_bytes + stats.payload_bytes)
+                self.assertGreater(stats.adacode_tensors, 0)
+            else:
+                self.assertEqual(stats.header_bytes, 0)
+
+    def test_reverse_prefetch_hits_vs_zero_depth(self) -> None:
+        torch, codec = self._require_torch_and_codec()
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        model = torch.nn.Module()
+        tensors = [
+            torch.frombuffer(
+                bytearray(generate_synthetic_bf16_tensor("qkv_proj", 4096, seed=50 + idx).tobytes()),
+                dtype=torch.uint16,
+            )
+            .clone()
+            .view(torch.bfloat16)
+            for idx in range(6)
+        ]
+
+        # depth=2: first unpack schedules [5, 4, 3]; after background decode completes, 4 and 3 hit.
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            prefetch_depth=2,
+            max_workers=2,
+            bypass_unstarted_encode=False,
+            _backend=_FakeCudaBackend(),
+            _codec=codec,
+        ) as offloader:
+            packed = [offloader._pack(t) for t in tensors]
+            offloader._pool.wait_idle()
+            first = offloader._unpack(packed[5])
+            self.assertTrue(torch.equal(first.view(torch.uint16), tensors[5].view(torch.uint16)))
+            offloader._pool.wait_idle()
+            for idx in range(4, -1, -1):
+                got = offloader._unpack(packed[idx])
+                self.assertTrue(torch.equal(got.view(torch.uint16), tensors[idx].view(torch.uint16)))
+                offloader._pool.wait_idle()
+            self.assertGreater(offloader.stats.prefetch_hits, 0)
+            self.assertGreater(offloader.stats.prefetch_hit_rate, 0.5)
+
+        # depth=0: every unpack is on-demand, zero prefetch hits.
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            prefetch_depth=0,
+            max_workers=2,
+            bypass_unstarted_encode=False,
+            _backend=_FakeCudaBackend(),
+            _codec=codec,
+        ) as no_prefetch:
+            packed = [no_prefetch._pack(t) for t in tensors]
+            for idx in range(5, -1, -1):
+                no_prefetch._unpack(packed[idx])
+            self.assertEqual(no_prefetch.stats.prefetch_hits, 0)
+            self.assertEqual(no_prefetch.stats.prefetch_waits, 6)
+
+    def test_out_of_order_unpack_waits_and_returns_exact_tensors(self) -> None:
+        torch, codec = self._require_torch_and_codec()
+        model = torch.nn.Module()
+        tensors = [torch.randn(512, dtype=torch.bfloat16) for _ in range(4)]
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            prefetch_depth=1,
+            max_workers=2,
+            bypass_unstarted_encode=False,
+            _backend=_FakeCudaBackend(),
+            _codec=codec,
+        ) as offloader:
+            packed = [offloader._pack(t) for t in tensors]
+            order = [0, 3, 1, 2]
+            for idx in order:
+                got = offloader._unpack(packed[idx])
+                self.assertTrue(torch.equal(got.view(torch.uint16), tensors[idx].view(torch.uint16)))
+
+    def test_unsupported_dtype_small_tensor_and_incompressible_fallback(self) -> None:
+        torch, codec = self._require_torch_and_codec()
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        model = torch.nn.Module()
+        fp32_t = torch.randn(512, dtype=torch.float32)
+        small_bf16 = torch.randn(16, dtype=torch.bfloat16)
+        noise_u16 = generate_synthetic_bf16_tensor("incompressible_noise", 4096, seed=99)
+        noise_bf16 = torch.frombuffer(bytearray(noise_u16.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16)
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            min_elements=256,
+            prefetch_depth=2,
+            bypass_unstarted_encode=False,
+            _backend=_FakeCudaBackend(),
+            _codec=codec,
+        ) as offloader:
+            inputs = [fp32_t, small_bf16, noise_bf16]
+            packed = [offloader._pack(t) for t in inputs]
+            offloader._pool.wait_idle()
+            for orig, pkg in reversed(list(zip(inputs, packed))):
+                got = offloader._unpack(pkg)
+                self.assertEqual(got.dtype, orig.dtype)
+                if orig.dtype == torch.bfloat16:
+                    self.assertTrue(torch.equal(got.view(torch.uint16), orig.view(torch.uint16)))
+                else:
+                    self.assertTrue(torch.equal(got, orig))
+
+            self.assertEqual(offloader.stats.raw_tensors, 2)
+            self.assertEqual(offloader.stats.adacode_tensors, 1)
+            self.assertEqual(offloader.stats.raw_fallback_tensors, 1)
+
+    def test_record_stream_and_deferred_h2d_staging_release(self) -> None:
+        torch, _ = self._require_torch_and_codec()
+        model = torch.nn.Module()
+        backend = _FakeCudaBackend(allow_h2d_complete=False)
+        t = torch.randn(512, dtype=torch.bfloat16)
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_raw",
+            prefetch_depth=1,
+            _backend=backend,
+        ) as offloader:
+            packed = offloader._pack(t)
+            restored = offloader._unpack(packed)
+            self.assertTrue(torch.equal(restored.view(torch.uint16), t.view(torch.uint16)))
+            # H2D event has not completed yet -> staging buffer must stay alive in _live_pinned.
+            self.assertGreater(offloader._live_pinned, 0)
+            stream_names = [name for _, name in backend.record_stream_calls]
+            self.assertTrue(any(name.startswith("stream-") for name in stream_names))
+            self.assertIn("compute", stream_names)
+
+            backend.complete_all_events()
+            offloader._reap_completed_h2d(wait=False)
+            self.assertEqual(offloader._live_pinned, 0)
+
+    def test_worker_encode_and_decode_errors_propagate_and_exit_cleans_up(self) -> None:
+        torch, _ = self._require_torch_and_codec()
+        model = torch.nn.Module()
+        t = torch.randn(512, dtype=torch.bfloat16)
+
+        class FailEncodeCodec:
+            def encode(self, values: Any) -> Any:
+                del values
+                raise RuntimeError("boom encode")
+
+        with self.assertRaisesRegex(RuntimeError, "boom encode"):
+            with AsyncCudaAdaCodeOffload(
+                model,
+                mode="async_adacode",
+                bypass_unstarted_encode=False,
+                _backend=_FakeCudaBackend(),
+                _codec=FailEncodeCodec(),
+            ) as offloader:
+                pkg = offloader._pack(t)
+                offloader._unpack(pkg)
+
+        self.assertEqual(offloader._live_pinned, 0)
+        self.assertEqual(offloader._live_compressed, 0)
+
+        class FailDecodeCodec:
+            def encode(self, values: Any) -> Any:
+                from act_cpu_offload.codecs.base import EncodedBlock
+
+                del values
+                return EncodedBlock(codec_name="mock", payload=b"\x00" * 32, raw_bytes=1024, num_elements=512)
+
+            def decode(self, block: Any) -> Any:
+                del block
+                raise ValueError("boom decode")
+
+        with self.assertRaisesRegex(ValueError, "boom decode"):
+            with AsyncCudaAdaCodeOffload(
+                model,
+                mode="async_adacode",
+                bypass_unstarted_encode=False,
+                _backend=_FakeCudaBackend(),
+                _codec=FailDecodeCodec(),
+            ) as offloader:
+                pkg = offloader._pack(t)
+                offloader._unpack(pkg)
+
+        self.assertEqual(offloader._live_pinned, 0)
+        self.assertEqual(offloader._live_compressed, 0)
+
+    def test_multi_step_reset_measurements_and_live_guard(self) -> None:
+        torch, codec = self._require_torch_and_codec()
+        model = torch.nn.Module()
+        t = torch.randn(512, dtype=torch.bfloat16)
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            prefetch_depth=1,
+            bypass_unstarted_encode=False,
+            _backend=_FakeCudaBackend(),
+            _codec=codec,
+        ) as offloader:
+            pkg = offloader._pack(t)
+            with self.assertRaises(RuntimeError):
+                offloader.reset_measurements()
+            offloader._unpack(pkg)
+            offloader.reset_measurements()
+            self.assertEqual(offloader.stats.packed_tensors, 0)
+            self.assertEqual(offloader.stats.prefetch_requests, 0)
+
+    def test_deadlock_freedom_and_bypass_under_rapid_pack_and_reverse_unpack(self) -> None:
+        torch, codec = self._require_torch_and_codec()
+        model = torch.nn.Module()
+        tensors = [torch.randn(512, dtype=torch.bfloat16) for _ in range(24)]
+
+        for workers in (1, 2):
+            for bypass in (True, False):
+                with AsyncCudaAdaCodeOffload(
+                    model,
+                    mode="async_adacode",
+                    prefetch_depth=2,
+                    max_workers=workers,
+                    bypass_unstarted_encode=bypass,
+                    _backend=_FakeCudaBackend(),
+                    _codec=codec,
+                ) as offloader:
+                    packed = [offloader._pack(t) for t in tensors]
+                    for orig, pkg in reversed(list(zip(tensors, packed))):
+                        got = offloader._unpack(pkg)
+                        self.assertTrue(torch.equal(got.view(torch.uint16), orig.view(torch.uint16)))
+                self.assertEqual(offloader._live_pinned, 0)
+                self.assertEqual(offloader._live_compressed, 0)
+
+
+class TestAsyncCudaOffload(unittest.TestCase):
+    def test_async_raw_and_adacode_match_resident_and_sync_losses(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is not available")
+
+        device = torch.device("cuda")
+
+        class DeepNet(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    [torch.nn.Linear(64, 64, bias=False) for _ in range(4)]
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for layer in self.layers:
+                    x = torch.nn.functional.silu(layer(x))
+                return x.float().sum()
+
+        def run_mode(mode: str) -> tuple[float, Any]:
+            torch.manual_seed(2026)
+            model = DeepNet().to(device=device, dtype=torch.bfloat16)
+            opt = torch.optim.SGD(model.parameters(), lr=1e-3)
+            x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+            if mode in ("resident", "raw", "adacode"):
+                ctx = CudaAdaCodeOffload(model, mode=mode, min_elements=1, pin_memory=True)
+            else:
+                ctx = AsyncCudaAdaCodeOffload(
+                    model,
+                    mode=mode,
+                    min_elements=1,
+                    pin_memory=True,
+                    prefetch_depth=2,
+                    bypass_unstarted_encode=False,
+                )
+            with ctx as hook:
+                opt.zero_grad(set_to_none=True)
+                loss = model(x)
+                loss.backward()
+                opt.step()
+                torch.cuda.synchronize(device)
+                value = float(loss.detach().float().cpu())
+                stats = hook.stats
+            return value, stats
+
+        res_loss, _ = run_mode("resident")
+        raw_loss, _ = run_mode("raw")
+        araw_loss, araw_stats = run_mode("async_raw")
+        aada_loss, aada_stats = run_mode("async_adacode")
+
+        self.assertEqual(res_loss, raw_loss)
+        self.assertEqual(raw_loss, araw_loss)
+        self.assertEqual(raw_loss, aada_loss)
+        self.assertEqual(araw_stats.packed_tensors, araw_stats.unpacked_tensors)
+        self.assertEqual(aada_stats.packed_tensors, aada_stats.unpacked_tensors)
+        self.assertEqual(araw_stats.cpu_to_gpu_bytes, araw_stats.gpu_to_cpu_bytes)
+        self.assertEqual(aada_stats.cpu_to_gpu_bytes, aada_stats.gpu_to_cpu_bytes)
+        self.assertGreater(aada_stats.header_bytes, 0)
+        self.assertGreater(aada_stats.prefetch_requests, 0)
+        self.assertIsInstance(aada_stats, AsyncOffloadStats)
 
 
 if __name__ == "__main__":

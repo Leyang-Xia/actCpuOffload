@@ -1,5 +1,6 @@
 """Runtime activation offload integrations."""
 
+from .async_cuda_adacode import ASYNC_MODES, AsyncCudaAdaCodeOffload, AsyncOffloadStats
 from .async_pipeline import (
     PRIORITY_DEMAND_DECODE,
     PRIORITY_ENCODE,
@@ -13,7 +14,10 @@ from .async_pipeline import (
 from .cuda_adacode import CudaAdaCodeOffload, OffloadStats
 
 __all__ = [
+    "ASYNC_MODES",
+    "AsyncCudaAdaCodeOffload",
     "AsyncHandle",
+    "AsyncOffloadStats",
     "AsyncPipelineConfig",
     "AsyncTelemetry",
     "CudaAdaCodeOffload",
