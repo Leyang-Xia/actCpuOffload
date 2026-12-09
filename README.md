@@ -33,7 +33,7 @@ PYTHONPATH=src python3 scripts/run_cuda_adacode_offload.py \
 JSON 和 HTML 把四类数分开：GPU `max_memory_allocated`、未压缩 D2H/H2D 流量、ADAC header、主机驻留峰值（锁页与压缩块），并在异步模式下额外统计预取命中率、`deadline_wait_s`、排队等待与编码旁路数量。
 
 - 同步三模式本地 RTX 5070 Ti 归档页面：[docs/cuda_adacode_offload.html](docs/cuda_adacode_offload.html)
-- 异步五模式 Colab Tesla T4 实测报告：[docs/async_adacode_experiment_report.md](docs/async_adacode_experiment_report.md)（交互页面：[docs/async_adacode_colab_t4.html](docs/async_adacode_colab_t4.html)，Colab 复现指南：[docs/async_adacode_colab.md](docs/async_adacode_colab.md)，Notebook：[notebooks/async_adacode_colab_t4.ipynb](notebooks/async_adacode_colab_t4.ipynb)）
+- 异步五模式与大激活实测报告（Colab T4 & 9800X3D + RTX 5070 Ti）：[docs/async_adacode_experiment_report.md](docs/async_adacode_experiment_report.md)（T4 页面：[docs/async_adacode_colab_t4.html](docs/async_adacode_colab_t4.html)，5070 Ti S0 页面：[docs/async_adacode_5070ti_s0.html](docs/async_adacode_5070ti_s0.html)，5070 Ti S2 大激活页面：[docs/async_adacode_5070ti_s2.html](docs/async_adacode_5070ti_s2.html)，Colab 复现指南：[docs/async_adacode_colab.md](docs/async_adacode_colab.md)，Notebook：[notebooks/async_adacode_colab_t4.ipynb](notebooks/async_adacode_colab_t4.ipynb)）
 
 ---
 
