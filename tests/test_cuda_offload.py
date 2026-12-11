@@ -814,5 +814,351 @@ class TestCudaBenchmarkSchema(unittest.TestCase):
         self.assertTrue(all(p.grad is not None for p in model.parameters()))
 
 
+class TestNativeHostStorePython(unittest.TestCase):
+    def test_sync_async_promote_cancel_empty_and_incompressible(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.codecs.native_runtime import NativeHostStore
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        try:
+            store = NativeHostStore(num_workers=2, selector="contiguous_opt")
+        except OSError:
+            self.skipTest("C++ AdaCode runtime is not built")
+
+        try:
+            vec = generate_synthetic_bf16_tensor("qkv_proj", 8192, seed=42)
+            src = torch.frombuffer(bytearray(vec.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16)
+            dst = torch.empty_like(src)
+
+            enc = store.encode_sync(101, src.data_ptr(), src.numel())
+            self.assertEqual(enc.status, store.STATUS_COMPLETED)
+            self.assertGreater(enc.slot_id, 0)
+            self.assertLess(enc.stored_bytes, enc.raw_bytes)
+            dec = store.decode_sync(enc.slot_id, dst.data_ptr(), dst.numel(), free_slot=True)
+            self.assertEqual(dec.status, store.STATUS_COMPLETED)
+            self.assertTrue(torch.equal(dst.view(torch.uint16), src.view(torch.uint16)))
+
+            dst2 = torch.empty_like(src)
+            ejid = store.submit_encode(102, src.data_ptr(), src.numel(), score=1.0)
+            eres = store.wait_encode(ejid)
+            self.assertEqual(eres.status, store.STATUS_COMPLETED)
+            djid = store.submit_decode(eres.slot_id, dst2.data_ptr(), dst2.numel(), priority_tier=1, free_slot_on_done=True)
+            store.promote_job(djid, new_tier=0, deadline_ms=0.0)
+            dres = store.wait_decode(djid)
+            self.assertEqual(dres.status, store.STATUS_COMPLETED)
+            self.assertTrue(torch.equal(dst2.view(torch.uint16), src.view(torch.uint16)))
+
+            # Empty tensor roundtrip
+            empty_src = torch.empty(0, dtype=torch.bfloat16)
+            empty_dst = torch.empty(0, dtype=torch.bfloat16)
+            e_empty = store.encode_sync(103, 0, 0)
+            self.assertEqual(e_empty.status, store.STATUS_COMPLETED)
+            d_empty = store.decode_sync(e_empty.slot_id, 0, 0, free_slot=True)
+            self.assertEqual(d_empty.status, store.STATUS_COMPLETED)
+            self.assertEqual(empty_dst.numel(), empty_src.numel())
+
+            # Incompressible noise fallback
+            noise = generate_synthetic_bf16_tensor("incompressible_noise", 4096, seed=77)
+            nsrc = torch.frombuffer(bytearray(noise.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16)
+            ndst = torch.empty_like(nsrc)
+            enoise = store.encode_sync(104, nsrc.data_ptr(), nsrc.numel())
+            self.assertTrue(enoise.raw_fallback)
+            store.decode_sync(enoise.slot_id, ndst.data_ptr(), ndst.numel(), free_slot=True)
+            self.assertTrue(torch.equal(ndst.view(torch.uint16), nsrc.view(torch.uint16)))
+
+            # Cancellation on queued encode jobs on single-worker store
+            s1 = NativeHostStore(num_workers=1)
+            try:
+                big = torch.frombuffer(
+                    bytearray(generate_synthetic_bf16_tensor("mlp_up", 65536, seed=9).tobytes()),
+                    dtype=torch.uint16,
+                ).clone().view(torch.bfloat16)
+                jids = [s1.submit_encode(200 + i, big.data_ptr(), big.numel(), score=float(i)) for i in range(12)]
+                cancelled_any = any(s1.cancel_job(j) for j in reversed(jids))
+                self.assertTrue(cancelled_any or s1.stats()["encode_jobs"] == 12)
+                s1.wait_idle()
+            finally:
+                s1.close()
+
+            st = store.stats()
+            self.assertGreater(st["arena_peak_payload_bytes"], 0)
+            self.assertGreaterEqual(st["arena_free_count"], 3)
+        finally:
+            store.close()
+
+
+class TestPinnedStagingPool(unittest.TestCase):
+    def test_bucket_reuse_raw_quota_and_blocking_backpressure(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.offload.pinned_staging import PinnedStagingPool
+
+        backend = _FakeCudaBackend()
+        pool = PinnedStagingPool(backend, pin_memory=False, budget_bytes=16384, raw_quota_bytes=8192)
+
+        h1 = pool.acquire((64, 32), torch.bfloat16, 4096)
+        pool.release(h1)
+        h2 = pool.acquire((64, 32), torch.bfloat16, 4096)
+        self.assertGreaterEqual(pool.stats()["hits"], 1)
+        pool.release(h2)
+
+        self.assertTrue(pool.can_acquire_raw_quota(8192))
+        r1 = pool.acquire((64, 64), torch.bfloat16, 8192, is_raw_quota=True)
+        self.assertFalse(pool.can_acquire_raw_quota(4096))
+        pool.release(r1)
+        self.assertTrue(pool.can_acquire_raw_quota(4096))
+
+        held = [pool.acquire((64, 64), torch.bfloat16, 8192) for _ in range(2)]
+        reaped = {"done": False}
+
+        def on_wait() -> None:
+            if not reaped["done"] and held:
+                reaped["done"] = True
+                pool.release(held.pop(0))
+
+        h3 = pool.acquire((64, 32), torch.bfloat16, 4096, wait_if_full=True, timeout_s=1.0, on_wait=on_wait)
+        self.assertTrue(reaped["done"])
+        self.assertGreaterEqual(pool.stats()["backpressure_waits"], 1)
+        pool.release(h3)
+        for h in held:
+            pool.release(h)
+        self.assertEqual(pool.stats()["live_bytes"], 0)
+        pool.clear()
+
+
+class TestAsyncPhase0Features(unittest.TestCase):
+    def _require_runtime(self) -> Any:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.codecs.native_runtime import NativeHostStore
+
+        try:
+            s = NativeHostStore(num_workers=1)
+            s.close()
+        except OSError:
+            self.skipTest("C++ AdaCode runtime is not built")
+        return torch
+
+    def test_storage_weakref_dedup_distinct_slices_and_drop_safety(self) -> None:
+        torch = self._require_runtime()
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        vec = generate_synthetic_bf16_tensor("rmsnorm", 4096, seed=11)
+        t = torch.frombuffer(bytearray(vec.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16).reshape(64, 64)
+        model = torch.nn.Module()
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            prefetch_depth=2,
+            bypass_unstarted_encode=False,
+            dedup_storage=True,
+            _backend=_FakeCudaBackend(),
+        ) as offloader:
+            p1 = offloader._pack(t)
+            p2 = offloader._pack(t)
+            p3 = offloader._pack(t)
+            self.assertEqual(p1, p2)
+            self.assertEqual(p2, p3)
+            self.assertEqual(offloader.stats.packed_tensors, 3)
+            self.assertEqual(offloader.stats.dedup_hits, 2)
+            self.assertEqual(offloader.stats.dedup_saved_bytes, 2 * t.numel() * 2)
+            self.assertEqual(offloader.stats.gpu_to_cpu_bytes, t.numel() * 2)
+
+            offloader._pool.wait_idle()
+            r1 = offloader._unpack(p3)
+            r2 = offloader._unpack(p2)
+            r3 = offloader._unpack(p1)
+            for r in (r1, r2, r3):
+                self.assertTrue(torch.equal(r.view(torch.uint16), t.view(torch.uint16)))
+            offloader.end_step()
+            self.assertEqual(offloader.stats.unpacked_tensors, 3)
+            self.assertEqual(offloader.stats.cpu_to_gpu_bytes, t.numel() * 2)
+            self.assertEqual(len(offloader._records), 0)
+
+            # Distinct non-overlapping views on shared storage must NOT dedup falsely.
+            base = torch.arange(4096, dtype=torch.int16).view(torch.bfloat16)
+            v1 = base[:2048]
+            v2 = base[2048:]
+            pv1 = offloader._pack(v1)
+            pv2 = offloader._pack(v2)
+            self.assertNotEqual(pv1, pv2)
+            self.assertEqual(offloader.stats.dedup_hits, 2)
+            self.assertTrue(torch.equal(offloader._unpack(pv2).view(torch.uint16), v2.view(torch.uint16)))
+            self.assertTrue(torch.equal(offloader._unpack(pv1).view(torch.uint16), v1.view(torch.uint16)))
+
+            # Dropped storage expiry check prevents false hit even if data_ptr matches.
+            ephemeral = torch.randn(1024, dtype=torch.bfloat16)
+            old_ptr = int(ephemeral.untyped_storage().data_ptr())
+            pe = offloader._pack(ephemeral)
+            rec = offloader._records[pe[1]]
+            del ephemeral
+            self.assertTrue(rec.storage_ref is None or rec.storage_ref.expired())
+            candidate = torch.randn(1024, dtype=torch.bfloat16)
+            # Even if candidate happened to land on old_ptr, storage_ref.expired() blocks dedup.
+            _ = old_ptr
+            pc = offloader._pack(candidate)
+            self.assertNotEqual(pc, pe)
+            offloader._unpack(pc)
+            offloader._unpack(pe)
+            offloader.end_step()
+
+        self.assertEqual(offloader._live_pinned, 0)
+        self.assertEqual(offloader._live_compressed, 0)
+
+    def test_native_store_2stage_prefetch_h2d_overlap_and_bounded_budget(self) -> None:
+        torch = self._require_runtime()
+        from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+        model = torch.nn.Module()
+        tensors = [
+            torch.frombuffer(
+                bytearray(generate_synthetic_bf16_tensor("qkv_proj", 4096, seed=120 + idx).tobytes()),
+                dtype=torch.uint16,
+            ).clone().view(torch.bfloat16)
+            for idx in range(6)
+        ]
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_adacode",
+            prefetch_depth=2,
+            max_workers=2,
+            bypass_unstarted_encode=False,
+            staging_budget_bytes=128 * 1024,
+            _backend=_FakeCudaBackend(),
+        ) as offloader:
+            packed = [offloader._pack(t) for t in tensors]
+            offloader._pool.wait_idle()
+            first = offloader._unpack(packed[5])
+            self.assertTrue(torch.equal(first.view(torch.uint16), tensors[5].view(torch.uint16)))
+            offloader._pool.wait_idle()
+            for idx in range(4, -1, -1):
+                got = offloader._unpack(packed[idx])
+                self.assertTrue(torch.equal(got.view(torch.uint16), tensors[idx].view(torch.uint16)))
+                offloader._pool.wait_idle()
+            offloader.end_step()
+            self.assertGreater(offloader.stats.prefetch_hits, 0)
+            self.assertGreater(offloader.stats.h2d_overlap_hits, 0)
+            self.assertGreater(offloader.stats.arena_peak_payload_bytes, 0)
+            self.assertGreater(offloader.stats.staging_pool_hits, 0)
+            self.assertEqual(len(offloader._records), 0)
+
+        self.assertEqual(offloader._live_pinned, 0)
+        self.assertEqual(offloader._live_compressed, 0)
+
+
+class TestChunkCodecSession1F1B(unittest.TestCase):
+    def test_1f1b_non_lifo_autograd_loss_and_3way_admission(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.codecs.native_runtime import NativeHostStore
+        from act_cpu_offload.offload.chunk_session import (
+            DeadlineAdmitController,
+            WarmupCalibrationTable,
+        )
+        from act_cpu_offload.offload.pinned_staging import PinnedStagingPool
+        from scripts.run_1f1b_offload_bench import _CpuSimulatedCudaBackend, run_1f1b_mode
+
+        try:
+            s = NativeHostStore(num_workers=1)
+            s.close()
+        except OSError:
+            self.skipTest("C++ AdaCode runtime is not built")
+
+        # 1) Verify WarmupCalibrationTable + DeadlineAdmitController 3-way admission
+        cal = WarmupCalibrationTable(min_compression_ratio=1.2, deadline_safety_factor=0.8)
+        key_good = (0, 0, -1, 0, "stage0")
+        cal.record_observation(
+            key_good,
+            raw_bytes=16384,
+            stored_bytes=6000,
+            encode_s=0.0005,
+            decode_s=0.001,
+            h2d_s=0.0005,
+        )
+        self.assertEqual(cal.policy_for(key_good, raw_bytes=16384, slack_s=0.01), "compress")
+        self.assertEqual(cal.policy_for(key_good, raw_bytes=16384, slack_s=0.001), "raw_pinned")
+
+        backend = _CpuSimulatedCudaBackend()
+        pool = PinnedStagingPool(backend, pin_memory=False, budget_bytes=65536, raw_quota_bytes=16384)
+        ctrl = DeadlineAdmitController()
+        self.assertEqual(
+            ctrl.decide(
+                key_good, 16384, mode="adacode_deadline", slack_s=0.01, calibration=cal, staging_pool=pool
+            ),
+            "compress",
+        )
+        self.assertEqual(
+            ctrl.decide(
+                key_good, 16384, mode="adacode_deadline", slack_s=0.001, calibration=cal, staging_pool=pool
+            ),
+            "raw_pinned",
+        )
+        held_raw = pool.acquire((64, 64), torch.bfloat16, 8192, is_raw_quota=True)
+        self.assertEqual(
+            ctrl.decide(
+                key_good, 16384, mode="adacode_deadline", slack_s=0.001, calibration=cal, staging_pool=pool
+            ),
+            "backpressure_compress",
+        )
+        pool.release(held_raw)
+        pool.clear()
+
+        # 2) Verify full P=3, M=6 1F1B schedule bit-exact loss parity across all 4 modes
+        import argparse
+
+        args = argparse.Namespace(
+            stages=3,
+            microbatches=6,
+            layers_per_stage=1,
+            batch_size=2,
+            seq_len=16,
+            hidden_size=64,
+            vocab_size=128,
+            learning_rate=1e-3,
+            warmup=1,
+            steps=1,
+            seed=2026,
+            selector="contiguous_opt",
+            min_elements=256,
+            codec_threads=2,
+            staging_budget_mib=16.0,
+            raw_quota_mib=4.0,
+            slack_ms=2.0,
+            no_pin_memory=True,
+            event_timing=False,
+            no_nt_stores=False,
+        )
+        outs = {
+            mode: run_1f1b_mode(
+                args,
+                mode,
+                device=torch.device("cpu"),
+                use_cuda=False,
+                emulate_bf16_linear=True,
+            )
+            for mode in ("resident", "raw", "adacode_strict", "adacode_deadline")
+        }
+        res_loss = outs["resident"]["loss"]
+        for mode in ("raw", "adacode_strict", "adacode_deadline"):
+            self.assertEqual(outs[mode]["loss"], res_loss, f"loss mismatch in {mode}")
+            st = outs[mode]["stats"]
+            self.assertEqual(st["packed_tensors"], st["unpacked_tensors"])
+            self.assertGreater(st["peak_host_bytes"], 0)
+        self.assertGreater(outs["adacode_strict"]["stats"]["adacode_tensors"], 0)
+        self.assertGreater(outs["adacode_strict"]["compression_ratio"], 1.0)
+        self.assertTrue(outs["adacode_deadline"]["stats"]["calibration_finalized"])
+
+
 if __name__ == "__main__":
     unittest.main()

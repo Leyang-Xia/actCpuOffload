@@ -288,6 +288,10 @@ def run_case(
     codec_threads = int(getattr(args, "codec_threads", 0))
     max_workers = int(getattr(args, "max_workers", 2))
     bypass_unstarted_encode = not bool(getattr(args, "no_encode_bypass", False))
+    dedup_storage = not bool(getattr(args, "no_dedup", False))
+    staging_budget_bytes = int(max(0.0, float(getattr(args, "staging_budget_mib", 0.0))) * 1024 * 1024)
+    enable_event_timing = bool(getattr(args, "event_timing", False))
+    use_nt_stores = not bool(getattr(args, "no_nt_stores", False))
 
     if is_async:
         hook_ctx: Any = AsyncCudaAdaCodeOffload(
@@ -300,6 +304,10 @@ def run_case(
             codec_threads=codec_threads,
             max_workers=max_workers,
             bypass_unstarted_encode=bypass_unstarted_encode,
+            dedup_storage=dedup_storage,
+            staging_budget_bytes=staging_budget_bytes,
+            enable_event_timing=enable_event_timing,
+            use_nt_stores=use_nt_stores,
         )
     else:
         hook_ctx = CudaAdaCodeOffload(
@@ -308,6 +316,9 @@ def run_case(
             selector=args.selector,
             min_elements=args.min_elements,
             pin_memory=not args.no_pin_memory,
+            staging_budget_bytes=staging_budget_bytes,
+            use_nt_stores=use_nt_stores,
+            codec_threads=codec_threads,
         )
 
     with hook_ctx as offloader:
@@ -320,6 +331,8 @@ def run_case(
             loss.backward()
             optimizer.step()
             torch.cuda.synchronize(device)
+            if is_async:
+                offloader.end_step()
             elapsed = time.perf_counter() - start
             if step >= args.warmup:
                 losses.append(float(loss.detach().float().cpu()))
@@ -572,6 +585,10 @@ def main() -> int:
     parser.add_argument("--codec-threads", type=int, default=0)
     parser.add_argument("--max-workers", type=int, default=2)
     parser.add_argument("--no-encode-bypass", action="store_true")
+    parser.add_argument("--no-dedup", action="store_true")
+    parser.add_argument("--staging-budget-mib", type=float, default=0.0)
+    parser.add_argument("--event-timing", action="store_true")
+    parser.add_argument("--no-nt-stores", action="store_true")
     parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")
     parser.add_argument("--no-pin-memory", action="store_true")
     parser.add_argument("--skip-operators", action="store_true")

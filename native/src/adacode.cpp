@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -92,42 +93,31 @@ inline uint32_t read_u32_le(const uint8_t* src) {
 #endif
 }
 
-struct RawScratch {
-    std::unique_ptr<uint8_t[]> ptr;
-    size_t cap = 0;
-
-    uint8_t* ensure(size_t need) {
-        if (need > cap) {
-            size_t next_cap = std::max(need, cap ? cap * 2 : size_t{4096});
-            ptr.reset(new uint8_t[next_cap]);
-            cap = next_cap;
-        }
-        return ptr.get();
-    }
-};
-
-RawScratch& tls_scratch() {
-    thread_local RawScratch s;
-    return s;
-}
-
-class WorkerPool {
+class ParallelExecutor {
    public:
-    explicit WorkerPool(size_t max_threads)
-        : slots_(std::make_unique<WorkerSlot[]>(max_threads)) {
+    struct Job {
+        std::function<void(size_t item_idx)> fn;
+        size_t total_items = 0;
+        size_t max_helpers = 0;
+        std::atomic<size_t> next_item{0};
+        std::atomic<size_t> in_flight{0};
+        std::mutex done_mtx;
+        std::condition_variable done_cv;
+    };
+
+    explicit ParallelExecutor(size_t max_threads) {
         threads_.reserve(max_threads);
         for (size_t i = 0; i < max_threads; ++i) {
-            threads_.emplace_back([this, i]() { worker_loop(i); });
+            threads_.emplace_back([this]() { worker_loop(); });
         }
     }
 
-    ~WorkerPool() {
+    ~ParallelExecutor() {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             stop_ = true;
-            ++epoch_;
         }
-        cv_work_.notify_all();
+        cv_.notify_all();
         for (auto& th : threads_) {
             if (th.joinable()) {
                 th.join();
@@ -137,86 +127,106 @@ class WorkerPool {
 
     size_t max_workers() const { return threads_.size() + 1; }
 
-    std::unique_lock<std::recursive_mutex> acquire_session() {
-        return std::unique_lock<std::recursive_mutex>(call_mtx_);
-    }
-
     template <typename Fn>
-    void run(size_t requested_workers, Fn&& fn) {
-        std::lock_guard<std::recursive_mutex> call_lk(call_mtx_);
+    void run_items(size_t requested_workers, size_t num_items, Fn&& fn) {
+        if (num_items == 0) {
+            return;
+        }
         const size_t workers = std::min(requested_workers, threads_.size() + 1);
-        std::function<void(size_t, RawScratch&)> wrapped(std::forward<Fn>(fn));
-        const size_t active = workers - 1;
-        remaining_.store(active, std::memory_order_release);
+        if (num_items == 1 || workers <= 1 || threads_.empty()) {
+            for (size_t i = 0; i < num_items; ++i) {
+                fn(i);
+            }
+            return;
+        }
+
+        Job job;
+        job.fn = std::forward<Fn>(fn);
+        job.total_items = num_items;
+        job.max_helpers = workers - 1;
+
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            active_workers_ = active;
-            fn_ = &wrapped;
-            ++epoch_;
+            jobs_.push_back(&job);
         }
-        cv_work_.notify_all();
+        cv_.notify_all();
 
-        wrapped(0, caller_scratch_);
-
-        if (remaining_.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> dlk(done_mtx_);
-            cv_done_.wait(dlk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
+        for (;;) {
+            const size_t idx = job.next_item.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= num_items) {
+                break;
+            }
+            job.fn(idx);
         }
+
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            active_workers_ = 0;
-            fn_ = nullptr;
+            auto it = std::find(jobs_.begin(), jobs_.end(), &job);
+            if (it != jobs_.end()) {
+                jobs_.erase(it);
+            }
         }
+        std::unique_lock<std::mutex> dlk(job.done_mtx);
+        job.done_cv.wait(dlk, [&]() {
+            return job.in_flight.load(std::memory_order_acquire) == 0;
+        });
     }
 
    private:
-    struct alignas(64) WorkerSlot {
-        RawScratch scratch;
-    };
-
-    void worker_loop(size_t slot_idx) {
-        uint64_t seen_epoch = 0;
-        const size_t tid = slot_idx + 1;
+    void worker_loop() {
         for (;;) {
-            bool participate = false;
-            const std::function<void(size_t, RawScratch&)>* local_fn = nullptr;
+            Job* job = nullptr;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_work_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                cv_.wait(lk, [&]() {
+                    if (stop_) {
+                        return true;
+                    }
+                    for (Job* j : jobs_) {
+                        if (j->next_item.load(std::memory_order_relaxed) < j->total_items &&
+                            j->in_flight.load(std::memory_order_relaxed) < j->max_helpers) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
                 if (stop_) {
                     return;
                 }
-                seen_epoch = epoch_;
-                participate = (tid <= active_workers_) && (fn_ != nullptr);
-                local_fn = fn_;
+                for (Job* j : jobs_) {
+                    if (j->next_item.load(std::memory_order_relaxed) < j->total_items &&
+                        j->in_flight.load(std::memory_order_relaxed) < j->max_helpers) {
+                        job = j;
+                        job->in_flight.fetch_add(1, std::memory_order_acq_rel);
+                        break;
+                    }
+                }
             }
-            if (participate) {
-                (*local_fn)(tid, slots_[slot_idx].scratch);
-                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> dlk(done_mtx_);
-                    cv_done_.notify_one();
+            if (job != nullptr) {
+                for (;;) {
+                    const size_t idx = job->next_item.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= job->total_items) {
+                        break;
+                    }
+                    job->fn(idx);
+                }
+                std::lock_guard<std::mutex> dlk(job->done_mtx);
+                if (job->in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    job->done_cv.notify_one();
                 }
             }
         }
     }
 
-    std::recursive_mutex call_mtx_;
     std::mutex mtx_;
-    std::condition_variable cv_work_;
-    std::mutex done_mtx_;
-    std::condition_variable cv_done_;
-    std::atomic<size_t> remaining_{0};
-    uint64_t epoch_ = 0;
-    size_t active_workers_ = 0;
+    std::condition_variable cv_;
+    std::vector<Job*> jobs_;
     bool stop_ = false;
-    const std::function<void(size_t, RawScratch&)>* fn_ = nullptr;
-    RawScratch caller_scratch_;
-    std::unique_ptr<WorkerSlot[]> slots_;
     std::vector<std::thread> threads_;
 };
 
-WorkerPool& get_worker_pool() {
-    static WorkerPool pool(std::max<size_t>(1, std::thread::hardware_concurrency()));
+ParallelExecutor& get_worker_pool() {
+    static ParallelExecutor pool(std::max<size_t>(1, std::thread::hardware_concurrency()));
     return pool;
 }
 
@@ -909,6 +919,7 @@ inline __m256i unpack_codes32_avx2(const uint8_t* exp_ptr) {
     }
 }
 
+template <bool NT = false>
 inline void reassemble_bf16_32_avx2(__m256i sm, __m256i exp, uint16_t* out_ptr) {
     const __m256i m7f = _mm256_set1_epi8(0x7F);
     const __m256i m80 = _mm256_set1_epi8(static_cast<char>(0x80));
@@ -916,8 +927,15 @@ inline void reassemble_bf16_32_avx2(__m256i sm, __m256i exp, uint16_t* out_ptr) 
     const __m256i hi_b = _mm256_or_si256(_mm256_and_si256(sm, m80), _mm256_and_si256(_mm256_srli_epi16(exp, 1), m7f));
     const __m256i u_lo = _mm256_unpacklo_epi8(lo_b, hi_b);
     const __m256i u_hi = _mm256_unpackhi_epi8(lo_b, hi_b);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr), _mm256_permute2x128_si256(u_lo, u_hi, 0x20));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr + 16), _mm256_permute2x128_si256(u_lo, u_hi, 0x31));
+    const __m256i r0 = _mm256_permute2x128_si256(u_lo, u_hi, 0x20);
+    const __m256i r1 = _mm256_permute2x128_si256(u_lo, u_hi, 0x31);
+    if constexpr (NT) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out_ptr), r0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out_ptr + 16), r1);
+    } else {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr), r0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_ptr + 16), r1);
+    }
 }
 #elif ACT_CODEC_USE_SSSE3
 inline void split_bf16_16_ssse3(const uint16_t* ptr, __m128i& sm, __m128i& exp) {
@@ -1016,7 +1034,7 @@ inline void reassemble_bf16_16_ssse3(__m128i sm, __m128i exp, uint16_t* out_ptr)
 }
 #endif
 
-template <int NBITS, bool ZERO_AWARE>
+template <int NBITS, bool ZERO_AWARE, bool NT_STORES = false>
 bool encode_block_range_impl(
     const uint16_t* data,
     size_t n,
@@ -1029,8 +1047,11 @@ bool encode_block_range_impl(
     uint8_t* exc_out_base,
     uint8_t* block_base_ptr,
     uint32_t* local_block_exc,
+    uint32_t exc_base_offset,
     size_t max_allowed_exc,
-    uint32_t& out_exc_count) {
+    uint32_t& out_exc_count,
+    std::atomic<size_t>* shared_exc_counter = nullptr,
+    const std::atomic<bool>* external_abort = nullptr) {
     constexpr uint32_t kWidth = ZERO_AWARE ? ((1u << NBITS) - 2u) : ((1u << NBITS) - 1u);
     const uint32_t eff_width_u32 = std::min<uint32_t>(kWidth, 256u - static_cast<uint32_t>(base_exp));
     const uint8_t eff_width = static_cast<uint8_t>(eff_width_u32);
@@ -1060,6 +1081,11 @@ bool encode_block_range_impl(
 #endif
 
     for (size_t b = b_start; b < b_end; ++b) {
+        if (external_abort != nullptr && external_abort->load(std::memory_order_relaxed)) {
+            out_exc_count = static_cast<uint32_t>(exc_ptr - exc_out_base);
+            return false;
+        }
+        const uint32_t prev_exc = static_cast<uint32_t>(exc_ptr - exc_out_base);
         const size_t elem_start = b * block_size;
         const size_t elem_end = std::min(n, elem_start + block_size);
         size_t i = elem_start;
@@ -1103,7 +1129,11 @@ bool encode_block_range_impl(
         for (; i + 32 <= elem_end; i += 32) {
             __m256i sm, exp_perm;
             split_bf16_32_avx2(data + i, sm, exp_perm);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sign_mass + i), sm);
+            if constexpr (NT_STORES) {
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(sign_mass + i), sm);
+            } else {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sign_mass + i), sm);
+            }
 
             const __m256i diff = _mm256_sub_epi8(exp_perm, v_base);
             const __m256i in_win = _mm256_cmpeq_epi8(_mm256_subs_epu8(diff, v_eff_m1), v_zero);
@@ -1219,19 +1249,100 @@ bool encode_block_range_impl(
 
         const uint32_t exc_so_far = static_cast<uint32_t>(exc_ptr - exc_out_base);
         if (block_base_ptr != nullptr) {
-            write_u32_le(block_base_ptr + b * 4, exc_so_far);
+            write_u32_le(block_base_ptr + b * 4, exc_base_offset + exc_so_far);
         }
         if (local_block_exc != nullptr) {
             local_block_exc[b - b_start] = exc_so_far;
         }
-        if (exc_so_far > max_allowed_exc) {
+        if (shared_exc_counter != nullptr) {
+            if (max_allowed_exc != std::numeric_limits<size_t>::max()) {
+                const uint32_t blk_exc = exc_so_far - prev_exc;
+                if (shared_exc_counter->fetch_add(blk_exc, std::memory_order_relaxed) + blk_exc > max_allowed_exc) {
+                    out_exc_count = exc_so_far;
+                    return false;
+                }
+            }
+        } else if (exc_so_far > max_allowed_exc) {
             out_exc_count = exc_so_far;
             return false;
         }
     }
 
+#if ACT_CODEC_USE_AVX2
+    if constexpr (NT_STORES) {
+        _mm_sfence();
+    }
+#endif
     out_exc_count = static_cast<uint32_t>(exc_ptr - exc_out_base);
     return true;
+}
+
+template <bool NT_STORES>
+bool dispatch_encode_block_range_nt(
+    uint8_t nbits,
+    bool zero_aware,
+    const uint16_t* data,
+    size_t n,
+    size_t b_start,
+    size_t b_end,
+    size_t block_size,
+    uint8_t base_exp,
+    uint8_t* sign_mass,
+    uint8_t* exp_data,
+    uint8_t* exc_out_base,
+    uint8_t* block_base_ptr,
+    uint32_t* local_block_exc,
+    uint32_t exc_base_offset,
+    size_t max_allowed_exc,
+    uint32_t& out_exc_count,
+    std::atomic<size_t>* shared_exc_counter,
+    const std::atomic<bool>* external_abort) {
+    if (zero_aware) {
+        switch (nbits) {
+            case 2:
+                return encode_block_range_impl<2, true, NT_STORES>(
+                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                    exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                    max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+            case 3:
+                return encode_block_range_impl<3, true, NT_STORES>(
+                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                    exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                    max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+            case 4:
+                return encode_block_range_impl<4, true, NT_STORES>(
+                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                    exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                    max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+            default:
+                break;
+        }
+    }
+    switch (nbits) {
+        case 1:
+            return encode_block_range_impl<1, false, NT_STORES>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+        case 2:
+            return encode_block_range_impl<2, false, NT_STORES>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+        case 3:
+            return encode_block_range_impl<3, false, NT_STORES>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+        case 4:
+            return encode_block_range_impl<4, false, NT_STORES>(
+                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
+                exc_out_base, block_base_ptr, local_block_exc, exc_base_offset,
+                max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
+        default:
+            out_exc_count = 0;
+            return false;
+    }
 }
 
 bool dispatch_encode_block_range(
@@ -1248,50 +1359,33 @@ bool dispatch_encode_block_range(
     uint8_t* exc_out_base,
     uint8_t* block_base_ptr,
     uint32_t* local_block_exc,
+    uint32_t exc_base_offset,
     size_t max_allowed_exc,
-    uint32_t& out_exc_count) {
-    if (zero_aware) {
-        switch (nbits) {
-            case 2:
-                return encode_block_range_impl<2, true>(
-                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                    exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-            case 3:
-                return encode_block_range_impl<3, true>(
-                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                    exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-            case 4:
-                return encode_block_range_impl<4, true>(
-                    data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                    exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-            default:
-                break;
-        }
+    uint32_t& out_exc_count,
+    bool use_nt_stores,
+    std::atomic<size_t>* shared_exc_counter = nullptr,
+    const std::atomic<bool>* external_abort = nullptr) {
+#if ACT_CODEC_USE_AVX2
+    const bool can_nt = use_nt_stores &&
+                        (n >= (size_t{2} << 20)) &&
+                        ((reinterpret_cast<uintptr_t>(sign_mass) & 31u) == 0) &&
+                        ((block_size & 31u) == 0);
+    if (can_nt) {
+        return dispatch_encode_block_range_nt<true>(
+            nbits, zero_aware, data, n, b_start, b_end, block_size, base_exp,
+            sign_mass, exp_data, exc_out_base, block_base_ptr, local_block_exc,
+            exc_base_offset, max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
     }
-    switch (nbits) {
-        case 1:
-            return encode_block_range_impl<1, false>(
-                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-        case 2:
-            return encode_block_range_impl<2, false>(
-                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-        case 3:
-            return encode_block_range_impl<3, false>(
-                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-        case 4:
-            return encode_block_range_impl<4, false>(
-                data, n, b_start, b_end, block_size, base_exp, sign_mass, exp_data,
-                exc_out_base, block_base_ptr, local_block_exc, max_allowed_exc, out_exc_count);
-        default:
-            out_exc_count = 0;
-            return false;
-    }
+#else
+    (void)use_nt_stores;
+#endif
+    return dispatch_encode_block_range_nt<false>(
+        nbits, zero_aware, data, n, b_start, b_end, block_size, base_exp,
+        sign_mass, exp_data, exc_out_base, block_base_ptr, local_block_exc,
+        exc_base_offset, max_allowed_exc, out_exc_count, shared_exc_counter, external_abort);
 }
 
-template <int NBITS>
+template <int NBITS, bool NT_STORES = false>
 bool decode_block_range_impl(
     size_t b_start,
     size_t b_end,
@@ -1370,7 +1464,7 @@ bool decode_block_range_impl(
                 }
                 const __m256i exp = _mm256_shuffle_epi8(v_code_lut, codes);
                 const __m256i sm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sign_mass + i));
-                reassemble_bf16_32_avx2(sm, exp, out + i);
+                reassemble_bf16_32_avx2<NT_STORES>(sm, exp, out + i);
             }
         } else {
             for (; i + 32 <= elem_end && exc_cursor + 32 <= total_num_exceptions; i += 32) {
@@ -1407,7 +1501,7 @@ bool decode_block_range_impl(
                 const __m256i exp = _mm256_or_si256(base_exp_v, exc_vals);
 
                 const __m256i sm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sign_mass + i));
-                reassemble_bf16_32_avx2(sm, exp, out + i);
+                reassemble_bf16_32_avx2<NT_STORES>(sm, exp, out + i);
             }
         }
 #elif ACT_CODEC_USE_SSSE3
@@ -1495,10 +1589,16 @@ bool decode_block_range_impl(
             return false;
         }
     }
+#if ACT_CODEC_USE_AVX2
+    if constexpr (NT_STORES) {
+        _mm_sfence();
+    }
+#endif
     return true;
 }
 
-bool dispatch_decode_block_range(
+template <bool NT_STORES>
+bool dispatch_decode_block_range_nt(
     size_t b_start,
     size_t b_end,
     size_t n,
@@ -1513,20 +1613,52 @@ bool dispatch_decode_block_range(
     uint16_t* out) {
     switch (nbits) {
         case 1:
-            return decode_block_range_impl<1>(
+            return decode_block_range_impl<1, NT_STORES>(
                 b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
         case 2:
-            return decode_block_range_impl<2>(
+            return decode_block_range_impl<2, NT_STORES>(
                 b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
         case 3:
-            return decode_block_range_impl<3>(
+            return decode_block_range_impl<3, NT_STORES>(
                 b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
         case 4:
-            return decode_block_range_impl<4>(
+            return decode_block_range_impl<4, NT_STORES>(
                 b_start, b_end, n, block_size, total_num_exceptions, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out);
         default:
             return false;
     }
+}
+
+bool dispatch_decode_block_range(
+    size_t b_start,
+    size_t b_end,
+    size_t n,
+    size_t block_size,
+    size_t total_num_exceptions,
+    uint8_t nbits,
+    const uint8_t code_lut[16],
+    const uint8_t* sign_mass,
+    const uint8_t* exp_data,
+    const uint8_t* block_base_ptr,
+    const uint8_t* invalid_exp,
+    uint16_t* out,
+    bool use_nt_stores) {
+#if ACT_CODEC_USE_AVX2
+    const bool can_nt = use_nt_stores &&
+                        (n >= (size_t{2} << 20)) &&
+                        ((reinterpret_cast<uintptr_t>(out) & 31u) == 0) &&
+                        ((block_size & 15u) == 0);
+    if (can_nt) {
+        return dispatch_decode_block_range_nt<true>(
+            b_start, b_end, n, block_size, total_num_exceptions, nbits, code_lut,
+            sign_mass, exp_data, block_base_ptr, invalid_exp, out);
+    }
+#else
+    (void)use_nt_stores;
+#endif
+    return dispatch_decode_block_range_nt<false>(
+        b_start, b_end, n, block_size, total_num_exceptions, nbits, code_lut,
+        sign_mass, exp_data, block_base_ptr, invalid_exp, out);
 }
 
 }  // namespace
@@ -1541,6 +1673,128 @@ const char* simd_backend_name() {
 #else
     return "Scalar";
 #endif
+}
+
+size_t max_hardware_threads() {
+    return std::max<size_t>(1, std::thread::hardware_concurrency());
+}
+
+size_t encoded_fixed_size(size_t n, uint8_t nbits, uint8_t block_shift) {
+    if (nbits == 0) {
+        return kAdacHeaderSize + n * 2;
+    }
+    const uint8_t bshift = std::max<uint8_t>(3, std::min<uint8_t>(20, block_shift));
+    const size_t block_size = size_t{1} << bshift;
+    const size_t num_blocks = (n + block_size - 1) / block_size;
+    const size_t num_lanes = (n + 7) / 8;
+    return kAdacHeaderSize + n + num_lanes * nbits + num_blocks * 4;
+}
+
+size_t encoded_max_size(size_t n) {
+    return kAdacHeaderSize + n * 2;
+}
+
+void write_adac_header(uint8_t* dst, const Header& h) {
+    write_header(dst, h);
+}
+
+bool parse_adac_header(const uint8_t* src, size_t in_size, Header& h) {
+    return parse_header(src, in_size, h);
+}
+
+void build_decode_lut(const Header& h, uint8_t code_lut[16]) {
+    std::fill(code_lut, code_lut + 16, uint8_t{0});
+    const bool zero_aware = (h.flags & kFlagZeroAware) != 0;
+    const uint32_t code_space = 1u << h.nbits;
+    if (zero_aware) {
+        code_lut[1] = 0;
+        for (uint32_t c = 2; c < code_space; ++c) {
+            code_lut[c] = static_cast<uint8_t>((h.base_exp + c - 2u) & 0xFFu);
+        }
+    } else {
+        for (uint32_t c = 1; c < code_space; ++c) {
+            code_lut[c] = static_cast<uint8_t>((h.base_exp + c - 1u) & 0xFFu);
+        }
+    }
+}
+
+bool encode_raw_into(
+    const uint16_t* data,
+    size_t n,
+    uint8_t codebook_version,
+    uint8_t block_shift,
+    uint8_t* out,
+    size_t out_cap) {
+    if (n > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    const size_t need = kAdacHeaderSize + n * 2;
+    if (out == nullptr || out_cap < need || (n > 0 && data == nullptr)) {
+        return false;
+    }
+    Header h;
+    h.nbits = 0;
+    h.flags = 0;
+    h.base_exp = 0;
+    h.codebook_version = codebook_version;
+    h.block_shift = std::max<uint8_t>(3, std::min<uint8_t>(20, block_shift));
+    h.num_elements = static_cast<uint32_t>(n);
+    h.num_exceptions = 0;
+    write_header(out, h);
+    uint8_t* body = out + kAdacHeaderSize;
+    if (n > 0) {
+#if ACT_CODEC_LITTLE_ENDIAN
+        std::memcpy(body, data, n * 2);
+#else
+        for (size_t i = 0; i < n; ++i) {
+            write_u16_le(body + i * 2, data[i]);
+        }
+#endif
+    }
+    return true;
+}
+
+bool encode_block_slice(
+    uint8_t nbits,
+    bool zero_aware,
+    const uint16_t* data,
+    size_t n,
+    size_t b_start,
+    size_t b_end,
+    size_t block_size,
+    uint8_t base_exp,
+    uint8_t* sign_mass,
+    uint8_t* exp_data,
+    uint8_t* exc_out_base,
+    uint8_t* block_base_ptr,
+    uint32_t* local_block_exc,
+    uint32_t exc_base_offset,
+    size_t max_allowed_exc,
+    uint32_t& out_exc_count,
+    bool use_nt_stores) {
+    return dispatch_encode_block_range(
+        nbits, zero_aware, data, n, b_start, b_end, block_size, base_exp,
+        sign_mass, exp_data, exc_out_base, block_base_ptr, local_block_exc,
+        exc_base_offset, max_allowed_exc, out_exc_count, use_nt_stores);
+}
+
+bool decode_block_slice(
+    size_t b_start,
+    size_t b_end,
+    size_t n,
+    size_t block_size,
+    size_t total_num_exceptions,
+    uint8_t nbits,
+    const uint8_t code_lut[16],
+    const uint8_t* sign_mass,
+    const uint8_t* exp_data,
+    const uint8_t* block_base_ptr,
+    const uint8_t* invalid_exp,
+    uint16_t* out,
+    bool use_nt_stores) {
+    return dispatch_decode_block_range(
+        b_start, b_end, n, block_size, total_num_exceptions, nbits, code_lut,
+        sign_mass, exp_data, block_base_ptr, invalid_exp, out, use_nt_stores);
 }
 
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
@@ -1580,6 +1834,65 @@ void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[25
     }
 }
 
+size_t compute_exponent_histogram_sampled(
+    const uint16_t* data,
+    size_t n,
+    uint32_t hist[256],
+    size_t sample_stride) {
+    if (n == 0 || data == nullptr) {
+        std::fill(hist, hist + 256, 0u);
+        return 0;
+    }
+    if (n <= 65536 || sample_stride <= 1) {
+        compute_exponent_histogram(data, n, hist);
+        return n;
+    }
+
+    uint32_t h0[256] = {0};
+    uint32_t h1[256] = {0};
+    uint32_t h2[256] = {0};
+    uint32_t h3[256] = {0};
+    size_t sampled = 0;
+    const size_t step = size_t{32} * sample_stride;
+
+    for (size_t base = 0; base < n; base += step) {
+        const size_t chunk = std::min<size_t>(32, n - base);
+        const uint16_t* p = data + base;
+        size_t i = 0;
+#if ACT_CODEC_LITTLE_ENDIAN
+        for (; i + 8 <= chunk; i += 8) {
+            uint64_t w0, w1;
+            std::memcpy(&w0, p + i, 8);
+            std::memcpy(&w1, p + i + 4, 8);
+            h0[(w0 >> 7) & 0xFFu] += 1;
+            h1[(w0 >> 23) & 0xFFu] += 1;
+            h2[(w0 >> 39) & 0xFFu] += 1;
+            h3[(w0 >> 55) & 0xFFu] += 1;
+            h0[(w1 >> 7) & 0xFFu] += 1;
+            h1[(w1 >> 23) & 0xFFu] += 1;
+            h2[(w1 >> 39) & 0xFFu] += 1;
+            h3[(w1 >> 55) & 0xFFu] += 1;
+        }
+#else
+        for (; i + 4 <= chunk; i += 4) {
+            h0[(p[i] >> 7) & 0xFFu] += 1;
+            h1[(p[i + 1] >> 7) & 0xFFu] += 1;
+            h2[(p[i + 2] >> 7) & 0xFFu] += 1;
+            h3[(p[i + 3] >> 7) & 0xFFu] += 1;
+        }
+#endif
+        for (; i < chunk; ++i) {
+            h0[(p[i] >> 7) & 0xFFu] += 1;
+        }
+        sampled += chunk;
+    }
+
+    for (size_t e = 0; e < 256; ++e) {
+        hist[e] = h0[e] + h1[e] + h2[e] + h3[e];
+    }
+    return sampled;
+}
+
 Prior fit_prior(
     const uint16_t* data,
     size_t n,
@@ -1594,162 +1907,87 @@ Prior fit_prior(
     return fit_prior_from_hist(hist, n, selector, fixed_nbits, codebook_version);
 }
 
-void encode(
+Prior fit_prior_sampled(
     const uint16_t* data,
     size_t n,
-    std::vector<uint8_t>& out,
-    const EncodeOptions& opts,
-    const Prior* prior) {
-    const uint8_t bshift = std::max<uint8_t>(3, std::min<uint8_t>(20, opts.block_shift));
+    Selector selector,
+    uint8_t fixed_nbits,
+    uint8_t codebook_version,
+    size_t sample_stride) {
     if (n == 0) {
-        const uint8_t cb_ver = prior ? prior->codebook_version : opts.codebook_version;
-        encode_raw_payload(data, 0, cb_ver, bshift, out);
-        return;
+        return fit_prior_from_hist(nullptr, 0, selector, fixed_nbits, codebook_version);
     }
-
-    Prior active;
     uint32_t hist[256];
-    const bool has_hist = (prior == nullptr);
-    if (has_hist) {
-        compute_exponent_histogram(data, n, hist);
-        active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
-    } else {
-        active = *prior;
-    }
-
-    const uint8_t nbits = active.nbits;
-    if (nbits < 1 || nbits > 4) {
-        encode_raw_payload(data, n, active.codebook_version, bshift, out);
-        return;
-    }
-    const bool zero_aware = active.zero_aware && (nbits >= 2);
-    const uint8_t base_exp = active.base_exp;
-    const uint8_t cb_ver = active.codebook_version;
-    const uint8_t flags = zero_aware ? kFlagZeroAware : 0;
-
-    const size_t block_size = size_t{1} << bshift;
-    const size_t num_blocks = (n + block_size - 1) / block_size;
-    const size_t num_lanes = (n + 7) / 8;
-    const size_t exp_bytes = num_lanes * nbits;
-    const size_t bb_bytes = num_blocks * 4;
-    const size_t fixed_size = kAdacHeaderSize + n + exp_bytes + bb_bytes;
-
-    if (opts.fallback_on_expansion && fixed_size >= n * 2) {
-        encode_raw_payload(data, n, cb_ver, bshift, out);
-        return;
-    }
-
-    size_t expected_exc = 0;
-    if (has_hist) {
-        expected_exc = estimate_exceptions_from_hist(hist, n, nbits, base_exp, zero_aware);
-        if (opts.fallback_on_expansion && (fixed_size + expected_exc >= n * 2)) {
-            encode_raw_payload(data, n, cb_ver, bshift, out);
-            return;
-        }
-    }
-
-    const size_t max_allowed_exc = (opts.fallback_on_expansion && (n * 2 > fixed_size))
-        ? (n * 2 - fixed_size - 1)
-        : std::numeric_limits<size_t>::max();
-
-    const size_t exc_reserve = has_hist ? expected_exc : (n / 8);
-    if (out.capacity() < fixed_size + exc_reserve) {
-        out.reserve(fixed_size + exc_reserve);
-    }
-    if (out.size() < fixed_size) {
-        out.resize(fixed_size);
-    }
-
-    uint8_t* sign_mass = out.data() + kAdacHeaderSize;
-    uint8_t* exp_data = sign_mass + n;
-    uint8_t* block_base_ptr = exp_data + exp_bytes;
-
-    RawScratch& scratch = tls_scratch();
-    uint8_t* exc_buf = scratch.ensure(n + 32);
-
-    uint32_t exc_count = 0;
-    const bool ok = dispatch_encode_block_range(
-        nbits,
-        zero_aware,
-        data,
-        n,
-        0,
-        num_blocks,
-        block_size,
-        base_exp,
-        sign_mass,
-        exp_data,
-        exc_buf,
-        block_base_ptr,
-        nullptr,
-        max_allowed_exc,
-        exc_count);
-    if (!ok || exc_count > max_allowed_exc) {
-        encode_raw_payload(data, n, cb_ver, bshift, out);
-        return;
-    }
-
-    const size_t total_len = fixed_size + exc_count;
-    if (opts.fallback_on_expansion && total_len >= n * 2) {
-        encode_raw_payload(data, n, cb_ver, bshift, out);
-        return;
-    }
-
-    out.resize(total_len);
-    Header h;
-    h.nbits = nbits;
-    h.flags = flags;
-    h.base_exp = base_exp;
-    h.codebook_version = cb_ver;
-    h.block_shift = bshift;
-    h.num_elements = static_cast<uint32_t>(n);
-    h.num_exceptions = exc_count;
-    write_header(out.data(), h);
-
-    if (exc_count > 0) {
-        std::memcpy(out.data() + fixed_size, exc_buf, exc_count);
-    }
+    const size_t sampled = compute_exponent_histogram_sampled(data, n, hist, sample_stride);
+    return fit_prior_from_hist(hist, sampled, selector, fixed_nbits, codebook_version);
 }
 
-void encode_parallel(
+EncodeResult encode_into(
     const uint16_t* data,
     size_t n,
-    std::vector<uint8_t>& out,
-    size_t num_threads,
+    uint8_t* out,
+    size_t out_cap,
     const EncodeOptions& opts,
-    const Prior* prior) {
+    const Prior* prior,
+    size_t num_threads,
+    bool use_nt_stores) {
     const uint8_t bshift = std::max<uint8_t>(3, std::min<uint8_t>(20, opts.block_shift));
+
+    auto finish_raw = [&](uint8_t cb_ver) -> EncodeResult {
+        EncodeResult res;
+        res.codebook_version = cb_ver;
+        res.raw_fallback = true;
+        const size_t need = kAdacHeaderSize + n * 2;
+        if (!encode_raw_into(data, n, cb_ver, bshift, out, out_cap)) {
+            res.overflowed = true;
+            return res;
+        }
+        res.written_bytes = need;
+        return res;
+    };
+
+    if (n > std::numeric_limits<uint32_t>::max()) {
+        EncodeResult res;
+        res.codebook_version = prior ? prior->codebook_version : opts.codebook_version;
+        res.overflowed = true;
+        return res;
+    }
+    if ((n > 0 && data == nullptr) || (out == nullptr && out_cap > 0)) {
+        EncodeResult res;
+        res.codebook_version = prior ? prior->codebook_version : opts.codebook_version;
+        res.overflowed = true;
+        return res;
+    }
     if (n == 0) {
-        encode(data, n, out, opts, prior);
-        return;
+        return finish_raw(prior ? prior->codebook_version : opts.codebook_version);
     }
 
     if (num_threads == 0) {
-        num_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+        num_threads = max_hardware_threads();
     }
     const size_t block_size = size_t{1} << bshift;
     const size_t num_blocks = (n + block_size - 1) / block_size;
-    WorkerPool& pool = get_worker_pool();
+    ParallelExecutor& pool = get_worker_pool();
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
-    if (workers <= 1 || n < 4096) {
-        encode(data, n, out, opts, prior);
-        return;
-    }
 
     Prior active;
     uint32_t hist[256];
     const bool has_hist = (prior == nullptr);
     if (has_hist) {
-        std::vector<std::array<uint32_t, 256>> local_hists(workers);
-        pool.run(workers, [&](size_t tid, RawScratch&) {
-            const size_t i0 = (n * tid) / workers;
-            const size_t i1 = (n * (tid + 1)) / workers;
-            compute_exponent_histogram(data + i0, i1 - i0, local_hists[tid].data());
-        });
-        std::fill(hist, hist + 256, 0u);
-        for (size_t t = 0; t < workers; ++t) {
-            for (size_t e = 0; e < 256; ++e) {
-                hist[e] += local_hists[t][e];
+        if (workers <= 1 || n < 4096) {
+            compute_exponent_histogram(data, n, hist);
+        } else {
+            std::vector<std::array<uint32_t, 256>> local_hists(workers);
+            pool.run_items(workers, workers, [&](size_t tid) {
+                const size_t i0 = (n * tid) / workers;
+                const size_t i1 = (n * (tid + 1)) / workers;
+                compute_exponent_histogram(data + i0, i1 - i0, local_hists[tid].data());
+            });
+            std::fill(hist, hist + 256, 0u);
+            for (size_t t = 0; t < workers; ++t) {
+                for (size_t e = 0; e < 256; ++e) {
+                    hist[e] += local_hists[t][e];
+                }
             }
         }
         active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
@@ -1759,8 +1997,7 @@ void encode_parallel(
 
     const uint8_t nbits = active.nbits;
     if (nbits < 1 || nbits > 4) {
-        encode_raw_payload(data, n, active.codebook_version, bshift, out);
-        return;
+        return finish_raw(active.codebook_version);
     }
     const bool zero_aware = active.zero_aware && (nbits >= 2);
     const uint8_t base_exp = active.base_exp;
@@ -1773,44 +2010,136 @@ void encode_parallel(
     const size_t fixed_size = kAdacHeaderSize + n + exp_bytes + bb_bytes;
 
     if (opts.fallback_on_expansion && fixed_size >= n * 2) {
-        encode_raw_payload(data, n, cb_ver, bshift, out);
-        return;
+        return finish_raw(cb_ver);
     }
 
     size_t expected_exc = 0;
     if (has_hist) {
         expected_exc = estimate_exceptions_from_hist(hist, n, nbits, base_exp, zero_aware);
         if (opts.fallback_on_expansion && (fixed_size + expected_exc >= n * 2)) {
-            encode_raw_payload(data, n, cb_ver, bshift, out);
-            return;
+            return finish_raw(cb_ver);
         }
     }
 
-    const size_t exc_reserve = has_hist ? expected_exc : (n / 8);
-    if (out.capacity() < fixed_size + exc_reserve) {
-        out.reserve(fixed_size + exc_reserve);
-    }
-    if (out.size() < fixed_size) {
-        out.resize(fixed_size);
+    if (out == nullptr || out_cap < fixed_size || (has_hist && out_cap < fixed_size + expected_exc)) {
+        EncodeResult ov;
+        ov.nbits = nbits;
+        ov.base_exp = base_exp;
+        ov.flags = flags;
+        ov.codebook_version = cb_ver;
+        ov.overflowed = true;
+        return ov;
     }
 
-    uint8_t* sign_mass = out.data() + kAdacHeaderSize;
+    const size_t max_allowed_exc = (opts.fallback_on_expansion && (n * 2 > fixed_size))
+        ? (n * 2 - fixed_size - 1)
+        : std::numeric_limits<size_t>::max();
+
+    uint8_t* sign_mass = out + kAdacHeaderSize;
     uint8_t* exp_data = sign_mass + n;
     uint8_t* block_base_ptr = exp_data + exp_bytes;
 
-    std::vector<uint32_t> local_block_exc(num_blocks);
-    std::vector<const uint8_t*> worker_exc_ptrs(workers, nullptr);
-    std::vector<uint32_t> worker_exc_counts(workers, 0);
+    if (workers <= 1 || n < 4096) {
+        const size_t out_avail_exc = out_cap - fixed_size;
+        size_t b = 0;
+        uint32_t exc_so_far = 0;
+        std::array<uint8_t, 4096 + 32> stack_tail_buf;
+        std::unique_ptr<uint8_t[]> heap_tail_buf;
 
-    auto session_lock = pool.acquire_session();
-    pool.run(workers, [&](size_t tid, RawScratch& scratch) {
+        while (b < num_blocks) {
+            const size_t rem_cap = (out_avail_exc >= exc_so_far) ? (out_avail_exc - exc_so_far) : 0;
+            const size_t safe_blocks = (rem_cap >= 32) ? ((rem_cap - 32) / block_size) : 0;
+            if (safe_blocks > 0) {
+                const size_t b_end = std::min(num_blocks, b + safe_blocks);
+                const size_t rem_allowed = (max_allowed_exc == std::numeric_limits<size_t>::max())
+                    ? std::numeric_limits<size_t>::max()
+                    : ((max_allowed_exc >= exc_so_far) ? (max_allowed_exc - exc_so_far) : 0);
+                uint32_t batch_exc = 0;
+                const bool ok = dispatch_encode_block_range(
+                    nbits, zero_aware, data, n, b, b_end, block_size, base_exp,
+                    sign_mass, exp_data, out + fixed_size + exc_so_far,
+                    block_base_ptr, nullptr, exc_so_far, rem_allowed, batch_exc, use_nt_stores);
+                exc_so_far += batch_exc;
+                if (!ok || exc_so_far > max_allowed_exc) {
+                    return finish_raw(cb_ver);
+                }
+                b = b_end;
+            } else {
+                uint8_t* tail_ptr = stack_tail_buf.data();
+                if (block_size + 32 > stack_tail_buf.size()) {
+                    if (!heap_tail_buf) {
+                        heap_tail_buf.reset(new uint8_t[block_size + 32]);
+                    }
+                    tail_ptr = heap_tail_buf.get();
+                }
+                const size_t rem_allowed = (max_allowed_exc == std::numeric_limits<size_t>::max())
+                    ? std::numeric_limits<size_t>::max()
+                    : ((max_allowed_exc >= exc_so_far) ? (max_allowed_exc - exc_so_far) : 0);
+                uint32_t blk_exc = 0;
+                const bool ok = dispatch_encode_block_range(
+                    nbits, zero_aware, data, n, b, b + 1, block_size, base_exp,
+                    sign_mass, exp_data, tail_ptr,
+                    block_base_ptr, nullptr, exc_so_far, rem_allowed, blk_exc, use_nt_stores);
+                if (!ok || (static_cast<size_t>(exc_so_far) + blk_exc) > max_allowed_exc) {
+                    return finish_raw(cb_ver);
+                }
+                if (static_cast<size_t>(exc_so_far) + blk_exc > out_avail_exc) {
+                    EncodeResult ov;
+                    ov.nbits = nbits;
+                    ov.base_exp = base_exp;
+                    ov.flags = flags;
+                    ov.codebook_version = cb_ver;
+                    ov.num_exceptions = exc_so_far + blk_exc;
+                    ov.overflowed = true;
+                    return ov;
+                }
+                if (blk_exc > 0) {
+                    std::memcpy(out + fixed_size + exc_so_far, tail_ptr, blk_exc);
+                }
+                exc_so_far += blk_exc;
+                ++b;
+            }
+        }
+
+        const size_t total_len = fixed_size + exc_so_far;
+        if (opts.fallback_on_expansion && total_len >= n * 2) {
+            return finish_raw(cb_ver);
+        }
+
+        Header h;
+        h.nbits = nbits;
+        h.flags = flags;
+        h.base_exp = base_exp;
+        h.codebook_version = cb_ver;
+        h.block_shift = bshift;
+        h.num_elements = static_cast<uint32_t>(n);
+        h.num_exceptions = exc_so_far;
+        write_header(out, h);
+
+        EncodeResult res;
+        res.written_bytes = total_len;
+        res.num_exceptions = exc_so_far;
+        res.nbits = nbits;
+        res.base_exp = base_exp;
+        res.flags = flags;
+        res.codebook_version = cb_ver;
+        return res;
+    }
+
+    std::vector<uint32_t> local_block_exc(num_blocks);
+    std::vector<std::unique_ptr<uint8_t[]>> worker_exc_bufs(workers);
+    std::vector<uint32_t> worker_exc_counts(workers, 0);
+    std::atomic<size_t> global_exc{0};
+    std::atomic<bool> aborted{false};
+
+    pool.run_items(workers, workers, [&](size_t tid) {
         const size_t b0 = (num_blocks * tid) / workers;
         const size_t b1 = (num_blocks * (tid + 1)) / workers;
         const size_t elem0 = b0 * block_size;
         const size_t elem1 = std::min(n, b1 * block_size);
-        uint8_t* exc_buf = scratch.ensure((elem1 - elem0) + 32);
+        worker_exc_bufs[tid].reset(new uint8_t[(elem1 - elem0) + 32]);
         uint32_t w_exc = 0;
-        dispatch_encode_block_range(
+        const bool ok = dispatch_encode_block_range(
             nbits,
             zero_aware,
             data,
@@ -1821,14 +2150,24 @@ void encode_parallel(
             base_exp,
             sign_mass,
             exp_data,
-            exc_buf,
+            worker_exc_bufs[tid].get(),
             nullptr,
             local_block_exc.data() + b0,
-            std::numeric_limits<size_t>::max(),
-            w_exc);
-        worker_exc_ptrs[tid] = exc_buf;
+            0,
+            max_allowed_exc,
+            w_exc,
+            use_nt_stores,
+            &global_exc,
+            &aborted);
+        if (!ok) {
+            aborted.store(true, std::memory_order_relaxed);
+        }
         worker_exc_counts[tid] = w_exc;
     });
+
+    if (aborted.load(std::memory_order_acquire)) {
+        return finish_raw(cb_ver);
+    }
 
     std::vector<size_t> worker_exc_offsets(workers, 0);
     size_t running_exc = 0;
@@ -1844,11 +2183,19 @@ void encode_parallel(
 
     const size_t total_len = fixed_size + running_exc;
     if (opts.fallback_on_expansion && total_len >= n * 2) {
-        encode_raw_payload(data, n, cb_ver, bshift, out);
-        return;
+        return finish_raw(cb_ver);
+    }
+    if (total_len > out_cap) {
+        EncodeResult ov;
+        ov.nbits = nbits;
+        ov.base_exp = base_exp;
+        ov.flags = flags;
+        ov.codebook_version = cb_ver;
+        ov.num_exceptions = static_cast<uint32_t>(running_exc);
+        ov.overflowed = true;
+        return ov;
     }
 
-    out.resize(total_len);
     Header h;
     h.nbits = nbits;
     h.flags = flags;
@@ -1857,40 +2204,133 @@ void encode_parallel(
     h.block_shift = bshift;
     h.num_elements = static_cast<uint32_t>(n);
     h.num_exceptions = static_cast<uint32_t>(running_exc);
-    write_header(out.data(), h);
+    write_header(out, h);
 
     if (running_exc > 0) {
-        uint8_t* exc_dst = out.data() + fixed_size;
+        uint8_t* exc_dst = out + fixed_size;
         if (running_exc >= 262144) {
-            pool.run(workers, [&](size_t tid, RawScratch&) {
+            pool.run_items(workers, workers, [&](size_t tid) {
                 if (worker_exc_counts[tid] > 0) {
-                    std::memcpy(exc_dst + worker_exc_offsets[tid], worker_exc_ptrs[tid], worker_exc_counts[tid]);
+                    std::memcpy(exc_dst + worker_exc_offsets[tid], worker_exc_bufs[tid].get(), worker_exc_counts[tid]);
                 }
             });
         } else {
             for (size_t t = 0; t < workers; ++t) {
                 if (worker_exc_counts[t] > 0) {
-                    std::memcpy(exc_dst + worker_exc_offsets[t], worker_exc_ptrs[t], worker_exc_counts[t]);
+                    std::memcpy(exc_dst + worker_exc_offsets[t], worker_exc_bufs[t].get(), worker_exc_counts[t]);
                 }
             }
         }
     }
+
+    EncodeResult res;
+    res.written_bytes = total_len;
+    res.num_exceptions = static_cast<uint32_t>(running_exc);
+    res.nbits = nbits;
+    res.base_exp = base_exp;
+    res.flags = flags;
+    res.codebook_version = cb_ver;
+    return res;
 }
 
-bool decode(
-    const uint8_t* in,
-    size_t in_size,
-    std::vector<uint16_t>& out,
-    Header* out_header) {
-    return decode_parallel(in, in_size, out, 1, out_header);
+void encode(
+    const uint16_t* data,
+    size_t n,
+    std::vector<uint8_t>& out,
+    const EncodeOptions& opts,
+    const Prior* prior) {
+    encode_parallel(data, n, out, 1, opts, prior);
 }
 
-bool decode_parallel(
-    const uint8_t* in,
-    size_t in_size,
-    std::vector<uint16_t>& out,
+void encode_parallel(
+    const uint16_t* data,
+    size_t n,
+    std::vector<uint8_t>& out,
     size_t num_threads,
-    Header* out_header) {
+    const EncodeOptions& opts,
+    const Prior* prior) {
+    const uint8_t bshift = std::max<uint8_t>(3, std::min<uint8_t>(20, opts.block_shift));
+    if (n == 0) {
+        const uint8_t cb_ver = prior ? prior->codebook_version : opts.codebook_version;
+        encode_raw_payload(data, 0, cb_ver, bshift, out);
+        return;
+    }
+
+    if (num_threads == 0) {
+        num_threads = max_hardware_threads();
+    }
+    const size_t block_size = size_t{1} << bshift;
+    const size_t num_blocks = (n + block_size - 1) / block_size;
+    ParallelExecutor& pool = get_worker_pool();
+    const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
+
+    Prior active;
+    uint32_t hist[256];
+    const bool has_hist = (prior == nullptr);
+    if (has_hist) {
+        if (workers <= 1 || n < 4096) {
+            compute_exponent_histogram(data, n, hist);
+        } else {
+            std::vector<std::array<uint32_t, 256>> local_hists(workers);
+            pool.run_items(workers, workers, [&](size_t tid) {
+                const size_t i0 = (n * tid) / workers;
+                const size_t i1 = (n * (tid + 1)) / workers;
+                compute_exponent_histogram(data + i0, i1 - i0, local_hists[tid].data());
+            });
+            std::fill(hist, hist + 256, 0u);
+            for (size_t t = 0; t < workers; ++t) {
+                for (size_t e = 0; e < 256; ++e) {
+                    hist[e] += local_hists[t][e];
+                }
+            }
+        }
+        active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
+    } else {
+        active = *prior;
+    }
+
+    if (active.nbits < 1 || active.nbits > 4) {
+        encode_raw_payload(data, n, active.codebook_version, bshift, out);
+        return;
+    }
+
+    const size_t fixed_size = encoded_fixed_size(n, active.nbits, bshift);
+    if (opts.fallback_on_expansion && fixed_size >= n * 2) {
+        encode_raw_payload(data, n, active.codebook_version, bshift, out);
+        return;
+    }
+
+    size_t target_size = 0;
+    if (has_hist) {
+        const bool za = active.zero_aware && (active.nbits >= 2);
+        const size_t exc = estimate_exceptions_from_hist(hist, n, active.nbits, active.base_exp, za);
+        if (opts.fallback_on_expansion && fixed_size + exc >= n * 2) {
+            encode_raw_payload(data, n, active.codebook_version, bshift, out);
+            return;
+        }
+        target_size = fixed_size + exc;
+    } else {
+        target_size = std::min(encoded_max_size(n), fixed_size + std::max<size_t>(4096, n / 4));
+    }
+
+    out.resize(target_size);
+    EncodeResult res = encode_into(data, n, out.data(), out.size(), opts, &active, num_threads, false);
+    if (res.overflowed) {
+        const size_t worst_case = opts.fallback_on_expansion ? encoded_max_size(n) : (fixed_size + n);
+        out.resize(std::max(worst_case, encoded_max_size(n)));
+        res = encode_into(data, n, out.data(), out.size(), opts, &active, num_threads, false);
+    }
+    out.resize(res.written_bytes);
+}
+
+bool decode_into(
+    const uint8_t* in,
+    size_t in_size,
+    uint16_t* out,
+    size_t out_cap,
+    size_t num_threads,
+    Header* out_header,
+    bool use_nt_stores) {
     Header h;
     if (!parse_header(in, in_size, h)) {
         return false;
@@ -1899,9 +2339,14 @@ bool decode_parallel(
         *out_header = h;
     }
     const size_t n = h.num_elements;
-    out.resize(n);
+    if (n > out_cap) {
+        return false;
+    }
     if (n == 0) {
         return true;
+    }
+    if (out == nullptr) {
+        return false;
     }
 
     if (h.nbits == 0) {
@@ -1910,7 +2355,7 @@ bool decode_parallel(
         }
         const uint8_t* raw_ptr = in + kAdacHeaderSize;
 #if ACT_CODEC_LITTLE_ENDIAN
-        std::memcpy(out.data(), raw_ptr, n * 2);
+        std::memcpy(out, raw_ptr, n * 2);
 #else
         for (size_t i = 0; i < n; ++i) {
             out[i] = read_u16_le(raw_ptr + i * 2);
@@ -1951,40 +2396,53 @@ bool decode_parallel(
         return false;
     }
 
-    uint8_t code_lut[16] = {0};
-    const bool zero_aware = (h.flags & kFlagZeroAware) != 0;
-    const uint32_t code_space = 1u << h.nbits;
-    if (zero_aware) {
-        code_lut[1] = 0;
-        for (uint32_t c = 2; c < code_space; ++c) {
-            code_lut[c] = static_cast<uint8_t>((h.base_exp + c - 2u) & 0xFFu);
-        }
-    } else {
-        for (uint32_t c = 1; c < code_space; ++c) {
-            code_lut[c] = static_cast<uint8_t>((h.base_exp + c - 1u) & 0xFFu);
-        }
-    }
+    uint8_t code_lut[16];
+    build_decode_lut(h, code_lut);
 
     if (num_threads == 0) {
-        num_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+        num_threads = max_hardware_threads();
     }
-    WorkerPool& pool = get_worker_pool();
+    ParallelExecutor& pool = get_worker_pool();
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
     if (workers <= 1 || n < 4096) {
         return dispatch_decode_block_range(
-            0, num_blocks, n, block_size, h.num_exceptions, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data());
+            0, num_blocks, n, block_size, h.num_exceptions, h.nbits, code_lut,
+            sign_mass, exp_data, block_base_ptr, invalid_exp, out, use_nt_stores);
     }
 
     std::atomic<bool> all_ok{true};
-    pool.run(workers, [&](size_t tid, RawScratch&) {
+    pool.run_items(workers, workers, [&](size_t tid) {
         const size_t b0 = (num_blocks * tid) / workers;
         const size_t b1 = (num_blocks * (tid + 1)) / workers;
         if (!dispatch_decode_block_range(
-                b0, b1, n, block_size, h.num_exceptions, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data())) {
+                b0, b1, n, block_size, h.num_exceptions, h.nbits, code_lut,
+                sign_mass, exp_data, block_base_ptr, invalid_exp, out, use_nt_stores)) {
             all_ok.store(false, std::memory_order_relaxed);
         }
     });
     return all_ok.load(std::memory_order_acquire);
+}
+
+bool decode(
+    const uint8_t* in,
+    size_t in_size,
+    std::vector<uint16_t>& out,
+    Header* out_header) {
+    return decode_parallel(in, in_size, out, 1, out_header);
+}
+
+bool decode_parallel(
+    const uint8_t* in,
+    size_t in_size,
+    std::vector<uint16_t>& out,
+    size_t num_threads,
+    Header* out_header) {
+    Header h;
+    if (!parse_header(in, in_size, h)) {
+        return false;
+    }
+    out.resize(h.num_elements);
+    return decode_into(in, in_size, out.data(), out.size(), num_threads, out_header, false);
 }
 
 }  // namespace act_codec

@@ -24,6 +24,7 @@ endif()
 add_library(act_codec_objects OBJECT
     src/adacode.cpp
     src/adacode_capi.cpp
+    src/runtime.cpp
 )
 set_target_properties(act_codec_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(act_codec_objects PUBLIC
@@ -75,6 +76,10 @@ add_executable(test_adacode tests/test_adacode.cpp)
 target_link_libraries(test_adacode PRIVATE act_codec)
 target_compile_options(test_adacode PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(test_runtime tests/test_runtime.cpp)
+target_link_libraries(test_runtime PRIVATE act_codec)
+target_compile_options(test_runtime PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(adacode_cli bench/adacode_cli.cpp)
 target_link_libraries(adacode_cli PRIVATE act_codec)
 target_compile_options(adacode_cli PRIVATE -Wall -Wextra -Wpedantic)
@@ -82,6 +87,10 @@ target_compile_options(adacode_cli PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(bench_adacode bench/bench_adacode.cpp)
 target_link_libraries(bench_adacode PRIVATE act_codec)
 target_compile_options(bench_adacode PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(bench_phase0 bench/bench_phase0.cpp)
+target_link_libraries(bench_phase0 PRIVATE act_codec)
+target_compile_options(bench_phase0 PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(bench_compare bench/bench_compare.cpp)
 target_link_libraries(bench_compare PRIVATE act_codec)
@@ -101,3 +110,4 @@ endif()
 
 enable_testing()
 add_test(NAME test_adacode COMMAND test_adacode)
+add_test(NAME test_runtime COMMAND test_runtime)

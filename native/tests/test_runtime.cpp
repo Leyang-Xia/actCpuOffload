@@ -1,0 +1,233 @@
+#include "act_codec/runtime.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#include <thread>
+#include <vector>
+
+#define REQUIRE(cond)                                                                         \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::cerr << "Assertion failed at " << __FILE__ << ":" << __LINE__ << ": " #cond  \
+                      << "\n";                                                                \
+            std::exit(1);                                                                     \
+        }                                                                                     \
+    } while (0)
+
+namespace {
+
+std::vector<uint16_t> make_bf16(size_t n, uint8_t center_exp, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint16_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rng() % 1000;
+        uint8_t exp = center_exp;
+        if (r < 40) exp = static_cast<uint8_t>(center_exp - 2);
+        else if (r < 220) exp = static_cast<uint8_t>(center_exp - 1);
+        else if (r < 680) exp = center_exp;
+        else if (r < 920) exp = static_cast<uint8_t>(center_exp + 1);
+        else if (r < 985) exp = static_cast<uint8_t>(center_exp + 2);
+        else exp = static_cast<uint8_t>(center_exp + 6);
+        const uint16_t sign = static_cast<uint16_t>(rng() & 1u);
+        const uint16_t mant = static_cast<uint16_t>(rng() & 0x7Fu);
+        out[i] = static_cast<uint16_t>((sign << 15) | (static_cast<uint16_t>(exp) << 7) | mant);
+    }
+    return out;
+}
+
+}  // namespace
+
+int main() {
+    using namespace act_codec::runtime;
+
+    // 1. SharedArenaPool: 32B sign_mass alignment, coalescing, tail shrinking, and zero leaks.
+    {
+        SharedArenaPool arena(2u * 1024u * 1024u);
+        uint8_t* p1 = nullptr;
+        size_t cap1 = 0;
+        uint64_t s1 = arena.allocate(400000, &p1, &cap1);
+        REQUIRE(s1 != 0);
+        REQUIRE(cap1 >= 400000);
+        // sign_mass sits at p1 + 20 -> must be 32-byte aligned for AVX2 NT stores!
+        REQUIRE((reinterpret_cast<uintptr_t>(p1 + act_codec::kAdacHeaderSize) & 31u) == 0);
+
+        uint8_t* p2 = nullptr;
+        uint64_t s2 = arena.allocate(300000, &p2);
+        REQUIRE(s2 != 0);
+        REQUIRE((reinterpret_cast<uintptr_t>(p2 + act_codec::kAdacHeaderSize) & 31u) == 0);
+
+        arena.shrink_tail(s1, 120000);
+        const uint8_t* gp1 = nullptr;
+        size_t gbytes1 = 0;
+        REQUIRE(arena.get(s1, &gp1, &gbytes1));
+        REQUIRE(gp1 == p1);
+        REQUIRE(gbytes1 == 120000);
+
+        // Non-LIFO free (free s1 then s2) must coalesce cleanly back to 1 free span!
+        REQUIRE(arena.free(s1));
+        REQUIRE(arena.free(s2));
+        auto st = arena.stats();
+        REQUIRE(st.current_live_span_bytes == 0);
+        REQUIRE(st.current_payload_bytes == 0);
+        REQUIRE(st.external_fragmentation_ratio == 0.0);
+        REQUIRE(st.alloc_count == 2);
+        REQUIRE(st.free_count == 2);
+    }
+
+    // 2. ExcRatioQuantilePredictor: shape-invariant across MoE token swings.
+    {
+        ExcRatioQuantilePredictor pred(16, 0.99, 0.03);
+        const uint64_t key = 0x12345678ULL;
+        for (int step = 0; step < 12; ++step) {
+            pred.observe(key, 0.05 + 0.002 * step);  // max ~0.072
+        }
+        const size_t small_n = 131072;
+        const size_t large_n = 524288;
+        const size_t small_pred = pred.predict_bytes(key, small_n, 3, 10);
+        const size_t large_pred = pred.predict_bytes(key, large_n, 3, 10);
+        REQUIRE(large_pred > small_pred * 3);
+        REQUIRE(small_pred < act_codec::encoded_max_size(small_n));
+    }
+
+    // 3. CompressedHostStore: sync + async multi-slice encode/decode, rare overflow, noise raw fallback,
+    //    cancel-while-queued, promote, and 1F1B non-LIFO roundtrip.
+    {
+        HostStoreConfig cfg;
+        cfg.num_workers = 4;
+        cfg.arena_chunk_bytes = 8u * 1024u * 1024u;
+        cfg.slice_bytes = 512u * 1024u;  // force multiple slices on >= 1 MiB tensors
+        cfg.use_nt_stores = true;
+        CompressedHostStore store(cfg);
+
+        // Sync roundtrip
+        auto t_sync = make_bf16(262144, 126, 77);
+        auto er_sync = store.encode_sync(111, t_sync.data(), t_sync.size());
+        REQUIRE(er_sync.status == JobStatus::Completed);
+        REQUIRE(er_sync.slot_id != 0);
+        REQUIRE(er_sync.stored_bytes < er_sync.raw_bytes);
+        std::vector<uint16_t> out_sync(t_sync.size(), 0);
+        auto dr_sync = store.decode_sync(er_sync.slot_id, out_sync.data(), out_sync.size(), true);
+        REQUIRE(dr_sync.status == JobStatus::Completed);
+        REQUIRE(out_sync == t_sync);
+
+        // Async multi-slice roundtrip (3 MiB BF16 = 1.5M elems -> 3 slices)
+        constexpr size_t kBigN = 1572864;
+        std::vector<std::vector<uint16_t>> inputs;
+        std::vector<uint64_t> enc_jobs;
+        for (int i = 0; i < 6; ++i) {
+            inputs.push_back(make_bf16(kBigN, static_cast<uint8_t>(124 + (i % 3)), 900 + i));
+        }
+        for (int i = 0; i < 6; ++i) {
+            enc_jobs.push_back(store.submit_encode(
+                static_cast<uint64_t>(200 + i),
+                inputs[i].data(),
+                inputs[i].size(),
+                static_cast<double>(100 - i)));
+        }
+
+        std::vector<EncodeJobResult> enc_res(6);
+        // Non-LIFO completion order simulating 1F1B (consume 0, 2, 1, 5, 4, 3)
+        for (int idx : {0, 2, 1, 5, 4, 3}) {
+            enc_res[idx] = store.wait_encode(enc_jobs[idx]);
+            REQUIRE(enc_res[idx].status == JobStatus::Completed);
+            REQUIRE(enc_res[idx].slot_id != 0);
+        }
+
+        // Submit decode jobs at Prefetch, promote one to Demand, verify bit-exact!
+        std::vector<std::vector<uint16_t>> outputs(6, std::vector<uint16_t>(kBigN, 0));
+        std::vector<uint64_t> dec_jobs(6);
+        for (int idx = 0; idx < 6; ++idx) {
+            dec_jobs[idx] = store.submit_decode(
+                enc_res[idx].slot_id,
+                outputs[idx].data(),
+                outputs[idx].size(),
+                JobPriorityTier::PrefetchDecode,
+                static_cast<double>(10.0 + idx),
+                true);
+        }
+        store.promote_job(dec_jobs[4], JobPriorityTier::DemandDecode, 1.0);
+        for (int idx = 0; idx < 6; ++idx) {
+            auto dr = store.wait_decode(dec_jobs[idx]);
+            REQUIRE(dr.status == JobStatus::Completed);
+            REQUIRE(dr.decoded_elements == kBigN);
+            REQUIRE(outputs[idx] == inputs[idx]);
+        }
+
+        // Incompressible noise triggers raw fallback cleanly and still decodes bit-exact.
+        std::mt19937 rng(321);
+        std::vector<uint16_t> noise(kBigN);
+        for (auto& v : noise) v = static_cast<uint16_t>(rng() & 0xFFFFu);
+        uint64_t j_noise = store.submit_encode(999, noise.data(), noise.size(), 1.0);
+        auto er_noise = store.wait_encode(j_noise);
+        REQUIRE(er_noise.status == JobStatus::Completed);
+        REQUIRE(er_noise.raw_fallback);
+        REQUIRE(er_noise.slot_id != 0);
+        std::vector<uint16_t> noise_out(kBigN, 0);
+        auto dr_noise = store.decode_sync(er_noise.slot_id, noise_out.data(), noise_out.size(), true);
+        REQUIRE(dr_noise.status == JobStatus::Completed);
+        REQUIRE(noise_out == noise);
+
+        // Distribution shift overflow test: train predictor on tight exp=126 (~3% exc),
+        // then feed key_hash a shifted tensor (~25% exc) with same prior -> triggers overflow copy cleanly!
+        auto low_exc = make_bf16(262144, 126, 1001);
+        for (int s = 0; s < 3; ++s) {
+            auto r = store.encode_sync(5555, low_exc.data(), low_exc.size());
+            REQUIRE(r.status == JobStatus::Completed);
+            store.free_slot(r.slot_id);
+        }
+        // Build shifted tensor (center exp=127 where ~50% miss 126's narrow window)
+        auto shifted = make_bf16(262144, 130, 2002);
+        uint64_t j_ov = store.submit_encode(5555, shifted.data(), shifted.size(), 10.0);
+        auto r_ov = store.wait_encode(j_ov);
+        REQUIRE(r_ov.status == JobStatus::Completed);
+        std::vector<uint16_t> ov_out(shifted.size(), 0);
+        auto dr_ov = store.decode_sync(r_ov.slot_id, ov_out.data(), ov_out.size(), true);
+        REQUIRE(dr_ov.status == JobStatus::Completed);
+        REQUIRE(ov_out == shifted);
+
+        store.wait_idle();
+        auto final_stats = store.stats();
+        REQUIRE(final_stats.arena.current_live_span_bytes == 0);
+        REQUIRE(final_stats.arena.current_payload_bytes == 0);
+        REQUIRE(final_stats.failed_jobs == 0);
+    }
+
+    // 4. C-ABI smoke test
+    {
+        ActrStoreConfig cfg{};
+        cfg.num_workers = 2;
+        cfg.arena_chunk_bytes = 4u * 1024u * 1024u;
+        cfg.selector = 1;
+        cfg.block_shift = 10;
+        cfg.adjuster_update_interval = 4;
+        cfg.outlier_trigger_ratio = 0.15;
+        cfg.sample_stride = 32;
+        cfg.slice_bytes = 1024u * 1024u;
+        cfg.fallback_on_expansion = 1;
+        cfg.use_nt_stores = 1;
+        cfg.allow_raw_in_arena = 1;
+
+        ActrStoreHandle* h = actr_store_create(&cfg);
+        REQUIRE(h != nullptr);
+        auto buf = make_bf16(131072, 125, 88);
+        ActrEncodeResult er = actr_encode_sync(h, 42, buf.data(), buf.size());
+        REQUIRE(er.status == 2);
+        REQUIRE(er.slot_id != 0);
+        std::vector<uint16_t> out(buf.size(), 0);
+        ActrDecodeResult dr = actr_decode_sync(h, er.slot_id, out.data(), out.size(), 1);
+        REQUIRE(dr.status == 2);
+        REQUIRE(out == buf);
+        ActrStoreStats st{};
+        actr_get_stats(h, &st);
+        REQUIRE(st.arena_current_live_span_bytes == 0);
+        REQUIRE(st.encode_jobs == 1);
+        REQUIRE(st.decode_jobs == 1);
+        actr_store_destroy(h);
+    }
+
+    std::cout << "test_runtime: ALL TESTS PASSED\n";
+    return 0;
+}

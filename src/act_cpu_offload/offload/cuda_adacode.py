@@ -19,8 +19,19 @@ import time
 from typing import Any
 
 from ..codecs.adacode import ADAC_HEADER_SIZE
+from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
 
 MODES = ("resident", "raw", "adacode")
+
+
+class _SyncPinBackend:
+    """Minimal backend adapter allowing :class:`PinnedStagingPool` use in sync offload."""
+
+    def __init__(self, torch_mod: Any) -> None:
+        self.torch = torch_mod
+
+    def empty_pinned(self, shape: tuple[int, ...], dtype: Any, pin_memory: bool) -> Any:
+        return self.torch.empty(shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
 
 
 @dataclass
@@ -103,6 +114,10 @@ class CudaAdaCodeOffload:
         min_elements: int = 1,
         pin_memory: bool = True,
         record_metadata: bool = False,
+        use_native_store: bool = True,
+        staging_budget_bytes: int = 0,
+        use_nt_stores: bool = True,
+        codec_threads: int = 0,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
@@ -113,13 +128,22 @@ class CudaAdaCodeOffload:
         self.min_elements = max(1, int(min_elements))
         self.pin_memory = pin_memory
         self.record_metadata = record_metadata
+        self.use_native_store = bool(use_native_store)
+        self.staging_budget_bytes = max(0, int(staging_budget_bytes))
+        self.use_nt_stores = bool(use_nt_stores)
+        self.codec_threads = int(codec_threads)
         self.codec: Any = None
+        self._store: Any = None
+        self._staging_pool: PinnedStagingPool | None = None
         self.stats = OffloadStats()
         self.block_metadata: list[dict[str, Any]] = []
         self._param_ptrs: set[int] = set()
         self._ctx: Any = None
         self._live_pinned = 0
         self._live_compressed = 0
+        self._step_pack_idx = 0
+        self._live_slots: dict[int, int] = {}
+        self._live_raw_handles: dict[int, PinnedBufferHandle] = {}
 
     def _codec(self) -> Any:
         if self.codec is None:
@@ -128,12 +152,36 @@ class CudaAdaCodeOffload:
             self.codec = NativeAdaCodeCodec(selector=self.selector, block_shift=self.block_shift)
         return self.codec
 
+    def _native_store(self) -> Any:
+        if self._store is None:
+            from ..codecs.native_runtime import NativeHostStore
+
+            self._store = NativeHostStore(
+                num_workers=max(1, self.codec_threads) if self.codec_threads > 0 else 1,
+                selector=self.selector,
+                block_shift=self.block_shift,
+                use_nt_stores=self.use_nt_stores,
+            )
+        return self._store
+
+    def _ensure_staging_pool(self) -> PinnedStagingPool:
+        if self._staging_pool is None:
+            import torch
+
+            self._staging_pool = PinnedStagingPool(
+                _SyncPinBackend(torch),
+                pin_memory=self.pin_memory,
+                budget_bytes=self.staging_budget_bytes,
+            )
+        return self._staging_pool
+
     def reset_measurements(self) -> None:
         """Clear counters after warmup.  Live host buffers must already be gone."""
         if self._live_pinned or self._live_compressed:
             raise RuntimeError("cannot reset while offloaded activations are still live")
         self.stats = OffloadStats()
         self.block_metadata.clear()
+        self._step_pack_idx = 0
 
     def _note_host(self) -> None:
         if self._live_pinned < 0 or self._live_compressed < 0:
@@ -164,6 +212,22 @@ class CudaAdaCodeOffload:
             torch.cuda.current_stream(tensor.device).synchronize()
             return target
         return source.to(device="cpu")
+
+    def _cpu_copy_pooled(self, tensor: Any) -> PinnedBufferHandle:
+        import torch
+
+        pool = self._ensure_staging_pool()
+        source = tensor.detach().contiguous()
+        raw_bytes = int(source.numel() * source.element_size())
+        shape = tuple(int(dim) for dim in source.shape)
+        handle = pool.acquire(shape, source.dtype, raw_bytes, wait_if_full=True)
+        try:
+            handle.tensor.copy_(source, non_blocking=bool(self.pin_memory))
+            torch.cuda.current_stream(tensor.device).synchronize()
+        except BaseException:
+            pool.release(handle)
+            raise
+        return handle
 
     def _remember_block(self, block: Any, raw_bytes: int) -> None:
         if not self.record_metadata:
@@ -198,26 +262,82 @@ class CudaAdaCodeOffload:
             self.stats.resident_bytes += raw_bytes
             return ("passthrough", tensor)
 
+        if self._live_pinned == 0 and self._live_compressed == 0:
+            self._step_pack_idx = 0
+        site_idx = self._step_pack_idx
+        self._step_pack_idx += 1
+
         self.stats.packed_tensors += 1
         self.stats.raw_bytes += raw_bytes
         self.stats.gpu_to_cpu_bytes += raw_bytes
         d2h_start = time.perf_counter()
-        cpu = self._cpu_copy(tensor)
+        cpu_handle = self._cpu_copy_pooled(tensor)
         self.stats.d2h_time_s += time.perf_counter() - d2h_start
         shape = tuple(int(dim) for dim in tensor.shape)
+        numel = int(tensor.numel())
 
         if (
             self.mode == "adacode"
             and tensor.dtype == torch.bfloat16
-            and tensor.numel() >= self.min_elements
+            and numel >= self.min_elements
         ):
+            pool = self._ensure_staging_pool()
+            if self.use_native_store and self.codec is None:
+                store = self._native_store()
+                key_hash = hash((site_idx, shape)) & 0xFFFFFFFFFFFFFFFF
+                self._live_pinned += raw_bytes
+                self._note_host()
+                try:
+                    res = store.encode_sync(key_hash, cpu_handle.data_ptr(), numel)
+                except BaseException:
+                    pool.release(cpu_handle)
+                    self._live_pinned -= raw_bytes
+                    self._note_host()
+                    raise
+                pool.release(cpu_handle)
+                self._live_pinned -= raw_bytes
+                stored = int(res.stored_bytes)
+                self._live_slots[res.slot_id] = stored
+                self._live_compressed += stored
+                self._note_host()
+                header = ADAC_HEADER_SIZE
+                self.stats.encode_time_s += res.encode_time_s
+                self.stats.adacode_tensors += 1
+                self.stats.compressed_bytes += stored
+                self.stats.header_bytes += header
+                self.stats.payload_bytes += stored - header
+                self.stats.nbits_counts[res.nbits] = self.stats.nbits_counts.get(res.nbits, 0) + 1
+                if res.raw_fallback:
+                    self.stats.raw_fallback_tensors += 1
+                if self.record_metadata:
+                    self.block_metadata.append(
+                        {
+                            "raw_bytes": raw_bytes,
+                            "compressed_bytes": stored,
+                            "header_bytes": header,
+                            "nbits": res.nbits,
+                            "raw_fallback": res.raw_fallback,
+                            "num_exceptions": res.num_exceptions,
+                        }
+                    )
+                return ("adacode_slot", (res.slot_id, shape, tensor.device, stored, numel))
+
             self._live_pinned += raw_bytes
             self._note_host()
-            values = _bf16_to_u16(cpu)
+            codec = self._codec()
             encode_start = time.perf_counter()
-            block = self._codec().encode(values)
+            try:
+                if hasattr(codec, "encode_from_ptr"):
+                    block = codec.encode_from_ptr(cpu_handle.data_ptr(), numel)
+                else:
+                    block = codec.encode(_bf16_to_u16(cpu_handle.tensor))
+            except BaseException:
+                pool.release(cpu_handle)
+                self._live_pinned -= raw_bytes
+                self._note_host()
+                raise
             self.stats.encode_time_s += time.perf_counter() - encode_start
-            del cpu
+            pool.release(cpu_handle)
             self._live_pinned -= raw_bytes
             stored = block.compressed_bytes
             self._live_compressed += stored
@@ -239,7 +359,8 @@ class CudaAdaCodeOffload:
         self.stats.payload_bytes += raw_bytes
         self._live_pinned += raw_bytes
         self._note_host()
-        return ("raw", (cpu, shape, tensor.device, raw_bytes))
+        self._live_raw_handles[id(cpu_handle)] = cpu_handle
+        return ("raw_handle", (cpu_handle, shape, tensor.device, raw_bytes))
 
     def _unpack(self, packed: tuple[str, Any]) -> Any:
         import torch
@@ -248,6 +369,19 @@ class CudaAdaCodeOffload:
         if kind == "passthrough":
             return payload
         self.stats.unpacked_tensors += 1
+        if kind == "raw_handle":
+            cpu_handle, shape, device, raw_bytes = payload
+            pool = self._ensure_staging_pool()
+            h2d_start = time.perf_counter()
+            result = cpu_handle.tensor.to(device=device, non_blocking=True).reshape(shape)
+            torch.cuda.current_stream(device).synchronize()
+            self.stats.h2d_time_s += time.perf_counter() - h2d_start
+            self.stats.cpu_to_gpu_bytes += raw_bytes
+            self._live_raw_handles.pop(id(cpu_handle), None)
+            pool.release(cpu_handle)
+            self._live_pinned -= raw_bytes
+            self._note_host()
+            return result
         if kind == "raw":
             cpu, shape, device, raw_bytes = payload
             h2d_start = time.perf_counter()
@@ -256,6 +390,25 @@ class CudaAdaCodeOffload:
             self.stats.h2d_time_s += time.perf_counter() - h2d_start
             self.stats.cpu_to_gpu_bytes += raw_bytes
             self._live_pinned -= raw_bytes
+            self._note_host()
+            return result
+        if kind == "adacode_slot":
+            slot_id, shape, device, stored, numel = payload
+            pool = self._ensure_staging_pool()
+            store = self._native_store()
+            dst_handle = pool.acquire(shape, torch.bfloat16, int(numel * 2), wait_if_full=True)
+            try:
+                dec = store.decode_sync(slot_id, dst_handle.data_ptr(), numel, free_slot=True)
+                self._live_slots.pop(slot_id, None)
+                self.stats.decode_time_s += dec.decode_time_s
+                h2d_start = time.perf_counter()
+                result = dst_handle.tensor.to(device=device, non_blocking=True).reshape(shape)
+                torch.cuda.current_stream(device).synchronize()
+                self.stats.h2d_time_s += time.perf_counter() - h2d_start
+            finally:
+                pool.release(dst_handle)
+            self.stats.cpu_to_gpu_bytes += int(numel * 2)
+            self._live_compressed -= stored
             self._note_host()
             return result
         block, shape, device, stored = payload
@@ -279,11 +432,34 @@ class CudaAdaCodeOffload:
             raise RuntimeError("PyTorch is required for CUDA AdaCode offload") from exc
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for CudaAdaCodeOffload")
+        self._ensure_staging_pool()
+        if self.use_native_store and self.mode == "adacode" and self.codec is None:
+            self._native_store()
         self._ctx = torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
         self._ctx.__enter__()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        if self._ctx is not None:
-            self._ctx.__exit__(exc_type, exc, traceback)
-            self._ctx = None
+        try:
+            if self._ctx is not None:
+                self._ctx.__exit__(exc_type, exc, traceback)
+                self._ctx = None
+        finally:
+            if self._live_raw_handles:
+                for handle in list(self._live_raw_handles.values()):
+                    nbytes = handle.byte_size
+                    if self._staging_pool is not None:
+                        self._staging_pool.release(handle)
+                    self._live_pinned = max(0, self._live_pinned - nbytes)
+                self._live_raw_handles.clear()
+            if self._live_slots and self._store is not None:
+                for slot_id, stored in list(self._live_slots.items()):
+                    self._store.free_slot(slot_id)
+                    self._live_compressed = max(0, self._live_compressed - stored)
+                self._live_slots.clear()
+            if self._store is not None:
+                self._store.close()
+                self._store = None
+            if self._staging_pool is not None:
+                self._staging_pool.clear()
+                self._staging_pool = None

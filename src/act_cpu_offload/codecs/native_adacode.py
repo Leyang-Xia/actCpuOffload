@@ -16,6 +16,32 @@ _SELECTORS = {"adacode_topk": 0, "contiguous_opt": 1, "zero_aware": 2}
 _LIB: ctypes.CDLL | None = None
 
 
+class ActcPrior(ctypes.Structure):
+    """C-ABI mirror of ``ActcPrior`` in ``native/src/adacode_capi.cpp``."""
+
+    _fields_ = [
+        ("nbits", ctypes.c_uint8),
+        ("base_exp", ctypes.c_uint8),
+        ("zero_aware", ctypes.c_uint8),
+        ("codebook_version", ctypes.c_uint8),
+    ]
+
+
+class ActcEncodeMeta(ctypes.Structure):
+    """C-ABI mirror of ``ActcEncodeMeta`` in ``native/src/adacode_capi.cpp``."""
+
+    _fields_ = [
+        ("written_bytes", ctypes.c_size_t),
+        ("num_exceptions", ctypes.c_uint32),
+        ("nbits", ctypes.c_uint8),
+        ("base_exp", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("codebook_version", ctypes.c_uint8),
+        ("raw_fallback", ctypes.c_uint8),
+        ("overflowed", ctypes.c_uint8),
+    ]
+
+
 def _candidate_libraries() -> list[Path]:
     root = Path(__file__).resolve().parents[3]
     build = root / "native" / "build"
@@ -63,6 +89,40 @@ def load_library() -> ctypes.CDLL:
         ctypes.c_int,
     ]
     lib.actc_decode.restype = ctypes.c_size_t
+    if hasattr(lib, "actc_fit_prior_sampled"):
+        lib.actc_fit_prior_sampled.argtypes = [
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint8,
+            ctypes.c_size_t,
+        ]
+        lib.actc_fit_prior_sampled.restype = ActcPrior
+    if hasattr(lib, "actc_encode_with_prior"):
+        lib.actc_encode_with_prior.argtypes = [
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ActcPrior),
+            ctypes.c_int,
+            ctypes.POINTER(ActcEncodeMeta),
+        ]
+        lib.actc_encode_with_prior.restype = ctypes.c_size_t
+    if hasattr(lib, "actc_decode_ex"):
+        lib.actc_decode_ex.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.actc_decode_ex.restype = ctypes.c_size_t
     _LIB = lib
     return lib
 
@@ -202,6 +262,86 @@ class NativeAdaCodeCodec:
         dst_ptr = ctypes.cast(int(out_ptr), ctypes.POINTER(ctypes.c_uint16))
         got = int(self._lib.actc_decode(src_ptr, len(payload), dst_ptr, count, self.threads))
         del payload_ref
+        if got != count:
+            raise RuntimeError(f"C++ AdaCode decode returned {got} values, expected {count}")
+        return got
+
+    def fit_prior_sampled(
+        self,
+        data_ptr: int,
+        count: int,
+        *,
+        sample_stride: int = 32,
+        codebook_version: int = 1,
+    ) -> ActcPrior:
+        """Fit a reusable ``ActcPrior`` using strided cache-line sampling."""
+        src_ptr = ctypes.cast(int(data_ptr), ctypes.POINTER(ctypes.c_uint16)) if count else None
+        return self._lib.actc_fit_prior_sampled(
+            src_ptr,
+            int(count),
+            _SELECTORS[self.selector],
+            0,
+            int(codebook_version) & 0xFF,
+            int(sample_stride),
+        )
+
+    def encode_ptr_into(
+        self,
+        data_ptr: int,
+        count: int,
+        out_ptr: int,
+        out_cap: int,
+        *,
+        prior: ActcPrior | None = None,
+        use_nt_stores: bool = False,
+    ) -> tuple[int, ActcEncodeMeta]:
+        """Zero-copy 1-pass encode directly into a preallocated host buffer."""
+        count = int(count)
+        src_ptr = ctypes.cast(int(data_ptr), ctypes.POINTER(ctypes.c_uint16)) if count else None
+        dst_ptr = ctypes.cast(int(out_ptr), ctypes.POINTER(ctypes.c_uint8))
+        prior_ptr = ctypes.byref(prior) if prior is not None else None
+        meta = ActcEncodeMeta()
+        written = int(
+            self._lib.actc_encode_with_prior(
+                src_ptr,
+                count,
+                dst_ptr,
+                int(out_cap),
+                _SELECTORS[self.selector],
+                self.block_shift,
+                self.threads,
+                prior_ptr,
+                1 if use_nt_stores else 0,
+                ctypes.byref(meta),
+            )
+        )
+        return written, meta
+
+    def decode_ptr_into(
+        self,
+        in_ptr: int,
+        in_size: int,
+        out_ptr: int,
+        count: int,
+        *,
+        use_nt_stores: bool = False,
+    ) -> int:
+        """Zero-copy decode directly from an address pointer into preallocated host memory."""
+        count = int(count)
+        if count == 0:
+            return 0
+        src_ptr = ctypes.cast(int(in_ptr), ctypes.POINTER(ctypes.c_uint8))
+        dst_ptr = ctypes.cast(int(out_ptr), ctypes.POINTER(ctypes.c_uint16))
+        got = int(
+            self._lib.actc_decode_ex(
+                src_ptr,
+                int(in_size),
+                dst_ptr,
+                count,
+                self.threads,
+                1 if use_nt_stores else 0,
+            )
+        )
         if got != count:
             raise RuntimeError(f"C++ AdaCode decode returned {got} values, expected {count}")
         return got

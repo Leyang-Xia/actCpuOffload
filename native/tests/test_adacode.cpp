@@ -328,6 +328,62 @@ int main() {
         REQUIRE(ok.load(std::memory_order_acquire));
     }
 
+    // 11. Phase 0 direct-pointer zero-copy encode_into / decode_into, sampled prior, and bounds safety.
+    {
+        constexpr size_t kLargeN = 262144;
+        const auto buf = make_narrow_bf16(kLargeN, 126, 4242);
+        const auto full_prior = act_codec::fit_prior(buf.data(), buf.size(), act_codec::Selector::ContiguousOpt);
+        const auto sampled_prior = act_codec::fit_prior_sampled(
+            buf.data(), buf.size(), act_codec::Selector::ContiguousOpt, 0, 1, 32);
+        REQUIRE(sampled_prior.nbits == full_prior.nbits);
+        REQUIRE(std::abs(static_cast<int>(sampled_prior.base_exp) - static_cast<int>(full_prior.base_exp)) <= 1);
+
+        std::vector<uint8_t> vec_enc;
+        act_codec::EncodeOptions opts;
+        opts.selector = act_codec::Selector::ContiguousOpt;
+        act_codec::encode(buf.data(), buf.size(), vec_enc, opts, &full_prior);
+
+        std::vector<uint8_t> direct_enc(act_codec::encoded_max_size(buf.size()));
+        const auto er = act_codec::encode_into(
+            buf.data(), buf.size(), direct_enc.data(), direct_enc.size(), opts, &full_prior, 1, true);
+        REQUIRE(!er.overflowed);
+        REQUIRE(!er.raw_fallback);
+        REQUIRE(er.written_bytes == vec_enc.size());
+        direct_enc.resize(er.written_bytes);
+        REQUIRE(direct_enc == vec_enc);
+
+        // Tight capacity just 1 byte short must report overflowed without touching past capacity.
+        std::vector<uint8_t> tight_enc(vec_enc.size() - 1, 0xAA);
+        const auto ov = act_codec::encode_into(
+            buf.data(), buf.size(), tight_enc.data(), tight_enc.size(), opts, &full_prior, 1, false);
+        REQUIRE(ov.overflowed);
+        REQUIRE(!ov.raw_fallback);
+
+        // Direct decode_into matches bit-exact for both 1T and MT + NT stores.
+        for (size_t thr : {size_t{1}, size_t{4}}) {
+            std::vector<uint16_t> direct_dec(kLargeN, 0);
+            act_codec::Header hdr;
+            REQUIRE(act_codec::decode_into(
+                direct_enc.data(), direct_enc.size(), direct_dec.data(), direct_dec.size(), thr, &hdr, true));
+            REQUIRE(direct_dec == buf);
+            REQUIRE(hdr.num_elements == kLargeN);
+        }
+
+        // n > UINT32_MAX must cleanly reject with overflowed=true (never silent truncate).
+        const auto huge = act_codec::encode_into(
+            buf.data(), size_t{1} << 33, direct_enc.data(), direct_enc.size(), opts, &full_prior, 1, false);
+        REQUIRE(huge.overflowed);
+
+        // Multi-threaded early-stop on incompressible noise produces identical RAW payload as baseline.
+        std::mt19937 rng2(555);
+        std::vector<uint16_t> big_noise(131072);
+        for (auto& v : big_noise) v = static_cast<uint16_t>(rng2() & 0xFFFFu);
+        std::vector<uint8_t> noise_base, noise_mt;
+        act_codec_baseline::encode(big_noise.data(), big_noise.size(), noise_base);
+        act_codec::encode_parallel(big_noise.data(), big_noise.size(), noise_mt, 4);
+        REQUIRE(noise_mt == noise_base);
+    }
+
     std::cout << "test_adacode: ALL TESTS PASSED (SIMD=" << act_codec::simd_backend_name()
               << ", byte-for-byte baseline equivalence)\n";
     return 0;

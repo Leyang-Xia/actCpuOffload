@@ -55,6 +55,39 @@ class TestColabNotebook(unittest.TestCase):
         self.assertIn("scripts/run_cuda_adacode_offload.py", text)
         self.assertIn("results/async_adacode_colab_t4.json", text)
 
+    def test_phase0_colab_notebook_structure(self) -> None:
+        nb_path = ROOT / "notebooks" / "phase0_adacode_colab.ipynb"
+        self.assertTrue(nb_path.is_file(), f"missing notebook: {nb_path}")
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        cells = nb.get("cells")
+        self.assertIsInstance(cells, list)
+        self.assertGreaterEqual(len(cells), 6)
+
+        code_sources: list[str] = []
+        for cell in cells:
+            src = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
+            if cell["cell_type"] == "code":
+                self.assertIn("execution_count", cell)
+                self.assertIn("outputs", cell)
+                code_sources.append(src)
+
+        joined_code = "\n".join(code_sources)
+        for snippet in (
+            "torch.cuda.get_device_name",
+            "cmake -S native -B native/build",
+            "test_runtime",
+            "bench_phase0",
+            "unittest discover -s tests",
+            "scripts/run_cuda_adacode_offload.py",
+            "scripts/run_1f1b_offload_bench.py",
+            "--bf16-fallback auto",
+            "results/phase0_cuda_offload.json",
+            "results/phase1_1f1b_bench.json",
+            "files.download",
+        ):
+            self.assertIn(snippet, joined_code, f"missing phase0 notebook snippet: {snippet}")
+
 
 if __name__ == "__main__":
     unittest.main()
