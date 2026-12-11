@@ -1054,6 +1054,25 @@ class TestAsyncPhase0Features(unittest.TestCase):
         self.assertEqual(offloader._live_pinned, 0)
         self.assertEqual(offloader._live_compressed, 0)
 
+    def test_async_raw_uncapped_by_staging_budget_regression(self) -> None:
+        torch = self._require_runtime()
+        model = torch.nn.Module()
+        tensors = [torch.randn(2048, dtype=torch.bfloat16) for _ in range(4)]
+
+        with AsyncCudaAdaCodeOffload(
+            model,
+            mode="async_raw",
+            prefetch_depth=1,
+            staging_budget_bytes=4096,
+            _backend=_FakeCudaBackend(),
+        ) as offloader:
+            packed = [offloader._pack(t) for t in tensors]
+            for orig, pkg in reversed(list(zip(tensors, packed))):
+                got = offloader._unpack(pkg)
+                self.assertTrue(torch.equal(got.view(torch.uint16), orig.view(torch.uint16)))
+            offloader.end_step()
+            self.assertEqual(offloader.stats.staging_backpressure_waits, 0)
+
 
 class TestChunkCodecSession1F1B(unittest.TestCase):
     def test_1f1b_non_lifo_autograd_loss_and_3way_admission(self) -> None:

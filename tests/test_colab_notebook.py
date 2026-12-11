@@ -82,7 +82,8 @@ class TestColabNotebook(unittest.TestCase):
             "scripts/run_cuda_adacode_offload.py",
             "scripts/run_1f1b_offload_bench.py",
             "--bf16-fallback auto",
-            "results/phase0_cuda_offload.json",
+            "--output results/phase0_cuda_offload.json",
+            "--html results/phase0_cuda_offload.html",
             "results/phase1_1f1b_bench.json",
             "files.download",
         ):

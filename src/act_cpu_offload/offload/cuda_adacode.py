@@ -168,10 +168,11 @@ class CudaAdaCodeOffload:
         if self._staging_pool is None:
             import torch
 
+            # Sync offload does not move raw buffers asynchronously during forward, so keep slab reuse unbounded.
             self._staging_pool = PinnedStagingPool(
                 _SyncPinBackend(torch),
                 pin_memory=self.pin_memory,
-                budget_bytes=self.staging_budget_bytes,
+                budget_bytes=0,
             )
         return self._staging_pool
 

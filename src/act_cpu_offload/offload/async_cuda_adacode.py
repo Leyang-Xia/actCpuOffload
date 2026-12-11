@@ -1493,7 +1493,7 @@ class AsyncCudaAdaCodeOffload:
         self._staging_pool = PinnedStagingPool(
             backend,
             pin_memory=self.pin_memory,
-            budget_bytes=self.staging_budget_bytes,
+            budget_bytes=self.staging_budget_bytes if self.mode == "async_adacode" else 0,
         )
         self._use_native_store_active = (
             self.mode == "async_adacode" and self.codec is None and self.use_native_store
