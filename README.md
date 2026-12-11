@@ -34,6 +34,7 @@ JSON 和 HTML 把四类数分开：GPU `max_memory_allocated`、未压缩 D2H/H2
 
 - 同步三模式本地 RTX 5070 Ti 归档页面：[docs/cuda_adacode_offload.html](docs/cuda_adacode_offload.html)
 - 异步五模式与大激活实测报告（Colab T4 & 9800X3D + RTX 5070 Ti）：[docs/async_adacode_experiment_report.md](docs/async_adacode_experiment_report.md)（T4 页面：[docs/async_adacode_colab_t4.html](docs/async_adacode_colab_t4.html)，5070 Ti S0 页面：[docs/async_adacode_5070ti_s0.html](docs/async_adacode_5070ti_s0.html)，5070 Ti S2 大激活页面：[docs/async_adacode_5070ti_s2.html](docs/async_adacode_5070ti_s2.html)，Colab 复现指南：[docs/async_adacode_colab.md](docs/async_adacode_colab.md)，Notebook：[notebooks/async_adacode_colab_t4.ipynb](notebooks/async_adacode_colab_t4.ipynb)）
+- **Phase 0（C++17 HostStore + 2-Stage 异步预取 + 去重）与 Phase 1（1F1B `ChunkCodecSession`）Colab T4 实测报告**：[docs/phase0_phase1_colab_t4_report.md](docs/phase0_phase1_colab_t4_report.md)（T4 交互报告：[docs/phase0_colab_t4_cuda_offload.html](docs/phase0_colab_t4_cuda_offload.html)，Colab Notebook：[notebooks/phase0_adacode_colab.ipynb](notebooks/phase0_adacode_colab.ipynb)）
 
 ---
 
@@ -44,6 +45,8 @@ actCpuOffload/
 ├── docs/
 │   ├── activation_adacode_experiment_report.md  # 4 架构 GPU 真机训练卸载与 AdaCode 综合实验报告
 │   ├── async_adacode_experiment_report.md       # Colab T4 异步 AdaCode 预取五模式实测报告与根因剖析
+│   ├── phase0_phase1_colab_t4_report.md         # Phase 0 C++17 HostStore + Phase 1 1F1B Colab T4 实测报告
+│   ├── megatron_adacode_integration_design.md   # Megatron-Core 细粒度卸载 + AdaCode 融合设计与 Phase 0-3 路线图
 │   ├── async_adacode_colab.md                   # Colab T4 复现手册（配套 notebooks/async_adacode_colab_t4.ipynb）
 │   ├── adacode_cpp_optimization_report.md       # C++17 AdaCode 优化、LZ4/Zstd/zlib 对比与硬件化分析
 │   ├── adacode_analysis.md         # [Priority #1] AdaCode 机制拆解、算法缺口与 CPU 适配分析
