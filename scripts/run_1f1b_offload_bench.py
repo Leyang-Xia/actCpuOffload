@@ -296,6 +296,7 @@ def run_1f1b_mode(
             stage_outputs.pop((s, mb_idx), None)
             session.on_group_commit_backward(gk)
 
+    stats: dict[str, Any] | None = None
     try:
         with session:
             for step in range(args.warmup + args.steps):
@@ -340,10 +341,16 @@ def run_1f1b_mode(
                 if step >= args.warmup:
                     step_losses.append(total_loss)
                     step_times.append(elapsed)
+            # Snapshot runtime counters before the context manager closes the
+            # session: __exit__ calls close(), which drops the native arena and
+            # staging pool and nulls host_store, so a later stats() call reports
+            # zero peak residency and pool reuse telemetry.
+            stats = session.stats()
     finally:
         session.close()
 
-    stats = session.stats()
+    if stats is None:
+        raise RuntimeError("ChunkCodecSession ended without a statistics snapshot")
     gpu_peak = int(torch.cuda.max_memory_allocated(device)) if use_cuda else 0
     return {
         "mode": mode,
