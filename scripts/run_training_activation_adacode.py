@@ -15,8 +15,10 @@ import argparse
 from array import array
 from dataclasses import dataclass, field
 import gc
+import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
@@ -161,6 +163,207 @@ def tensor_to_bf16_u16_cpu(value: torch.Tensor) -> tuple[np.ndarray, tuple[int, 
     tensor = value.detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
     bits = tensor.view(torch.uint16).numpy().astype(np.uint16, copy=False)
     return bits, tuple(int(x) for x in tensor.shape)
+
+
+_DTYPE_EXT = {
+    "bfloat16": "bf16",
+    "float32": "f32",
+    "float16": "f16",
+    "float64": "f64",
+    "bool": "bool",
+    "int8": "i8",
+    "uint8": "u8",
+    "int16": "i16",
+    "int32": "i32",
+    "int64": "i64",
+    "uint16": "u16",
+    "uint32": "u32",
+    "uint64": "u64",
+}
+
+
+def _safe_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]+", "_", name.strip())
+    return cleaned or "unknown"
+
+
+def model_dump_dirname(model_id: str) -> str:
+    return _safe_name(model_id.split("/")[-1])
+
+
+def _export_tensor(tensor: torch.Tensor) -> tuple[np.ndarray, str, str]:
+    """Copy one activation to a little-endian numpy array plus a storage tag."""
+    dtype = str(tensor.dtype).replace("torch.", "")
+    cpu = tensor.detach()
+    if cpu.device.type != "cpu":
+        cpu = cpu.to("cpu")
+    cpu = cpu.contiguous()
+    if cpu.dtype == torch.bfloat16:
+        return cpu.view(torch.uint16).numpy(), dtype, "uint16_le_bitpattern"
+    return cpu.numpy(), dtype, "native_le"
+
+
+class ActivationDumper:
+    """Stream unique activations to per-operator files under one model directory."""
+
+    def __init__(self, root: Path, *, model_id: str, arch: str) -> None:
+        self.root = root
+        self.model_id = model_id
+        self.arch = arch
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.nbytes = 0
+        self._handles: dict[str, Any] = {}
+        self._indexes: dict[str, Any] = {}
+        self._meta: dict[str, dict[str, Any]] = {}
+        self._closed = False
+
+    def append_forward_bf16(
+        self,
+        operator: str,
+        layer: int,
+        bits: np.ndarray,
+        shape: tuple[int, ...],
+        step: int,
+    ) -> None:
+        self._append(
+            split="forward",
+            operator=operator,
+            layer=layer,
+            step=step,
+            array=np.asarray(bits, dtype=np.uint16),
+            dtype="bfloat16",
+            storage="uint16_le_bitpattern",
+            shape=shape,
+        )
+
+    def append_saved(self, operator: str, tensor: torch.Tensor, step: int) -> None:
+        if tensor.numel() == 0:
+            return
+        array, dtype, storage = _export_tensor(tensor)
+        self._append(
+            split="saved",
+            operator=operator,
+            layer=None,
+            step=step,
+            array=array,
+            dtype=dtype,
+            storage=storage,
+            shape=tuple(int(x) for x in tensor.shape),
+        )
+
+    def _append(
+        self,
+        *,
+        split: str,
+        operator: str,
+        layer: int | None,
+        step: int,
+        array: np.ndarray,
+        dtype: str,
+        storage: str,
+        shape: tuple[int, ...],
+    ) -> None:
+        if array.size == 0:
+            return
+        ext = _DTYPE_EXT.get(dtype, _safe_name(dtype))
+        op = _safe_name(operator)
+        if split == "forward":
+            rel = f"forward/{op}/layer_{int(layer):02d}.{ext}"
+        else:
+            rel = f"saved/{op}.{ext}"
+        handle, index, meta = self._open(rel, split, op, layer, dtype, storage)
+        raw = np.ascontiguousarray(array).tobytes()
+        offset = meta["nbytes"]
+        handle.write(raw)
+        meta["hasher"].update(raw)
+        meta["nbytes"] = offset + len(raw)
+        meta["tensors"] += 1
+        self.nbytes += len(raw)
+        index.write(json.dumps({
+            "step": int(step),
+            "layer": None if layer is None else int(layer),
+            "operator": op,
+            "split": split,
+            "dtype": dtype,
+            "storage": storage,
+            "shape": [int(x) for x in shape],
+            "offset": int(offset),
+            "nbytes": len(raw),
+        }, ensure_ascii=False) + "\n")
+
+    def _open(
+        self,
+        rel: str,
+        split: str,
+        operator: str,
+        layer: int | None,
+        dtype: str,
+        storage: str,
+    ) -> tuple[Any, Any, dict[str, Any]]:
+        handle = self._handles.get(rel)
+        if handle is not None:
+            return handle, self._indexes[rel], self._meta[rel]
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("wb", buffering=8 * 1024 * 1024)
+        index = Path(str(path) + ".index.jsonl").open("w", encoding="utf-8")
+        meta = {
+            "path": rel,
+            "split": split,
+            "operator": operator,
+            "layer": layer,
+            "dtype": dtype,
+            "storage": storage,
+            "nbytes": 0,
+            "tensors": 0,
+            "hasher": hashlib.sha256(),
+        }
+        self._handles[rel] = handle
+        self._indexes[rel] = index
+        self._meta[rel] = meta
+        return handle, index, meta
+
+    def finish(self, extra: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("ActivationDumper.finish() called twice")
+        self._closed = True
+        for handle in self._handles.values():
+            handle.close()
+        for index in self._indexes.values():
+            index.close()
+        files = []
+        for meta in self._meta.values():
+            files.append({
+                "path": meta["path"],
+                "index": meta["path"] + ".index.jsonl",
+                "split": meta["split"],
+                "operator": meta["operator"],
+                "layer": meta["layer"],
+                "dtype": meta["dtype"],
+                "storage": meta["storage"],
+                "nbytes": meta["nbytes"],
+                "tensors": meta["tensors"],
+                "sha256": meta["hasher"].hexdigest(),
+            })
+        files.sort(key=lambda item: item["path"])
+        manifest = {
+            "model_id": self.model_id,
+            "arch": self.arch,
+            **extra,
+            "format": {
+                "bfloat16": "raw little-endian uint16 bit patterns, one concatenated stream per file",
+                "other_dtypes": "raw little-endian values in the recorded dtype",
+                "index": "JSONL, one record per tensor, byte offset into the sibling data file",
+                "forward": "module outputs cast to BF16, captured on the same steps as the report",
+                "saved": "unique autograd saved tensors after weight exclusion and storage dedup, original dtype",
+            },
+            "nbytes": self.nbytes,
+            "files": files,
+        }
+        (self.root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._handles.clear()
+        self._indexes.clear()
+        return manifest
 
 
 def _reservoir_merge(existing: np.ndarray, incoming: np.ndarray, cap: int, rng: np.random.Generator) -> np.ndarray:
@@ -422,11 +625,13 @@ class SavedTensorOffloadProfiler:
         *,
         sample_cap: int = 32768,
         offload_to_cpu: bool = True,
+        dumper: ActivationDumper | None = None,
     ) -> None:
         self.model = model
         self.arch = arch
         self.sample_cap = sample_cap
         self.offload_to_cpu = offload_to_cpu
+        self.dumper = dumper
 
         self.param_ptrs: set[int] = set()
         self.module_stack: list[tuple[str, str]] = []
@@ -576,10 +781,14 @@ class SavedTensorOffloadProfiler:
             if self.offload_to_cpu and orig_dev.type == "cuda":
                 cpu_tensor = tensor.detach().to("cpu")
                 self.offloaded_cpu_bytes += nbytes
+                if is_unique_slice and self.dumper is not None and tensor.dtype != torch.bfloat16:
+                    self.dumper.append_saved(cat, cpu_tensor, self.current_step)
                 if is_unique_slice and tensor.dtype == torch.bfloat16:
                     self._record_unique_bf16(cat, cpu_tensor)
                 return ("offloaded", cpu_tensor, orig_dev)
 
+            if is_unique_slice and self.dumper is not None and tensor.dtype != torch.bfloat16:
+                self.dumper.append_saved(cat, tensor, self.current_step)
             if is_unique_slice and tensor.dtype == torch.bfloat16:
                 self._record_unique_bf16(cat, tensor)
             return ("kept", tensor, orig_dev)
@@ -596,6 +805,8 @@ class SavedTensorOffloadProfiler:
         return self
 
     def _record_unique_bf16(self, cat: str, cpu_or_dev_tensor: torch.Tensor) -> None:
+        if self.dumper is not None:
+            self.dumper.append_saved(cat, cpu_or_dev_tensor, self.current_step)
         bits, shape = tensor_to_bf16_u16_cpu(cpu_or_dev_tensor)
         self._cur_step_stats["unique_bf16_bytes"] += int(bits.size) * 2
         agg = self.cat_aggs.get(cat)
@@ -628,6 +839,8 @@ def attach_forward_hooks(
     aggs: dict[str, Aggregate],
     sample_cap: int,
     enabled_flag: list[bool],
+    dumper: ActivationDumper | None = None,
+    step_holder: list[int] | None = None,
 ) -> list[Any]:
     """Attach architecture-specific forward activation hooks mirroring Qwen3-0.6B style."""
     handles: list[Any] = []
@@ -639,6 +852,15 @@ def attach_forward_hooks(
         if t is None or not t.is_floating_point():
             return
         bits, shape = tensor_to_bf16_u16_cpu(t)
+        if dumper is not None:
+            layer_name, op_name = key.split(".", 1)
+            dumper.append_forward_bf16(
+                op_name,
+                int(layer_name.split("_")[1]),
+                bits,
+                shape,
+                step_holder[0] if step_holder else 0,
+            )
         agg = aggs.get(key)
         if agg is None:
             agg = Aggregate(sample_cap=sample_cap, seed=777 + len(aggs))
@@ -1134,18 +1356,43 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
 
     forward_aggs: dict[str, Aggregate] = {}
     forward_capture_enabled = [False]
-    fwd_handles = attach_forward_hooks(model, args.arch, forward_aggs, args.sample_cap, forward_capture_enabled)
+    step_holder = [0]
+    dumper: ActivationDumper | None = None
+    if getattr(args, "dump_dir", None):
+        dumper = ActivationDumper(
+            Path(args.dump_dir) / model_dump_dirname(args.model_id),
+            model_id=args.model_id,
+            arch=args.arch,
+        )
+    fwd_handles = attach_forward_hooks(
+        model,
+        args.arch,
+        forward_aggs,
+        args.sample_cap,
+        forward_capture_enabled,
+        dumper,
+        step_holder,
+    )
 
-    profiler = SavedTensorOffloadProfiler(model, args.arch, sample_cap=args.sample_cap, offload_to_cpu=True)
+    profiler = SavedTensorOffloadProfiler(
+        model,
+        args.arch,
+        sample_cap=args.sample_cap,
+        offload_to_cpu=True,
+        dumper=dumper,
+    )
     profiler.install_stack_hooks()
 
     training_steps: list[dict[str, Any]] = []
     capture_steps = {0, max(0, args.steps - 1)}
+    completed = False
+    dump_manifest: dict[str, Any] | None = None
 
     try:
         for step in range(args.steps):
             optimizer.zero_grad(set_to_none=True)
             batch = {k: v.to(device) for k, v in batches[step].items()}
+            step_holder[0] = step
             forward_capture_enabled[0] = step in capture_steps
             profiler.begin_step(step)
             t0 = time.perf_counter()
@@ -1169,10 +1416,54 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
                 "step_time_s": dt,
                 **profiler.step_summary[-1],
             })
+            if dumper is not None:
+                print(
+                    f"  step {step} dumped {dumper.nbytes / 1e9:.2f} GB cumulative in {dt:.1f}s",
+                    flush=True,
+                )
+        completed = True
     finally:
         profiler.remove_stack_hooks()
         for h in fwd_handles:
             h.remove()
+        if dumper is not None and not dumper._closed:
+            dump_manifest = dumper.finish({
+                "complete": completed,
+                "gpu_name": torch.cuda.get_device_name(device),
+                "peak_vram_bytes": int(torch.cuda.max_memory_allocated(device)),
+                "steps": args.steps,
+                "batch_size": args.batch_size,
+                "seq_len": args.seq_len if args.arch != "vit" else 197,
+                "capture_steps": sorted(capture_steps),
+                "training_steps": training_steps,
+                "recapture_note": (
+                    "Original GPU runs stored histograms only. This directory is a fresh capture "
+                    "with the same script, corpus, seed (torch.manual_seed(2026)), and hyperparameters."
+                ),
+            })
+
+    if getattr(args, "dump_only", False):
+        peak_vram_bytes = int(torch.cuda.max_memory_allocated(device))
+        gpu_name = torch.cuda.get_device_name(device)
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        summary = {
+            "dump_only": True,
+            "model_id": args.model_id,
+            "arch": args.arch,
+            "gpu_name": gpu_name,
+            "peak_vram_bytes": peak_vram_bytes,
+            "dump_dir": None if dumper is None else str(dumper.root),
+            "nbytes": 0 if dump_manifest is None else dump_manifest["nbytes"],
+            "n_files": 0 if dump_manifest is None else len(dump_manifest["files"]),
+            "complete": completed,
+            "training_steps": training_steps,
+        }
+        out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        del model, optimizer, batches
+        gc.collect()
+        torch.cuda.empty_cache()
+        return summary
 
     peak_vram_bytes = int(torch.cuda.max_memory_allocated(device))
     gpu_name = torch.cuda.get_device_name(device)
@@ -1349,9 +1640,19 @@ def main() -> int:
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--sample-cap", type=int, default=32768)
     parser.add_argument("--codec-sample-cap", type=int, default=16384)
+    parser.add_argument("--dump-dir", default=None, help="Write per-operator activation files under this directory.")
+    parser.add_argument("--dump-only", action="store_true", help="Skip codec evaluation after dumping activations.")
     args = parser.parse_args()
+    if args.dump_only and not args.dump_dir:
+        parser.error("--dump-only requires --dump-dir")
 
     res = run_experiment(args)
+    if args.dump_only:
+        print(
+            f"[{res['arch']}] {res['model_id']} dumped {res['nbytes'] / 1e9:.2f} GB "
+            f"in {res['n_files']} files -> {res['dump_dir']}"
+        )
+        return 0
     fwd = res["forward_hook_summary"]
     sv = res["saved_tensors_summary"]
     mc = sv["multi_codec_byte_weighted_cr"]
