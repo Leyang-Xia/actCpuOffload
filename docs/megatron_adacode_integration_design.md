@@ -111,6 +111,26 @@
   2. **未埋点的每步 `600` 个 `enable_timing=True` CUDA Event 驱动开销**；
   3. **源码实查发现的真实步间资源泄漏**：`self._records`（[async_cuda_adacode.py:606](../src/act_cpu_offload/offload/async_cuda_adacode.py#L606)）与 `self._scheduler._handles`（[async_cuda_adacode.py:590](../src/act_cpu_offload/offload/async_cuda_adacode.py#L590)）在常规训练循环步间从未清理（仅在 `reset_measurements()` 或 `__exit__()` 清空），导致每一步在内存中**永久泄漏 `150` 条 `_TensorRecord` 及其持有的 `300` 个计时 `cudaEvent_t`（`d2h_start_event`/`d2h_end_event`）**，驱动事件池随步数线性膨胀。
 
+#### 2.3.1 本机复核实测：上述三条归因均不成立，退化由**无界活跃锁页驻留**触发
+
+P0-4 的步尾 `_reap_completed_h2d(wait=True)` 与 `_records` 清理已通过 `end_step()` 接入训练循环（[run_cuda_adacode_offload.py:335](../scripts/run_cuda_adacode_offload.py#L335)），但 S2 `async_raw` 仍然退化，且**比修复前更差**：`steps=3` 均值 `4.222 s`（步时 `[3.605, 1.770, 7.292] s`），`steps=6` 均值 `13.692 s`（步时 `[4.196, 24.710, 2.716, 7.112, 27.321, 16.096] s`，p95 `26.669 s`）。因此退化**不是**步间事件/记录泄漏所致。逐项隔离实测（同一台 5070 Ti / WSL2）：
+
+| 假设 | 隔离实验 | 实测结果 | 判定 |
+|---|---|---|---|
+| 锁页 DMA 带宽不足 | 2 GiB 锁页、64 MiB × 32 次 D2H | 默认流 `49.4–49.6 GB/s`，旁路流 `52.8 GB/s` | **排除** |
+| slab 数量 / 首触惩罚 | 1 块 vs 32 块独立锁页 slab；首次 vs 二次写入 | 两者无差异；首触 `21.3 GB/s` vs 二次 `48.3 GB/s`（仅 2×） | **排除** |
+| 旁路流本身 | 同一份数据走默认流与 `_d2h_stream` | `49.4` vs `52.8 GB/s`（旁路流更快） | **排除** |
+| 宿主内存压力 | 坏跑期间每 0.5 s 采样 `free` 与 `/proc/pressure/memory` | 可用内存稳定 `9.7 GiB`，PSI `avg10 ≤ 0.30`，swap 未动用 | **排除** |
+| 锁页池分配器抖动 | `PinnedStagingPool` 命中率 | `hits=606 / misses=101`，**misses 全部落在预热步** | **排除** |
+| 控制面 per-record 开销 | 90 记录/步、24 MiB 总锁页 | 步时 `31–65 ms` 平稳 | **排除** |
+| 锁页体积本身 | 同步 `raw` 峰值锁页 `11058 MiB` | 步时 `0.945 s` 平稳（p50 `0.9465` / p95 `0.9473`） | **排除** |
+
+**真实变量是活跃锁页驻留量**：同一配置在 `4 GiB` 活跃锁页（`batch=8`）下完全健康——步时 `[0.261, 0.260, 0.261, 0.260] s`，开启 `--event-timing` 后 GPU 侧 `d2h_time_s = 0.299 s` / `h2d_time_s = 0.292 s`（折合 **52 GB/s**）；而 `8 GiB` 活跃锁页（`batch=16`）下退化为 `4–27 s` 的无规律震荡。阈值落在 `4 GiB` 与 `8 GiB` 之间，且**同步路径不受影响**。
+
+**推论（有界池是性能前提，而非仅内存口径）**：`async_adacode` 在同一 S2 配置下仅驻留 `1561 MiB` 锁页即达 `0.827 s/step`（[async_adacode_5070ti_s2_rerun.json](async_adacode_5070ti_s2_rerun.json)），正是因为其锁页 staging 在编码完成后立即归还 arena，不等反向 H2D。
+
+**但有界预算无法直接套用到 `async_raw`**：该模式下锁页缓冲**就是**存储本身，仅在反向 H2D 完成后才释放（`_reap_completed_h2d`），前向期间不存在任何可回收的 H2D，故 `PinnedStagingPool` 的 D2H 背压只能空转到 `acquire(timeout_s=5.0)` 超时。实测把 `--staging-budget-mib` 施加于 `async_raw` 后，即使在总锁页仅 `24 MiB` 的极小规模上也会挂死（`> 90 s` 无输出）。这是语义层面的不兼容，**不是**调参问题。
+
 ---
 
 ### 2.4 1×RTX 5070 Ti 与 8×H100 的 `GB/s` 与 DRAM 带宽预算（含 RFO 修正与 Phase 0 门槛）
@@ -195,11 +215,11 @@ flowchart TB
 
 ### 3.2 真实上游路径、类与方法映射（基于 Megatron-Core 上游源码核查）
 
-在最新 Megatron-Core 上游中，Fine-Grained Activation Offloading（FGAO）核心源码位于 `megatron/core/activation_policy/offload/`（原 `megatron/core/pipeline_parallel/` 下的同名文件已改为兼容导入 shim）：
+在最新 Megatron-Core 上游中，Fine-Grained Activation Offloading（FGAO）核心源码位于 `megatron/core/activation_policy/offload/`（原 `megatron/core/pipeline_parallel/` 下的同名文件已改为兼容导入 shim）。**注意：本机实际安装的 PyPI `megatron-core==0.20.1` 尚未做该迁移**——FGAO 仍在 `megatron/core/pipeline_parallel/fine_grained_activation_offload.py`，且**不存在** `megatron.core.activation_policy` 包（实测 `ModuleNotFoundError`）。下文凡引用路径者均以 0.20.1 的 `pipeline_parallel/` 为准，`activation_policy/offload/` 仅作为后续上游版本的兼容说明。
 
 1. **核心文件路径**
-   - `megatron/core/activation_policy/offload/fine_grained_activation_offload.py`（及 `megatron/core/pipeline_parallel/fine_grained_activation_offload.py` shim）
-   - `megatron/core/activation_policy/offload/pinned_activation_buffer.py`（及 `megatron/core/pipeline_parallel/pinned_activation_buffer.py` shim）
+   - `megatron/core/pipeline_parallel/fine_grained_activation_offload.py`（0.20.1 实际路径；更新版上游迁至 `megatron/core/activation_policy/offload/`）
+   - `megatron/core/pipeline_parallel/pinned_activation_buffer.py`
 2. **核心类与生命周期入口**
    - **`PipelineOffloadManager`（全局单例）**：负责 `get_instance()`、`reset_instance()`、`init_model_chunk_offload_handler(...)`、`flush()`、`reset(process_group)`、`post_warmup_callback(process_group)`、`pop_forward_chunk(name)`、`pop_backward_chunk(name)`、`front_backward_chunk(name)`、`push_offload_groups` / `flush_delayed_groups`，并在 `__enter__`/`__exit__` 内进入 `saved_tensors_hooks(on_save_for_backward, on_get_saved_tensor)` 同时设置 `mcore.extensions.transformer_engine.cpu_offload.CPUOffloadEnabled`，拥有独立的 `_d2h_stream` 与 `_h2d_stream`。
    - **`ChunkOffloadHandler`（按 microbatch / model chunk 实例化）**：提供 `tensor_push`、`tensor_pop`、`on_group_start_forward`、`on_group_commit_forward`、`bulk_offload`、`bulk_offload_group`、`should_bulk_offload`、`on_group_start_backward`、`on_group_commit_backward`、`bulk_reload`、`bulk_reload_group`、`pre_reload_last_layer`、`offload`、`reload`。其中当 view 覆盖率 $\ge 0.5$（`BASE_OFFLOAD_MIN_COVERAGE`）时直接搬运 flat `untyped_storage()` + `(size, stride, offset)`，更小的非连续切片则调 `.contiguous()`。
@@ -236,6 +256,8 @@ flowchart TB
    - **及时回收**：在每个 `on_group_commit_backward` / `_reset_activation_offload`（`schedules.py` step 边界）触发 `_reap_completed_h2d` 回收锁页 slab 并清理已消费记录与事件。
 
 > **轻量化跨框架兼容**：由于 `CompressedHostStore` / `ChunkCodecSession` 只消费 `(group_key, tensor_ptrs, d2h_event, h2d_stream, t_need_hint)`，后续仅需约 150–200 行薄适配器即可对接 **TE v2 `TensorGroup`**（挂入 `TensorGroupProcessor` / `ManualOffloadSynchronizer`）或 **TorchTitan `ActivationStore`**（挂入 `_pack` 的 `StorageWeakRef` 组与 `_reload_group(i)`）。
+
+> **接缝面经源码核查比原设计更小**：真正承载宿主侧存储的只有 `ChunkOffloadHandler.offload(src_tensor, pin_memory, use_cpu_pool)`（分配 CPU 备份并 `copy_(non_blocking=True)`）与 `ChunkOffloadHandler.reload(state, non_blocking)`（分配 GPU 张量、`copy_` 回传、归还 CPU 池）两个方法。组级 `_offload_event` / `_reload_event` 的记录与等待、`bulk_offload_group` / `bulk_reload_group` 的流编排、以及 1F1B/VPP 的微批次交错顺序全部可保持原生不动。因此适配器只需替换这两个方法，外加在 `on_group_start_backward` / `pre_reload_last_layer` 处触发 Stage 1 纯 CPU 预解码，无需触碰 `schedules.py`。
 
 ---
 
@@ -317,7 +339,10 @@ flowchart TB
    - 沿用 [async_adacode_experiment_report.md:171-225](async_adacode_experiment_report.md#L171-L225) 的 S2 配置（`batch=16, seq=1024, hidden=1536, layers=16`，独立子进程规避 WSL2 跨模式 `CUDACachingHostAllocator` 滞留）及 S3-A `L=24` 边界验证。
    - **Phase 0 准出硬门槛**：
      1. **数值与完备性**：全模式 `loss_end` 与 `resident` 绝对差 **`0.0`**，`packed_tensors == unpacked_tensors`。
-     2. **消除 `async_raw` 退化**：S2 `async_raw` 步时从 `3.000 s` 压回 **`<= 0.95–1.05 s/step`**（逼近或优于同步 `raw` `0.924 s`）。
+     2. **S2 性能对照基线改用有界路径（门槛重写）**：~~消除 `async_raw` 退化：S2 `async_raw` 步时从 `3.000 s` 压回 `<= 0.95–1.05 s/step`~~ —— 经 §2.3.1 实测，该门槛**不可达且归因错误**：`async_raw` 的锁页缓冲即存储、仅在反向 H2D 后释放，无界驻留是其固有语义，无法套用有界预算（施加后极小规模即挂死）。改为以下可验证口径：
+        - **`async_raw` 基线仅在活跃锁页 `<= 4 GiB` 的规模上有效**（`batch=8` 实测 `0.261 s/step` 平稳）；S2 及以上规模**不再以 `async_raw` 作为性能基线**，报告中须显式标注该限制。
+        - **S2 对照基线改用**：同步 `raw`（`0.945 s/step`，锁页 `11058 MiB`）与有界 `async_adacode`（`0.827 s/step`，锁页 `1561 MiB`）。
+        - **新增硬门槛**：`async_adacode` 的活跃锁页驻留须保持有界（`peak_pinned_bytes <= staging_budget`），因为在本平台上无界驻留是性能退化源而非仅内存口径。
      3. **内核微基准与 S2 去重端到端 Pareto 双档门槛（拆开纯内核速率与端到端策略权衡）**：
         - **3a（纯内核 1-Pass 零拷贝微基准）**：9800X3D 8 核对 48/192 MiB 载荷走 1-Pass 零拷贝（含 NT Store / L3 分块）聚合有效编码速率由 `~1.6 GB/s` 跃升至 **`>= 20–24 GB/s`**（单核有效速率从 `0.266–0.281 GB/s/core` 提升至 **`>= 2.5–3.5 GB/s/core`**，提升 **9×–13×**）。
         - **3b（S2 去重后 7.55 GiB BF16 端到端 Pareto 双档）**：
@@ -336,6 +361,8 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 - **PyPI 依赖冲突与 `sm_120` 源码构建陷阱**：
   - PyPI 上的 `megatron-core==0.20.1`（`[te]` extra）与 `transformer-engine-torch >= 2.14.0` 硬编码依赖 `transformer_engine_cu13` 且 `transformer_engine_torch` 仅提供 sdist；而 PyPI 最后一版 `cu12` 轮子（`2.13.0`）低于 FGAO + TE CUDA Graphs 所要求的 `>= 2.14.0`。
   - **正确装法**：安装 `megatron-core` 时**不带 `[te]`**（核心仅依赖 `torch>=2.6.0, numpy, packaging`），并针对本机 `CUDA 12.8` 从源码编译 `TransformerEngine`：`NVTE_RELEASE_BUILD=0` 配合 `--no-build-isolation`，必须设置 **`NVTE_CUDA_ARCHS=120`**、**`NVTE_WITH_NCCL_EP=0`**（跳过 NCCL EP 子模块并规避 `libcuda.so.1` 链接报错 `#3381`），并严格限制 **`MAX_JOBS=2` 或 `3`**（默认 8 核并发编译 `nvcc` 模板必然在 `22.87 GiB` 宿主机触发 RAM OOM 杀进程）。
+  - **实测结论：接缝验证本身不需要 TE，上述源码编译可推迟到真实 TE 算子接入阶段**。FGAO 生命周期中唯一的 TE 依赖是 `PipelineOffloadManager.__enter__`/`__exit__` 里对 `megatron.core.extensions.transformer_engine.cpu_offload.CPUOffloadEnabled` 布尔标志的翻转（`megatron/core/pipeline_parallel/fine_grained_activation_offload.py` 的 `__enter__`/`__exit__`，0.20.1 约在第 840 / 854 行），桩掉该模块即可驱动真实的 `PipelineOffloadManager` / `ChunkOffloadHandler`。已由 [scripts/run_megatron_fgao_seam_smoke.py](../scripts/run_megatron_fgao_seam_smoke.py) 验证（`batch=4, seq=512, hidden=1024, layers=8`）：`resident` `19.31 ms` / `836.6 MiB` vs `fgao` `34.01 ms` / `576.4 MiB`，稳态卸载 `616.2 MiB/step`，`loss_end` 绝对差 **`0.0`**。
+  - **建模陷阱**：`post_warmup_callback` 的 reload margin 取自 `get_max_deduplicated_groups()`，即**不同组名的个数**，并为每个组名保留最后一组在 GPU。若每个 layer 使用互不相同的组名，margin 会等于组总数导致**全部留在 GPU、稳态零卸载**；必须与 Megatron 一致，让少量模块名（`attn_norm` / `qkv_linear` / `mlp_norm` 等）跨层重复。
 - **`sm_120` 运行时与 WSL2 WDDM 锁页规避**：
   - **规避 TE `#3299`**：RTX 5070 Ti（`sm_120`）每 block 仅 100 KB 共享内存（低于数据中心 `sm_100`），TE 的 `is_supported_by_CC_100()` 在 FP32 输入下调度 `cast_gated_tma` 会报 `CUDA error: invalid argument`——本地训练**必须全程运行 `bf16`/`fp16`**。
   - **单卡不可用项**：`fused_moe_op` 卸载依赖 `moe_megakernel_backend="te"`，而后者硬要求 `EP >= 2`（`transformer_config.py:2011`），单卡无法验证该具体 op（可用普通 `TEGroupedMLP` 的 `expert_fc1`/`moe_act`/`fused_group_mlp` 替代）。
