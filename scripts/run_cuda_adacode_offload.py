@@ -580,7 +580,7 @@ def main() -> int:
         default="all",
     )
     parser.add_argument("--output", default="results/cuda_adacode_offload.json")
-    parser.add_argument("--html", default="docs/cuda_adacode_offload.html")
+    parser.add_argument("--html", default="results/cuda_adacode_offload.html")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--warmup", type=int, default=1)
@@ -606,7 +606,11 @@ def main() -> int:
     parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")
     parser.add_argument("--no-pin-memory", action="store_true")
     parser.add_argument("--skip-operators", action="store_true")
-    parser.add_argument("--no-archive", action="store_true")
+    parser.add_argument(
+        "--no-archive",
+        action="store_true",
+        help="Deprecated no-op flag retained for CLI compatibility; artifacts write only to --output and --html.",
+    )
     args = parser.parse_args()
     if args.steps < 1 or args.warmup < 0:
         raise SystemExit("--steps must be >= 1 and --warmup must be >= 0")
@@ -663,9 +667,6 @@ def main() -> int:
 
     html_path = Path(args.html)
     write_report(payload, html_path)
-    archive = ROOT / "docs" / "cuda_adacode_offload.json"
-    if not args.no_archive and archive.resolve() != output.resolve():
-        archive.write_text(output.read_text(encoding="utf-8"), encoding="utf-8")
 
     for case in results:
         stats = case["offload"]

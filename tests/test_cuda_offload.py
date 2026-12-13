@@ -783,12 +783,19 @@ class TestCudaBenchmarkSchema(unittest.TestCase):
         self.assertIn("p95 ms", page)
         self.assertIn("<svg", page)
 
-        legacy_json = Path(__file__).resolve().parents[1] / "docs" / "cuda_adacode_offload.json"
-        if legacy_json.is_file():
-            legacy_payload = json.loads(legacy_json.read_text(encoding="utf-8"))
-            legacy_html = render_html(legacy_payload)
-            self.assertIn("三组对照", legacy_html)
-            self.assertNotIn("异步预取与调度遥测", legacy_html)
+        legacy_cases = [
+            self._synthetic_case("resident", step_ms=15.0, gpu_mib=250.0, pinned_mib=0.0, compressed_mib=0.0, header_bytes=0),
+            self._synthetic_case("raw", step_ms=28.0, gpu_mib=200.0, pinned_mib=150.0, compressed_mib=0.0, header_bytes=0),
+            self._synthetic_case("adacode", step_ms=115.0, gpu_mib=200.0, pinned_mib=30.0, compressed_mib=85.0, header_bytes=2580),
+        ]
+        legacy_payload = {
+            **payload,
+            "cases": legacy_cases,
+            "comparison": _comparison(legacy_cases),
+        }
+        legacy_html = render_html(legacy_payload)
+        self.assertIn("三组对照", legacy_html)
+        self.assertNotIn("异步预取与调度遥测", legacy_html)
 
     def test_emulated_bf16_linear_preserves_bf16_activations(self) -> None:
         try:

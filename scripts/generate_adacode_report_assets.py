@@ -21,6 +21,7 @@ NATIVE_BENCH = ROOT / "results/native_bench_9800x3d.json"
 
 DOCS = ROOT / "docs"
 ASSETS = DOCS / "assets"
+REPORT_PATH = DOCS / "reports" / "activation_adacode_report.md"
 
 
 def esc(value: object) -> str:
@@ -1125,7 +1126,7 @@ def write_unified_report(
         "1. **Attention 二次项消失**：FlashAttention-2 仅保存 $(Q, K, V, O, \\text{LSE})$，经 PyTorch 底层存储去重（`q/k/v_proj` 共享输入，`o_proj` 消费 $O$）后，Attention + 2×RMSNorm 仅占约 $(8 + 4/g + 4/d_h)\\,sbh$（例如 $g=2, d_h=128$ 时约 **$10.03\\,sbh$**）。",
         "2. **SwiGLU MLP 成为绝对主体**：Eager PyTorch 执行 `down_proj(silu(gate_proj(x)) * up_proj(x))` 需保存共享输入（$2sbh$）、`gate_out`（$2\\alpha sbh$）、`silu(gate)`（$2\\alpha sbh$）、`up_out`（$2\\alpha sbh$）和 `down_proj` 输入（$2\\alpha sbh$），合计 **$(2 + 8\\alpha)\\,sbh$**（在 Qwen3 $\\alpha=3$ 下达 **$26.0\\,sbh$**，占单层理论激活 **~72.2%**）。",
         "",
-        "![Activation memory breakdown](assets/offload_operator_memory_breakdown.svg)",
+        "![Activation memory breakdown](../assets/offload_operator_memory_breakdown.svg)",
         "",
         "决定一个算子采用 **Recompute** 还是 **Offload**，取决于其**重算算术强度（FLOP/Byte）**：",
         "- **优先 Recompute**：Elementwise/SiLU/ReLU（0.5–4 FLOP/B）、RMSNorm/LayerNorm（2.5–5 FLOP/B）以及非 FA 下的 $QK^T$ Softmax；",
@@ -1161,13 +1162,13 @@ def write_unified_report(
         "",
         "面对动态生成的训练 Activation，需要编解码路径极简、支持无锁多线程并行且 100% Bit-Exact 的专用 BF16 Codec。BF16 每个值由 **1 个 sign bit、8 个 exponent bit 和 7 个 mantissa bit** 组成。AdaCode 将 sign 与 mantissa 合成为 `sign_mass`（固定 1 byte/值），仅对指数部分搜索连续窗口（宽度 $2^k-1$）：窗口内指数用 $k$-bit 短码 `exponent - base_exp + 1` 表示，窗口外指数统一写 `code=0` 并把完整 8-bit exponent 写入 `exception stream`。",
         "",
-        "![BF16 layout](assets/adacode_bf16_layout.svg)",
+        "![BF16 layout](../assets/adacode_bf16_layout.svg)",
         "",
-        "![AdaCode pipeline](assets/adacode_pipeline.svg)",
+        "![AdaCode pipeline](../assets/adacode_pipeline.svg)",
         "",
         "每 8 个值组成一个字节对齐的 Lane（占 $k$ 个 byte），每个 Block（本仓库默认 1,024 元素）保存异常值包含前缀和 `block_base`，使解码阶段可无锁并行定位 `exception stream`。同时，本仓库的 `ADAC v1` 格式增加 **`nbits = 0` Raw Fallback** 机制和 Header 中的 **`codebook_version` 字段**，分别解决高熵不可压缩张量体积膨胀与异步预取版本错配问题。",
         "",
-        "![Exponent window](assets/adacode_exponent_window.svg)",
+        "![Exponent window](../assets/adacode_exponent_window.svg)",
         "",
         "### 3.1 8 元素编码算例与三个统计洞察",
         "",
@@ -1185,7 +1186,7 @@ def write_unified_report(
         "",
         "AdaCode 成立依赖三个统计特性：**（1）指数低熵**（sign 与 mantissa 接近均匀，而指数高度集中）；**（2）指数连续性**（可用算术减法取代 256 项 LUT）；**（3）尺度稳定性**（对称连续分布的指数桶概率近似 $P(E=e)\\approx 2[F(2^{e-126})-F(2^{e-127})]$，缩放 $X'=2X$ 仅整体平移直方图）。离线校准提供初始窗口，在线调整器周期检查漂移并在块头携带版本号：",
         "",
-        "![Calibration and adaptation](assets/adacode_adaptation.svg)",
+        "![Calibration and adaptation](../assets/adacode_adaptation.svg)",
         "",
         "### 3.2 固定短码比特预算、12.5% 切换阈值与信息熵上限",
         "",
@@ -1197,7 +1198,7 @@ def write_unified_report(
         "",
         theory_table,
         "",
-        "![AdaCode theoretical ceiling](assets/adacode_theory.svg)",
+        "![AdaCode theoretical ceiling](../assets/adacode_theory.svg)",
         "",
         "---",
         "",
@@ -1222,11 +1223,11 @@ def write_unified_report(
         "",
         f"原始 `Qwen3-0.6B` 实验覆盖 **28 层、16 类 Operator、448 个 `(layer, operator)` 组合**（总采样 {base['raw_sample_mib']:.2f} MiB，压缩后 {base['compressed_mib']:.2f} MiB，占 **{base['compressed_over_raw_pct']:.2f}%**），三选择器结果分别为 `adacode_topk` **{base['adacode_topk_cr']:.4f}×**、`contiguous_opt` **{base['contiguous_opt_cr']:.4f}×**、`zero_aware` **{base['zero_aware_cr']:.4f}×**（448/448 bit-exact，0 Raw Fallback，其中 3-bit 占 {base['nbits_3_count']} 个、4-bit 占 {base['nbits_4_count']} 个）。",
         "",
-        "![Qwen3-0.6B operator compression](assets/qwen3_operator_compression.svg)",
+        "![Qwen3-0.6B operator compression](../assets/qwen3_operator_compression.svg)",
         "",
         q06_op_table,
         "",
-        "![Qwen3-0.6B layer trends](assets/qwen3_layer_trends.svg)",
+        "![Qwen3-0.6B layer trends](../assets/qwen3_layer_trends.svg)",
         "",
         q06_layer_table,
         "",
@@ -1243,7 +1244,7 @@ def write_unified_report(
         "",
         "## 6. 跨架构激活特征与 AdaCode 压缩效果对比",
         "",
-        "![Cross-architecture comparison](assets/cross_arch_adacode_comparison.svg)",
+        "![Cross-architecture comparison](../assets/cross_arch_adacode_comparison.svg)",
         "",
         "### 6.1 跨架构核心 Operator 数据特征对照",
         "",
@@ -1251,7 +1252,7 @@ def write_unified_report(
         "",
         "### 6.2 `OPT-1.3B` ReLU 双峰分布与 `adacode_topk` 失效消融",
         "",
-        "![OPT-1.3B ReLU ablation](assets/relu_zero_aware_ablation.svg)",
+        "![OPT-1.3B ReLU ablation](../assets/relu_zero_aware_ablation.svg)",
         "",
         "1. **96.32% 零值峰与逾百个稀疏/空指数桶断崖**：`OPT-1.3B` 在全连接层使用经典 **ReLU**，前向 `relu_act` 零值率高达 **96.28%**（`saved_tensors` `mlp_act_fn` 达 **96.32%**），且精确零值位于 `exp=0`，非零激活集中在 `exp=120..127`，中间 `exp=1..101` 严格为空（`102..119` 仅有极少尾值）。",
         "2. **原版 `adacode_topk` 的结构性缺陷暴露无遗**：`adacode_topk` 按全局频次取 Top-$K$ 并以 `max(topk)` 作为连续窗口右边界（例如 126），导致实际编码窗口落在 `[120, 126]`，**完全遗漏了占比 96.32% 的 `exp=0` 主峰**！结果 `OPT-1.3B` 在 **`relu_act` 的全部 24 层 100% 触发 Raw Fallback（1.000×）**，拖累全模型 `saved_tensors` 有效压缩比跌至 **1.2143×**（32K 策略口径 **1.2144×**）。",
@@ -1266,7 +1267,7 @@ def write_unified_report(
         "",
         "### 6.4 跨架构层深演化特征",
         "",
-        "![Layer depth and drift](assets/training_drift_and_layers.svg)",
+        "![Layer depth and drift](../assets/training_drift_and_layers.svg)",
         "",
         "所有 4 类架构均呈现**“浅层/首层更易压缩、中深层熵略升后趋稳”**的一致趋势：`Qwen3-0.6B` 第 0–2 层为 `1.393×–1.406×`、中段 L3–26 落于 `1.365×–1.377×`，`Qwen3-1.7B` 第 0–2 层为 `1.401×–1.403×`、后续层稳定在 `1.390×–1.401×`；`OPT-1.3B` 因每层都有 ReLU 96% 零值，整条层曲线抬升至 `~1.43×–1.45×`；`Granite-MoE` 24 层全程平稳在 `1.40×–1.41×`；`Mamba-1.4B` 48 层在 `1.40×–1.42×` 间保持窄带波动。总体上，**算子间差异（`1.31×–1.71×`）依然远大于层间差异（约 `0.01×–0.04×`）**。",
         "",
@@ -1286,7 +1287,7 @@ def write_unified_report(
         "",
         "### 7.2 映射到四种真实框架卸载策略后的有效压缩率",
         "",
-        "![Saved tensors offload policies](assets/saved_tensors_offload_policies.svg)",
+        "![Saved tensors offload policies](../assets/saved_tensors_offload_policies.svg)",
         "",
         policy_table,
         "",
@@ -1316,7 +1317,7 @@ def write_unified_report(
         "",
         bench_table,
         "",
-        "将本地实测数据代入本仓库 WP0 流量放大模型（[architecture_comparison.md](architecture_comparison.md)）：CPU 侧软件压缩每个大小为 $D$ 的张量会产生 **$(4 + 2/r)D$** 的总主机 DRAM 访问流量（D2H 写 $D$ + CPU 编码读 $D$ 写 $D/r$ + CPU 解码读 $D/r$ 写 $D$ + H2D 读 $D$）。",
+        "将本地实测数据代入本仓库 WP0 流量放大模型（[background_and_algorithm.md](../design/background_and_algorithm.md)）：CPU 侧软件压缩每个大小为 $D$ 的张量会产生 **$(4 + 2/r)D$** 的总主机 DRAM 访问流量（D2H 写 $D$ + CPU 编码读 $D$ 写 $D/r$ + CPU 解码读 $D/r$ 写 $D$ + H2D 读 $D$）。",
         "- 以 `swiglu`（`contiguous_opt`, $r=1.394\\times$）为例：单核编码 **1.51 GB/s**、单核解码 **1.97 GB/s**、4 线程并行解码 **7.08 GB/s**；主机 DRAM 总流量放大为 **$5.43D$**（为原始 Offload $2D$ 的 **2.72×**）。",
         "- 以 `relu_sparse`（`zero_aware`, $r=1.429\\times$）为例：4 线程并行解码达 **8.48 GB/s**，对比 `adacode_topk` 回退至 Raw（$r=0.999\\times$）实现了真正的容量缩减与高吞吐。",
         "- **系统启示**：对于单卡 PCIe 异步卸载流（若平均卸载速率在几 GB/s 到十几 GB/s 量级），8 核 Ryzen 7 9800X3D 配合 SIMD 向量化完全可以跟上编解码吞吐；但在多卡高并发或 NVLink-C2C（数百 GB/s）平台上，必须采用 **“仅对长生命周期重算子选择性压缩 + 动态 Raw Fallback + Decode 严格抢占 Encode”**，防止 $(4+2/r)D$ 击穿主机内存通道带宽上限。",
@@ -1343,27 +1344,27 @@ def write_unified_report(
         "",
         "```bash",
         "# 1. 运行 Python 单元测试（含真实训练 Profiler 测试）",
-        "PYTHONPATH=src /home/leyang/.venvs/vllm/bin/python -m unittest discover -s tests -v",
+        "PYTHONPATH=src python3 -m unittest discover -s tests -v",
         "",
         "# 2. 编译并运行 C++17 原生测试与 Ryzen 7 9800X3D 吞吐基准",
-        "cmake -S native -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j",
-        "ctest --test-dir build --output-on-failure",
-        "./build/bench_adacode",
+        "cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build -j",
+        "ctest --test-dir native/build --output-on-failure",
+        "./native/build/bench_adacode",
         "",
         "# 3. 在 RTX 5070 Ti 上顺序运行 4 架构真机 BF16 全参训练评测",
-        "PYTHONPATH=src /home/leyang/.venvs/vllm/bin/python scripts/run_training_activation_adacode.py \\",
+        "PYTHONPATH=src python3 scripts/run_training_activation_adacode.py \\",
         "  --arch qwen3 --model-id Qwen/Qwen3-1.7B --steps 8 --batch-size 2 --seq-len 256 \\",
         "  --output results/exp_qwen3_1p7b.json",
         "",
-        "PYTHONPATH=src /home/leyang/.venvs/vllm/bin/python scripts/run_training_activation_adacode.py \\",
+        "PYTHONPATH=src python3 scripts/run_training_activation_adacode.py \\",
         "  --arch opt --model-id facebook/opt-1.3b --steps 8 --batch-size 2 --seq-len 256 \\",
         "  --output results/exp_opt_1p3b.json",
         "",
-        "PYTHONPATH=src /home/leyang/.venvs/vllm/bin/python scripts/run_training_activation_adacode.py \\",
+        "PYTHONPATH=src python3 scripts/run_training_activation_adacode.py \\",
         "  --arch granite_moe --model-id ibm-granite/granite-3.1-1b-a400m-base --steps 8 --batch-size 2 --seq-len 256 \\",
         "  --output results/exp_granite_moe_1b.json",
         "",
-        "PYTHONPATH=src /home/leyang/.venvs/vllm/bin/python scripts/run_training_activation_adacode.py \\",
+        "PYTHONPATH=src python3 scripts/run_training_activation_adacode.py \\",
         "  --arch mamba --model-id state-spaces/mamba-1.4b-hf --steps 6 --batch-size 2 --seq-len 64 \\",
         "  --output results/exp_mamba_1p4b.json",
         "",
@@ -1380,11 +1381,12 @@ def write_unified_report(
         "- Poolside, *Tools of the Trade: C2C Activation Offloading on Grace Blackwell* ([poolside.ai](https://poolside.ai/blog/tools-of-the-trade-c2c-activation-offloading-on-grace-blackwell)) · NVIDIA Blog, *Host Offloading in JAX/MaxText* ([developer.nvidia.com](https://developer.nvidia.com/blog/reducing-high-bandwidth-memory-bottlenecks-in-jax-based-llm-training-with-host-offloading/))",
         "- NVIDIA [Megatron-Core Fine-Grained Activation Offloading](https://docs.nvidia.com/megatron-core/developer-guide/latest/api/core.pipeline_parallel.fine_grained_activation_offload.html) ([`fine_grained_activation_offload.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/pipeline_parallel/fine_grained_activation_offload.py)) · [Transformer Engine `get_cpu_offload_context`](https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/api/py.html#transformer_engine.pytorch.get_cpu_offload_context)",
         "- PyTorch [`saved_tensors_hooks`](https://pytorch.org/docs/stable/generated/torch.autograd.graph.saved_tensors_hooks.html) · [`checkpoint.html`](https://pytorch.org/docs/stable/checkpoint.html) · [`torchtune` `_activation_offloading.py`](https://github.com/meta-pytorch/torchtune/blob/main/torchtune/training/_activation_offloading.py) · [TorchTitan `graph_trainer`](https://github.com/pytorch/torchtitan/tree/main/torchtitan/experiments/graph_trainer/README.md) · [DeepSpeed Activation Checkpointing](https://deepspeed.readthedocs.io/en/latest/activation-checkpointing.html)",
-        "- 仓库内部资料：[AdaCode 机制深度拆解](adacode_analysis.md) · [系统架构与 DRAM 带宽模型](architecture_comparison.md) · [研究规划 WP0–WP5](research_plan.md)",
-        "- 仓库跟踪汇总数据：[`qwen3_0p6b_baseline_summary.json`](../data/qwen3_0p6b_baseline_summary.json) · [`cross_arch_summary.json`](../data/cross_arch_summary.json) · [`native_bench_9800x3d.json`](../data/native_bench_9800x3d.json)（完整逐层逐组合原始明细保存在本地 `results/exp_*.json`，已按 `.gitignore` 规则不入库）",
+        "- 仓库内部资料：[研究背景、系统模型与 AdaCode 深度拆解](../design/background_and_algorithm.md)",
+        "- 仓库跟踪汇总数据：[`qwen3_0p6b_baseline_summary.json`](../../data/qwen3_0p6b_baseline_summary.json) · [`cross_arch_summary.json`](../../data/cross_arch_summary.json) · [`native_bench_9800x3d.json`](../../data/native_bench_9800x3d.json)（完整逐层逐组合原始明细保存在本地 `results/exp_*.json`，已按 `.gitignore` 规则不入库）",
         "",
     ]
-    (DOCS / "activation_adacode_experiment_report.md").write_text("\n".join(lines), encoding="utf-8")
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
 
 
 def main() -> int:
@@ -1419,7 +1421,7 @@ def main() -> int:
     training_drift_and_layers_svg(base, exps_with_labels, bench)
 
     write_unified_report(base, qwen17, opt13, granite, mamba, bench)
-    print(f"Wrote unified report: {DOCS / 'activation_adacode_experiment_report.md'}")
+    print(f"Wrote unified report: {REPORT_PATH}")
     print(f"Wrote SVG assets under: {ASSETS}")
     return 0
 

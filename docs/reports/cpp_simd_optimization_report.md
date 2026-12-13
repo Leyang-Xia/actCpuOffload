@@ -1,13 +1,13 @@
 # AdaCode C++17 深度优化、跨库公平对比试验与架构边界分析报告
 
-> 本文档系统整合 [activation_adacode_experiment_report.md](activation_adacode_experiment_report.md) 实验口径澄清、[`native/src/adacode.cpp`](../native/src/adacode.cpp) C++17 高吞吐优化实践（从原始标量版到无分支 ARM64 NEON 与多线程并行）、与通用 C 压缩库（`LZ4` / `Zstd` / `zlib`）的单核公平对比试验、直方图选窗与 `prior` 复用机制分析，以及面向 DMA 引擎 / 内存控制器的硬件化改造评估。
+> 本文档系统整合 [activation_adacode_report.md](activation_adacode_report.md) 实验口径澄清、[`native/src/adacode.cpp`](../../native/src/adacode.cpp) C++17 高吞吐优化实践（从原始标量版到无分支 ARM64 NEON 与多线程并行）、与通用 C 压缩库（`LZ4` / `Zstd` / `zlib`）的单核公平对比试验、直方图选窗与 `prior` 复用机制分析，以及面向 DMA 引擎 / 内存控制器的硬件化改造评估。
 
 ---
 
 ## 1. 核心结论速览
 
 1. **为什么不能用纯 Python 版去和 `zlib`/`lz4` 比吞吐？**
-   仓库中的 Python 版 [`AdaCodeCodec`](../src/act_cpu_offload/codecs/adacode.py) 采用逐元素 Python 循环，而 Python 的 `zlib` / `lz4` 封装了底层高度优化的 C 库，直接比单核吞吐比的是解释器循环而非算法本身。仓库的 [`native/`](../native/) 目录已提供自研 C++17 实现（`act_codec`），与 Python 共享逐字节互通的 `ADAC v1` 二进制协议，必须在 C++ 层同台预分配缓冲做公平横向对比。
+   仓库中的 Python 版 [`AdaCodeCodec`](../../src/act_cpu_offload/codecs/adacode.py) 采用逐元素 Python 循环，而 Python 的 `zlib` / `lz4` 封装了底层高度优化的 C 库，直接比单核吞吐比的是解释器循环而非算法本身。仓库的 [`native/`](../../native/) 目录已提供自研 C++17 实现（`act_codec`），与 Python 共享逐字节互通的 `ADAC v1` 二进制协议，必须在 C++ 层同台预分配缓冲做公平横向对比。
 2. **两轮 C++17 优化成果（Apple M5，8 MiB BF16 缓冲，100% 逐字节等价于基线）**：
    * 通过 **Block 级外循环 + `<NBITS, ZERO_AWARE>` 模板特化 + 无分支 2 KiB 查表压缩/展开的 ARM64 NEON 向量化 + 持久化 `WorkerPool` + 新增 `encode_parallel` + 8 路展开 4 表直方图**，彻底消除了原始实现在 4%–48% 异常率下的高熵分支预测失败与 `std::vector::push_back`/线程频繁创建开销。
    * **单核编码**从 `0.55–2.54 GB/s` 提升至 **`13.48–22.41 GB/s`（5.5×–38.2× 加速）**；**4 核编码**达 **`28.35–44.06 GB/s`**。
@@ -22,7 +22,7 @@
 
 ## 2. 实验报告核心概念与训练截获边界澄清
 
-为避免混淆 [activation_adacode_experiment_report.md](activation_adacode_experiment_report.md) 中不同列与不同阶段的实验语义，现将关键概念与实现边界统一界定如下：
+为避免混淆 [activation_adacode_report.md](activation_adacode_report.md) 中不同列与不同阶段的实验语义，现将关键概念与实现边界统一界定如下：
 
 ### 2.1 `前向 Top-K`、`前向 Contig` 与 `ExpHuffman`
 
@@ -30,11 +30,11 @@
 |---|---|---|---|
 | **`前向 Top-K`** | 前向 Hook 按 `(layer, operator)` 组合**等权采样**（上限 32,768 元素） | 复现原论文 `adacode_topk`：取频次 Top-$K$（$K=2^k-1$）桶并取 `max(topk)` 作连续窗口右边界 | 等权均值会高估真实卸载压缩比；且在 OPT `ReLU`（96.3% 零值 `exp=0` + 3.7% `exp=120..127`）上窗口漂移至 `[120,126]`，触发 24/24 层 Raw Fallback（`1.000×`）。 |
 | **`前向 Contig`** | 同上（前向等权采样口径） | 本仓库改进的 `contiguous_opt`：$O(256)$ 精确滑动窗口搜索覆盖率最高连续区间，最小化 $8+k+8q$ | 修复了 `Top-K` 盲区，`OPT-1.3B` 上锁定 `k=1` `[0,0]` 窗口使 `relu_act` 升至 `1.714×`，前向均值升至 `1.4399×`。 |
-| **`ExpHuffman`** | **`saved_tensors_hooks` 真实物理去重 BF16 字节加权**（16,384 元素池化样本） | [`HuffmanExpCodec`](../src/act_cpu_offload/codecs/huffman_exp.py)（`AHUF` v1）：`sign_mass` 原样存放，对 `exp` + `ESCAPE=256` 构建 15-bit 上限 Canonical Huffman 码表 | 作为无损**熵编码上限对照基线**（`1.384×–1.515×`），用于量化 AdaCode 以约 4–6 个百分点压缩率差距换取固定短码、无锁 SIMD 并行解码的收益。 |
+| **`ExpHuffman`** | **`saved_tensors_hooks` 真实物理去重 BF16 字节加权**（16,384 元素池化样本） | [`HuffmanExpCodec`](../../src/act_cpu_offload/codecs/huffman_exp.py)（`AHUF` v1）：`sign_mass` 原样存放，对 `exp` + `ESCAPE=256` 构建 15-bit 上限 Canonical Huffman 码表 | 作为无损**熵编码上限对照基线**（`1.384×–1.515×`），用于量化 AdaCode 以约 4–6 个百分点压缩率差距换取固定短码、无锁 SIMD 并行解码的收益。 |
 
 ### 2.2 `Adj. cosine` 与 `Adj. delta` 的数学定义与分析意义
 
-在 [run_training_activation_adacode.py](../scripts/run_training_activation_adacode.py#L233-L257) 中，将激活沿序列维展开为相邻 Token 向量对 $(x_t, x_{t+1})$：
+在 [run_training_activation_adacode.py](../../scripts/run_training_activation_adacode.py#L233-L257) 中，将激活沿序列维展开为相邻 Token 向量对 $(x_t, x_{t+1})$：
 * **`Adj. cosine`（相邻余弦相似度均值）**：$\mathbb{E}\left[\frac{\langle x_t, x_{t+1} \rangle}{\|x_t\|_2 \|x_{t+1}\|_2}\right]$，度量相邻 Token 激活向量的**方向一致性**。
 * **`Adj. delta`（相邻相对 L2 差分幅度均值）**：$\mathbb{E}\left[\frac{\|x_{t+1} - x_t\|_2}{\max(\|x_t\|_2, 10^{-12})}\right]$，度量相邻 Token 间向量的**综合变化幅度比例**。
 
@@ -44,19 +44,19 @@
 
 ### 2.3 `Bit-Exact` 的严格含义
 
-本仓库的 `Bit-Exact`（[base.py](../src/act_cpu_offload/codecs/base.py#L54-L64)）指**底层 `uint16` 16 位二进制位模式的逐比特严格相等（`decoded == expected`）**，而不是浮点数值近似或 `float == float`：
+本仓库的 `Bit-Exact`（[base.py](../../src/act_cpu_offload/codecs/base.py#L54-L64)）指**底层 `uint16` 16 位二进制位模式的逐比特严格相等（`decoded == expected`）**，而不是浮点数值近似或 `float == float`：
 * 明确要求 `+0.0`（`0x0000`）与 `-0.0`（`0x8000`）、次正规数（Subnormals）、`±Inf` 以及各类不同载荷（Payload）的 `NaN`（`0x7FC0`、`0xFFC1`、`0xFFFF` 等）压缩解压前后 16 个 bit 分毫不差；单元测试遍历全部 $2^{16}=65,536$ 种位型以确保对 PyTorch 反向梯度计算完全透明。
 
 ### 2.4 `Saved BF16 AdaCode*` 与真实训练截获边界
 
 * **`Saved BF16 AdaCode*` 口径**：基于 `torch.autograd.graph.saved_tensors_hooks` 拦截的反向计算图保存张量（剔除权重，经 `UntypedStorage` + `weakref.finalize` 物理存储去重），仅对其中的 **BF16 部分**（不含 FP32 中间态与 Dropout `bool` Mask）按各算子类别真实去重 BF16 字节加权求和得出（16,384 元素子采样用于与 `ExpHuffman`/`BitPlane` 同口径对比；第 7.2 节策略仿真用 32,768 样本，两者相差 $\le 0.0011\times$）。因权重向高熵大体积激活（如 SwiGLU MLP 63.2%、MoE Experts 79.3%）倾斜，`Saved BF16 AdaCode*`（如 Qwen3-1.7B `1.3489×`）低于前向等权均值（`1.3970×`）。
-* **当前实验边界诚实说明**：在 [run_training_activation_adacode.py](../scripts/run_training_activation_adacode.py#L525-L606) 中，GPU 全参训练**确实真实启用了 `saved_tensors_hooks` 执行了 D2H（`tensor.detach().to("cpu")`）与反向 H2D（`payload.to(orig_dev)`）**，并实时追踪了物理去重字节、256 桶指数直方图和蓄水池样本；但训练循环内 CPU 暂存的是**明文 `cpu_tensor`**，实际的 AdaCode / ExpHuffman / BitPlane 编码、解码与 Bit-Exact 校验是在训练循环结束后基于这些真实截获的激活样本离线完成的，当前尚未将该 C++17 编解码器封装为 PyTorch C++ Extension 在线嵌入 `pack_hook` / `unpack_hook` 内存池路径。
+* **当前实验边界诚实说明**：在 [run_training_activation_adacode.py](../../scripts/run_training_activation_adacode.py#L525-L606) 中，GPU 全参训练**确实真实启用了 `saved_tensors_hooks` 执行了 D2H（`tensor.detach().to("cpu")`）与反向 H2D（`payload.to(orig_dev)`）**，并实时追踪了物理去重字节、256 桶指数直方图和蓄水池样本；但训练循环内 CPU 暂存的是**明文 `cpu_tensor`**，实际的 AdaCode / ExpHuffman / BitPlane 编码、解码与 Bit-Exact 校验是在训练循环结束后基于这些真实截获的激活样本离线完成的，当前尚未将该 C++17 编解码器封装为 PyTorch C++ Extension 在线嵌入 `pack_hook` / `unpack_hook` 内存池路径。
 
 ---
 
 ## 3. C++ 代码归属与原论文差异
 
-[`native/src/adacode.cpp`](../native/src/adacode.cpp) 及整个 `native/` 目录均是**本仓库独立自研编写的 C++17 原生实现**（非直接复制第三方源码）：
+[`native/src/adacode.cpp`](../../native/src/adacode.cpp) 及整个 `native/` 目录均是**本仓库独立自研编写的 C++17 原生实现**（非直接复制第三方源码）：
 * **借鉴自 AdaCode 原论文（*EMNLP 2026*, [`lichangshiwhu/Adacode`](https://github.com/lichangshiwhu/Adacode)）的编码原语**：`sign_mass`（1 byte/elem）分离、`code == 0` 异常值哨兵 + `invalid_exp` 异常流、8 元素字节对齐大端 Lane 打包（`nbits ∈ {1,2,3,4}`）与分块异常值前缀和 `block_base`。原仓库主要是面向推理期 KV Cache 的 GPU Triton/Python 实现。
 * **本仓库针对 CPU Activation Offload 自研的设计与扩展**：
   1. 跨语言 `ADAC v1` 20 字节自描述 Header（与 Python 版二进制逐字节兼容）；
@@ -68,7 +68,7 @@
 
 ## 4. C++17 AdaCode 整体优化设计与两轮微架构迭代
 
-原始 C++17 基线（已归档于 [`native/bench/adacode_baseline.hpp`](../native/bench/adacode_baseline.hpp) 仅作差分对比）存在六大吞吐瓶颈：
+原始 C++17 基线（已归档于 [`native/bench/adacode_baseline.hpp`](../../native/bench/adacode_baseline.hpp) 仅作差分对比）存在六大吞吐瓶颈：
 1. 编码使用 `std::vector<uint8_t>::push_back` 动态写入异常值；
 2. 每个元素循环内部做 `if (i + 1 == block_end)` 判断及动态位宽移位；
 3. `decode_parallel` 每次调用都现建并 `join` 一组 `std::thread`（~100 µs/次启动成本）；
@@ -82,7 +82,7 @@
 2. **零重分配缓冲与早期 Raw Fallback 剪枝**：
    用 `thread_local RawScratch`（未初始化 `unique_ptr<uint8_t[]>`，带 +16B 尾部填充）替代 `invalid_exp.push_back`；在 `prior == nullptr` 时利用 `hist[256]` 在 $O(256)$ 时间内预判 `expected_exc`，一旦确定膨胀即直接走小端 `memcpy` Raw Fallback（跳过整个压缩扫描）；复用 `out` 容量并按块检查 `max_allowed_exc` 早停。
 3. **持久化线程安全 `WorkerPool` + 新增 `encode_parallel`**：
-   [`adacode.hpp`](../native/include/act_codec/adacode.hpp#L65-L71) 新增 `encode_parallel`。内部静态 `WorkerPool` 配合 `call_mtx_` + `mtx_` 下快照 `active_workers_` / `fn_` 和 `epoch_`，消除了反复创建线程的延迟和并发调用竞态；工作线程在 `encode_parallel` 中并行分片统计局部直方图并分别编码各自 Block 区间，主线程汇算 `block_base` 前缀和并拼接异常流，产出与单线程 `encode` **逐字节完全一致**。
+   [`adacode.hpp`](../../native/include/act_codec/adacode.hpp#L65-L71) 新增 `encode_parallel`。内部静态 `WorkerPool` 配合 `call_mtx_` + `mtx_` 下快照 `active_workers_` / `fn_` 和 `epoch_`，消除了反复创建线程的延迟和并发调用竞态；工作线程在 `encode_parallel` 中并行分片统计局部直方图并分别编码各自 Block 区间，主线程汇算 `block_base` 前缀和并拼接异常流，产出与单线程 `encode` **逐字节完全一致**。
 4. **ARM64 NEON 16 元素 SIMD 流水线**：
    * 拆分与重组：编码用 `vld2q_u8` + `vbslq_u8` + `vsriq_n_u8`；解码用 `vsliq_n_u8` / `vsriq_n_u8` + `vst2q_u8`。
    * 打包与解包：为 `nbits ∈ {1, 2, 3, 4}` 实现精确字节宽度打包/解包（`3b` 编码采用 64 位 3 级 SWAR 归约 + `vqtbl1_u8` 写 6 字节，解码采用 2 次 `vqtbl1q_u8` + `vshlq_u8` + `vorrq_u8`，不触及紧邻的 `block_base`）。
@@ -98,7 +98,7 @@
 3. **8 路展开 4 表直方图**：`compute_exponent_histogram` 采用小端 64 位读取（每次 8 元素）分散写 4 份 `h0..h3[256]`，缓解高倾斜分布下的 store-to-load 阻塞。
 
 ### 4.3 跨架构宏分发：x86_64 AVX2 与 SSSE3 支持
-为了让同一份源码在 Intel/AMD x86_64 平台（如 Ryzen 7 9800X3D、Xeon 服务器）也能获得同等向量化吞吐，[`native/src/adacode.cpp`](../native/src/adacode.cpp#L18-L41) 通过互斥编译宏自动路由后端（并提供 [`simd_backend_name()`](../native/include/act_codec/adacode.hpp#L47) 运行期自检）：
+为了让同一份源码在 Intel/AMD x86_64 平台（如 Ryzen 7 9800X3D、Xeon 服务器）也能获得同等向量化吞吐，[`native/src/adacode.cpp`](../../native/src/adacode.cpp#L18-L41) 通过互斥编译宏自动路由后端（并提供 [`simd_backend_name()`](../../native/include/act_codec/adacode.hpp#L47) 运行期自检）：
 
 ```cpp
 #if defined(ACT_CODEC_FORCE_SCALAR)
@@ -119,7 +119,7 @@
   * **32 元素精确字节打包 / 解包**：`1b` 一次 `_mm256_movemask_epi8` + 字节微调写 4B；`2b` 写入 8B；`3b` 编码利用 `_mm256_maddubs_epi16` + `_mm256_madd_epi16` + `vpshufb` 合并写 12B，解码通过两路 8B 加载广播 `_mm256_broadcastq_epi64` + `_mm256_mulhi_epu16` 定点乘法右移一次解出全部 32 个 3-bit 码字；`4b` 归约写 16B。
   * **无分支异常流压实与单一 `vpshufb` 展开**：编码端用 `kCompactTable[m] | 8` 省去 `_mm_srli_si128` 分离高半部；解码端零异常块直走 32 元素快路径，含异常块以两段 contiguous 16B 载入（`invalid_exp + o0` 与 `invalid_exp + o2`）叠加 `vpaddusb(kExpandTable, kAddByte8[c])`（利用 `0xFF` 饱和特性保持 `vpshufb` 非异常位清零），仅用**单条 256-bit `_mm256_shuffle_epi8` + `_mm256_or_si256`** 融合码表查找结果与异常指数，再以 `_mm256_permute2x128_si256` 256-bit 重组写回 32 个 BF16。
 * **x86 SSSE3（16 元素）与 ARM64 NEON 对等设计**：复用同一套 2 KiB `kCompactTable` / `kExpandTable`（x86 `_mm_shuffle_epi8` 与 ARM64 `vtbl1_u8` 对 `0xFF` 索引均自动清零），在不支持 AVX2 的老旧 x86 CPU 上通过 128-bit SSSE3 内核保证同等无分支鲁棒性；
-* **CMake 控制选项**（[CMakeLists.txt](../native/CMakeLists.txt#L13-L15)）：在 x86_64 目标上默认自动开启 `-mavx2`（`/arch:AVX2`），可通过 `-DACT_CODEC_ENABLE_AVX2=OFF` 切到 `-mssse3`，或 `-DACT_CODEC_FORCE_SCALAR=ON` 强制标量。
+* **CMake 控制选项**（[CMakeLists.txt](../../native/CMakeLists.txt#L13-L15)）：在 x86_64 目标上默认自动开启 `-mavx2`（`/arch:AVX2`），可通过 `-DACT_CODEC_ENABLE_AVX2=OFF` 切到 `-mssse3`，或 `-DACT_CODEC_FORCE_SCALAR=ON` 强制标量。
 
 ---
 
@@ -131,14 +131,14 @@
 
 | 验证项目 | 覆盖范围与构建配置 | 结果 |
 |---|---|---|
-| **Release ARM64-NEON 差分测试** | `ctest`（[test_adacode.cpp](file:///Users/leyang/Projects/actCpuOffload/native/tests/test_adacode.cpp)）：65,536 全 `uint16` 位型、特殊浮点（`±0.0`/Subnormal/`±Inf`/各 `NaN`）、奇偶长度（`0..16399`，含 `31/32/33/47/48/49/63/64/65`）、边界 `base_exp ∈ {0,1,250,254,255}`、`block_shift ∈ {3,4,5,6,10}`、ReLU 52%/96.3%、0% 异常快路径、100% 异常最坏路径及损坏包拒识；`encode`/`encode_parallel(2T,4T)` 与基线逐字节比对 | **0 警告，PASS（0.76s）** |
+| **Release ARM64-NEON 差分测试** | `ctest`（[test_adacode.cpp](../../native/tests/test_adacode.cpp)）：65,536 全 `uint16` 位型、特殊浮点（`±0.0`/Subnormal/`±Inf`/各 `NaN`）、奇偶长度（`0..16399`，含 `31/32/33/47/48/49/63/64/65`）、边界 `base_exp ∈ {0,1,250,254,255}`、`block_shift ∈ {3,4,5,6,10}`、ReLU 52%/96.3%、0% 异常快路径、100% 异常最坏路径及损坏包拒识；`encode`/`encode_parallel(2T,4T)` 与基线逐字节比对 | **0 警告，PASS（0.76s）** |
 | **x86_64 满血 AVX2 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64` Release（`SIMD=x86-AVX2`）与 `-fsanitize=undefined` UBSan 构建，经 `arch -x86_64` 运行扩展版 `test_adacode` 及 `Python ↔ x86_64 adacode_cli` 全 24 组算子×选择器逐字节对比 | **0 警告，PASS（UBSan PASS，24/24 一致）** |
 | **x86_64 SSSE3 实机交叉验证** | `-DCMAKE_OSX_ARCHITECTURES=x86_64 -DACT_CODEC_ENABLE_AVX2=OFF` 编译（`SIMD=x86-SSSE3`）+ `arch -x86_64` 运行扩展版 `test_adacode` | **0 警告，PASS** |
 | **强制标量路径回归** | `-DACT_CODEC_FORCE_SCALAR=ON` 编译（`SIMD=Scalar`）并运行扩展版 `test_adacode` | **0 警告，PASS** |
 | **ASan + UBSan 内存与并发检查** | `-DCMAKE_BUILD_TYPE=RelWithDebInfo -fsanitize=address,undefined` 编译并运行 `ctest` | **0 越界/UB/数据竞争，PASS（0.97s）** |
 | **Python ↔ C++ 跨语言逐字节互通** | 全 8 类合成算子 × 3 选择器 = 24 组用例对比 `AdaCodeCodec` 与 C++ `adacode_cli` 产物及交叉解码；`python3 -m unittest discover -s tests -v` | **24/24 逐字节一致，Python 23/23 OK** |
 
-### 5.2 优化前后消融对比（[bench_compare.cpp](file:///Users/leyang/Projects/actCpuOffload/native/bench/bench_compare.cpp) Part A，20 次迭代预分配缓冲）
+### 5.2 优化前后消融对比（[bench_compare.cpp](../../native/bench/bench_compare.cpp) Part A，20 次迭代预分配缓冲）
 
 *(注：`Scalar Opt` 数据采自 `-DACT_CODEC_FORCE_SCALAR=ON` 下的 `bench_adacode` 10 次迭代；所有组 `Equiv = PASS`)*
 
@@ -159,7 +159,7 @@
 
 *(吞吐单位均为 **GB/s**；括号内为 NEON Opt 相对 Base 的加速比)*
 
-### 5.3 单核跨库公平对比（[bench_compare.cpp](file:///Users/leyang/Projects/actCpuOffload/native/bench/bench_compare.cpp) Part B，单线程 1T）
+### 5.3 单核跨库公平对比（[bench_compare.cpp](../../native/bench/bench_compare.cpp) Part B，单线程 1T）
 
 | Workload | AdaCode-Base (ZA, prior) | AdaCode-Opt (ZA, prior) | AdaCode-Opt (ZA, fit+enc) | LZ4 (default) | Zstd (L1, 1T) | zlib (L1) | zlib (L6) |
 |---|---|---|---|---|---|---|---|
@@ -191,7 +191,7 @@
 
 ### 6.3 原版论文与本仓库如何把直方图移出热路径
 * **原版论文（推理期 KV Cache）**：上线前用 **C4** 代理数据集离线校准各层初始 `(right, nbits)`；运行时仅周期抽样收集直方图交由**独立后台线程**异步评估，更新后的参数只作用于后续新 Block，主压缩路径始终 1-Pass。
-* **本仓库训练方案（[`AdaCodeOnlineAdjuster`](../src/act_cpu_offload/codecs/adacode.py#L326-L404)）**：第 0 步按算子初始化 `prior`；常规训练步走 1-Pass 热路径；仅在**固定步数周期（`update_interval`）**或**异常率尖峰/Raw Fallback** 时才触发重校准并递增 Header 中的 `codebook_version`（因多步训练 6–8 步 KL 漂移 $\le 0.00445\text{ bit}$，冻结与在线更新几乎重合）。若需加速冷启动单次压缩，工程上只需对大张量做 **1%–5% 等距抽样** 建直方图即可逼近 1-Pass 吞吐。
+* **本仓库训练方案（[`AdaCodeOnlineAdjuster`](../../src/act_cpu_offload/codecs/adacode.py#L326-L404)）**：第 0 步按算子初始化 `prior`；常规训练步走 1-Pass 热路径；仅在**固定步数周期（`update_interval`）**或**异常率尖峰/Raw Fallback** 时才触发重校准并递增 Header 中的 `codebook_version`（因多步训练 6–8 步 KL 漂移 $\le 0.00445\text{ bit}$，冻结与在线更新几乎重合）。若需加速冷启动单次压缩，工程上只需对大张量做 **1%–5% 等距抽样** 建直方图即可逼近 1-Pass 吞吐。
 
 ---
 
@@ -200,7 +200,7 @@
 ### 7.1 为什么核心算子天然适合硬件化？
 * **极简组合逻辑**：BF16 拆分与合并为 0 门延迟线路由；编码仅需 8-bit 减法器、比较器与零值判断，无需 LZ4/Zstd/zlib 所需的数十 KB 哈希表/滑动字典 SRAM 与串行状态机。
 * **无跨元素反馈依赖**：8 元素定长 Lane 打包可轻易扩展至 **每拍处理 32 个 BF16（64B Cache Line）**，1 GHz 下单引擎吞吐可达 64 GB/s。
-* **巨大的系统带宽红利**（[architecture_comparison.md](architecture_comparison.md#L22-L35)）：CPU 软件压缩会将主机 DRAM 总流量从 $2D$ 放大至 $(4+2/r)D \approx 5.43D$；若下沉到 **DMA 压缩引擎** 或 **内存控制器（MC）**，DRAM 流量可骤降至 $(2/r)D \approx 1.43D$（下降 **3.8×**），置于 GPU–Host DMA 链路还能同步削减 PCIe/C2C 流量并零占用 CPU 核。
+* **巨大的系统带宽红利**（[background_and_algorithm.md](../design/background_and_algorithm.md)）：CPU 软件压缩会将主机 DRAM 总流量从 $2D$ 放大至 $(4+2/r)D \approx 5.43D$；若下沉到 **DMA 压缩引擎** 或 **内存控制器（MC）**，DRAM 流量可骤降至 $(2/r)D \approx 1.43D$（下降 **3.8×**），置于 GPU–Host DMA 链路还能同步削减 PCIe/C2C 流量并零占用 CPU 核。
 
 ### 7.2 当前软件 `ADAC v1` 格式直接硬化的 4 处痛点与改造方案
 
@@ -219,10 +219,10 @@
 
 ```bash
 # 1. Release 构建（ARM64 默认启用 NEON，x86_64 默认启用 AVX2）并运行测试与基准
-cmake -S native -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-ctest --test-dir build --output-on-failure
-./build/bench_adacode
-./build/bench_compare
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build -j
+ctest --test-dir native/build --output-on-failure
+./native/build/bench_adacode
+./native/build/bench_compare
 
 # 2. x86_64 交叉构建 / 验证（macOS Rosetta 2 示例；Native x86_64 Linux 直接走第 1 步即可）
 cmake -S native -B build_x86_avx2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64
