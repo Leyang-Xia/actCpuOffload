@@ -77,6 +77,43 @@ int main() {
         REQUIRE(st.free_count == 2);
     }
 
+    // 1b. SharedArenaPool: exact-sized large chunks (> chunk_bytes/2) and empty-chunk eviction on growth.
+    {
+        SharedArenaPool arena(16u * 1024u * 1024u);
+        uint8_t* p1 = nullptr;
+        uint64_t s1 = arena.allocate(10u * 1024u * 1024u, &p1);
+        REQUIRE(s1 != 0);
+        REQUIRE(arena.free(s1));
+        uint8_t* p2 = nullptr;
+        uint64_t s2 = arena.allocate(12u * 1024u * 1024u, &p2);
+        REQUIRE(s2 != 0);
+        const auto st = arena.stats();
+        REQUIRE(st.peak_committed_bytes <= 13u * 1024u * 1024u);
+        REQUIRE(st.current_committed_bytes <= 13u * 1024u * 1024u);
+        REQUIRE(arena.free(s2));
+    }
+
+    // 1c. Defaults and cold sampled predictor seeding keep first-step committed arena tight.
+    {
+        HostStoreConfig dcfg;
+        REQUIRE(!dcfg.use_nt_stores);
+        REQUIRE(dcfg.arena_chunk_bytes == 16u * 1024u * 1024u);
+
+        CompressedHostStore store(dcfg);
+        auto t = make_bf16(4u * 1024u * 1024u, 125, 31415);  // 8 MiB raw, ~2% exc
+        auto er = store.encode_sync(777, t.data(), t.size());
+        REQUIRE(er.status == JobStatus::Completed);
+        REQUIRE(er.slot_id != 0);
+        const auto st = store.stats();
+        REQUIRE(st.arena.overflow_count == 0);
+        REQUIRE(st.arena.peak_live_span_bytes < (er.raw_bytes * 75) / 100);
+        REQUIRE(st.arena.peak_live_span_bytes <= er.stored_bytes + (er.raw_bytes / 20));
+        std::vector<uint16_t> out(t.size(), 0);
+        auto dr = store.decode_sync(er.slot_id, out.data(), out.size(), true);
+        REQUIRE(dr.status == JobStatus::Completed);
+        REQUIRE(out == t);
+    }
+
     // 2. ExcRatioQuantilePredictor: shape-invariant across MoE token swings.
     {
         ExcRatioQuantilePredictor pred(16, 0.99, 0.03);

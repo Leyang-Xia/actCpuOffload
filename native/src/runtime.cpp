@@ -39,8 +39,11 @@ SharedArenaPool::SharedArenaPool(size_t chunk_bytes)
 SharedArenaPool::~SharedArenaPool() {
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto& c : chunks_) {
-        std::free(c.base);
-        c.base = nullptr;
+        if (c.base != nullptr) {
+            std::free(c.base);
+            c.base = nullptr;
+            c.size = 0;
+        }
     }
     chunks_.clear();
     free_by_off_.clear();
@@ -80,15 +83,60 @@ void SharedArenaPool::coalesce_and_insert_locked(uint32_t chunk_idx, size_t off,
     insert_free_span_locked(chunk_idx, off, len);
 }
 
+size_t SharedArenaPool::evict_empty_chunks_locked(size_t target_bytes) {
+    std::vector<std::pair<size_t, uint32_t>> empty_chunks;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(chunks_.size()); ++i) {
+        if (chunks_[i].base == nullptr) continue;
+        const auto& mp = free_by_off_[i];
+        if (mp.size() == 1) {
+            const auto it = mp.begin();
+            if (it->first == 0 && it->second == chunks_[i].size) {
+                empty_chunks.emplace_back(chunks_[i].size, i);
+            }
+        }
+    }
+    std::sort(empty_chunks.begin(), empty_chunks.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    size_t reclaimed = 0;
+    for (const auto& item : empty_chunks) {
+        if (reclaimed >= target_bytes) break;
+        const size_t sz = item.first;
+        const uint32_t idx = item.second;
+        erase_free_span_locked(idx, 0, sz);
+        std::free(chunks_[idx].base);
+        chunks_[idx].base = nullptr;
+        chunks_[idx].size = 0;
+        current_committed_bytes_ -= sz;
+        reclaimed += sz;
+    }
+    return reclaimed;
+}
+
 uint32_t SharedArenaPool::add_chunk_locked(size_t min_span_size) {
-    const size_t csize = std::max(chunk_bytes_, align_up(min_span_size, kAlignment));
+    const size_t large_granularity = std::min<size_t>(chunk_bytes_, size_t{1024} * 1024);
+    const size_t csize = (min_span_size <= chunk_bytes_ / 2)
+        ? chunk_bytes_
+        : align_up(min_span_size, large_granularity);
     void* raw = nullptr;
     if (posix_memalign(&raw, kAlignment, csize) != 0 || raw == nullptr) {
         return std::numeric_limits<uint32_t>::max();
     }
-    const uint32_t idx = static_cast<uint32_t>(chunks_.size());
-    chunks_.push_back(Chunk{static_cast<uint8_t*>(raw), csize});
-    free_by_off_.emplace_back();
+    uint32_t idx = std::numeric_limits<uint32_t>::max();
+    for (uint32_t i = 0; i < static_cast<uint32_t>(chunks_.size()); ++i) {
+        if (chunks_[i].base == nullptr) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx != std::numeric_limits<uint32_t>::max()) {
+        chunks_[idx] = Chunk{static_cast<uint8_t*>(raw), csize};
+        free_by_off_[idx].clear();
+    } else {
+        idx = static_cast<uint32_t>(chunks_.size());
+        chunks_.push_back(Chunk{static_cast<uint8_t*>(raw), csize});
+        free_by_off_.emplace_back();
+    }
     insert_free_span_locked(idx, 0, csize);
     current_committed_bytes_ += csize;
     peak_committed_bytes_ = std::max(peak_committed_bytes_, current_committed_bytes_);
@@ -107,6 +155,7 @@ uint64_t SharedArenaPool::allocate(size_t payload_cap, uint8_t** out_ptr, size_t
     size_t ssize = 0;
 
     if (it == free_by_size_.end()) {
+        evict_empty_chunks_locked(req_span);
         cidx = add_chunk_locked(req_span);
         if (cidx == std::numeric_limits<uint32_t>::max()) {
             *out_ptr = nullptr;
@@ -256,11 +305,21 @@ size_t ExcRatioQuantilePredictor::predict_bytes(
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = table_.find(key_hash);
-        if (it == table_.end() || it->second.count == 0) {
+        if (it == table_.end()) {
             const size_t cold_exc = std::max<size_t>(4096, n / 3);
             return std::min(max_bytes, fixed + cold_exc);
         }
         const History& h = it->second;
+        if (h.count == 0) {
+            if (h.cold_seed >= 0.0) {
+                const double seed_ratio = std::min(1.0, h.cold_seed + 0.015);
+                const size_t pred_exc = static_cast<size_t>(
+                    std::ceil(seed_ratio * static_cast<double>(n) * (1.0 + safety_margin_))) + 64;
+                return std::min(max_bytes, fixed + pred_exc);
+            }
+            const size_t cold_exc = std::max<size_t>(4096, n / 3);
+            return std::min(max_bytes, fixed + cold_exc);
+        }
         count = std::min(h.count, local.size());
         for (size_t i = 0; i < count; ++i) {
             local[i] = h.ring[i];
@@ -274,6 +333,16 @@ size_t ExcRatioQuantilePredictor::predict_bytes(
     const size_t pred_exc = static_cast<size_t>(
         std::ceil(q_ratio * static_cast<double>(n) * (1.0 + safety_margin_))) + 64;
     return std::min(max_bytes, fixed + pred_exc);
+}
+
+void ExcRatioQuantilePredictor::seed_if_empty(uint64_t key_hash, double exc_ratio) {
+    if (exc_ratio < 0.0) return;
+    const double clamped = std::max(0.0, std::min(1.0, exc_ratio));
+    std::lock_guard<std::mutex> lk(mtx_);
+    History& h = table_[key_hash];
+    if (h.count == 0 && h.cold_seed < 0.0) {
+        h.cold_seed = clamped;
+    }
 }
 
 void ExcRatioQuantilePredictor::observe(uint64_t key_hash, double exc_ratio) {
@@ -315,16 +384,17 @@ Prior NativeAdjusterTable::get_or_fit(
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = entries_.find(key_hash);
         if (it != entries_.end()) {
-            if (out_sampled_exc_ratio) *out_sampled_exc_ratio = -1.0;
+            if (out_sampled_exc_ratio) *out_sampled_exc_ratio = it->second.sampled_exc_ratio;
             return it->second.prior;
         }
     }
 
-    const Prior fitted = fit_prior_sampled(data, n, selector_, 0, 1, sample_stride_);
-    if (out_sampled_exc_ratio) *out_sampled_exc_ratio = -1.0;
+    double sampled_exc = -1.0;
+    const Prior fitted = fit_prior_sampled(data, n, selector_, 0, 1, sample_stride_, &sampled_exc);
 
     std::lock_guard<std::mutex> lk(mtx_);
-    auto [it, inserted] = entries_.emplace(key_hash, Entry{fitted, 0, 1, 1});
+    auto [it, inserted] = entries_.emplace(key_hash, Entry{fitted, 0, 1, 1, sampled_exc});
+    if (out_sampled_exc_ratio) *out_sampled_exc_ratio = it->second.sampled_exc_ratio;
     return it->second.prior;
 }
 
@@ -422,8 +492,12 @@ EncodeJobResult CompressedHostStore::encode_sync(uint64_t key_hash, const uint16
     opts.block_shift = bshift;
     opts.fallback_on_expansion = config_.fallback_on_expansion;
 
-    const Prior active = adjuster_.get_or_fit(key_hash, data, n);
+    double sampled_exc = -1.0;
+    const Prior active = adjuster_.get_or_fit(key_hash, data, n, &sampled_exc);
     opts.codebook_version = active.codebook_version;
+    if (sampled_exc >= 0.0 && active.nbits >= 1 && active.nbits <= 4) {
+        predictor_.seed_if_empty(key_hash, sampled_exc);
+    }
 
     size_t target_cap = (active.nbits >= 1 && active.nbits <= 4)
         ? predictor_.predict_bytes(key_hash, n, active.nbits, bshift)
@@ -781,11 +855,15 @@ void CompressedHostStore::init_encode_job(const std::shared_ptr<Job>& job) {
         return;
     }
 
-    job->active_prior = adjuster_.get_or_fit(job->key_hash, job->src_data, n);
+    double sampled_exc = -1.0;
+    job->active_prior = adjuster_.get_or_fit(job->key_hash, job->src_data, n, &sampled_exc);
     const uint8_t nbits = job->active_prior.nbits;
     if (nbits < 1 || nbits > 4) {
         job->direct_raw = true;
         return;
+    }
+    if (sampled_exc >= 0.0) {
+        predictor_.seed_if_empty(job->key_hash, sampled_exc);
     }
 
     job->fixed_size = encoded_fixed_size(n, nbits, bshift);

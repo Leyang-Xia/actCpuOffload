@@ -76,11 +76,11 @@ int main() {
               << "BitExact\n";
     std::cout << std::string(110, '-') << "\n";
 
-    for (size_t mib : {size_t{8}, size_t{48}}) {
+    for (size_t mib : {size_t{8}, size_t{48}, size_t{192}}) {
         const size_t n = (mib * 1024u * 1024u) / 2u;
         const double raw_gb = static_cast<double>(n * 2u) / 1e9;
-        const int iters = (mib == 8) ? 16 : 6;
-        const int warmup = 2;
+        const int iters = (mib == 8) ? 16 : ((mib == 48) ? 6 : 3);
+        const int warmup = (mib >= 192) ? 1 : 2;
 
         auto src = make_swiglu_bf16(n, 42 + static_cast<uint32_t>(mib));
         const auto prior = act_codec::fit_prior_sampled(
@@ -127,8 +127,8 @@ int main() {
 
             HostStoreConfig scfg;
             scfg.num_workers = thr;
-            scfg.arena_chunk_bytes = 64u * 1024u * 1024u;
-            scfg.use_nt_stores = true;
+            scfg.arena_chunk_bytes = 16u * 1024u * 1024u;
+            scfg.use_nt_stores = false;
             CompressedHostStore store(scfg);
             // Warmup cold prior
             auto warm = store.encode_sync(1, src.data(), n);

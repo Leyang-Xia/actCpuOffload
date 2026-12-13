@@ -224,6 +224,9 @@ def run_1f1b_mode(
     staging_budget_bytes = int(max(0.0, args.staging_budget_mib) * 1024 * 1024)
     raw_quota_bytes = int(max(0.0, args.raw_quota_mib) * 1024 * 1024)
 
+    use_nt_stores = bool(getattr(args, "use_nt_stores", False)) and not bool(
+        getattr(args, "no_nt_stores", False)
+    )
     session = ChunkCodecSession(
         mode=mode,
         selector=args.selector,
@@ -233,7 +236,7 @@ def run_1f1b_mode(
         staging_budget_bytes=staging_budget_bytes,
         raw_quota_bytes=raw_quota_bytes,
         enable_event_timing=args.event_timing,
-        use_nt_stores=not args.no_nt_stores,
+        use_nt_stores=use_nt_stores,
         _backend=backend,
     )
     session.register_module(stages_mod)
@@ -393,6 +396,7 @@ def main() -> None:
     parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")
     parser.add_argument("--no-pin-memory", action="store_true")
     parser.add_argument("--event-timing", action="store_true")
+    parser.add_argument("--use-nt-stores", action="store_true")
     parser.add_argument("--no-nt-stores", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
@@ -445,6 +449,9 @@ def main() -> None:
             f"{case['compression_ratio']:7.2f} {delta:12.6g} {case['stats']['dedup_hits']:7d}"
         )
 
+    use_nt_stores = bool(getattr(args, "use_nt_stores", False)) and not bool(
+        getattr(args, "no_nt_stores", False)
+    )
     payload = {
         "experiment": "1f1b_chunk_codec_session",
         "collected_at": datetime.now(timezone.utc).isoformat(),
@@ -453,6 +460,21 @@ def main() -> None:
         "bf16_compute_mode": bf16_mode,
         "stages": args.stages,
         "microbatches": args.microbatches,
+        "config": {
+            "layers_per_stage": args.layers_per_stage,
+            "batch_size": args.batch_size,
+            "seq_len": args.seq_len,
+            "hidden_size": args.hidden_size,
+            "vocab_size": args.vocab_size,
+            "warmup": args.warmup,
+            "steps": args.steps,
+            "codec_threads": args.codec_threads,
+            "staging_budget_mib": args.staging_budget_mib,
+            "raw_quota_mib": args.raw_quota_mib,
+            "slack_ms": args.slack_ms,
+            "use_nt_stores": use_nt_stores,
+            "event_timing": bool(args.event_timing),
+        },
         "cases": cases,
     }
     if args.json_out is not None:

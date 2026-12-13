@@ -42,7 +42,7 @@ class SharedArenaPool {
     static constexpr size_t kAlignment = 64;
     static constexpr size_t kPayloadBias = 12;  // 12 + kAdacHeaderSize(20) == 32
 
-    explicit SharedArenaPool(size_t chunk_bytes = 64u * 1024u * 1024u);
+    explicit SharedArenaPool(size_t chunk_bytes = 16u * 1024u * 1024u);
     ~SharedArenaPool();
 
     SharedArenaPool(const SharedArenaPool&) = delete;
@@ -88,6 +88,7 @@ class SharedArenaPool {
     }
 
     uint32_t add_chunk_locked(size_t min_span_size);
+    size_t evict_empty_chunks_locked(size_t target_bytes);
     void insert_free_span_locked(uint32_t chunk_idx, size_t off, size_t len);
     void erase_free_span_locked(uint32_t chunk_idx, size_t off, size_t len);
     void coalesce_and_insert_locked(uint32_t chunk_idx, size_t off, size_t len);
@@ -121,6 +122,7 @@ class ExcRatioQuantilePredictor {
         double safety_margin = 0.03);
 
     size_t predict_bytes(uint64_t key_hash, size_t n, uint8_t nbits, uint8_t block_shift) const;
+    void seed_if_empty(uint64_t key_hash, double exc_ratio);
     void observe(uint64_t key_hash, double exc_ratio);
 
    private:
@@ -128,6 +130,7 @@ class ExcRatioQuantilePredictor {
         std::vector<double> ring;
         size_t count = 0;
         size_t head = 0;
+        double cold_seed = -1.0;
     };
 
     const size_t window_size_;
@@ -169,6 +172,7 @@ class NativeAdjusterTable {
         uint64_t step_count = 0;
         uint64_t proposals = 0;
         uint64_t effective_updates = 0;
+        double sampled_exc_ratio = -1.0;
     };
 
     const Selector selector_;
@@ -182,7 +186,7 @@ class NativeAdjusterTable {
 
 struct HostStoreConfig {
     size_t num_workers = 0;  // 0 -> auto (clamped <= 8)
-    size_t arena_chunk_bytes = 64u * 1024u * 1024u;
+    size_t arena_chunk_bytes = 16u * 1024u * 1024u;
     Selector selector = Selector::ContiguousOpt;
     uint8_t block_shift = 10;
     uint32_t adjuster_update_interval = 8;
@@ -190,7 +194,7 @@ struct HostStoreConfig {
     size_t sample_stride = 32;
     size_t slice_bytes = 2u * 1024u * 1024u;  // 2 MiB slice granularity
     bool fallback_on_expansion = true;
-    bool use_nt_stores = true;
+    bool use_nt_stores = false;
     bool allow_raw_in_arena = true;
 };
 

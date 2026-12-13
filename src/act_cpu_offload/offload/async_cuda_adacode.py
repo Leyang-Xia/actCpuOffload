@@ -241,7 +241,7 @@ class AsyncCudaAdaCodeOffload:
         dedup_storage: bool = True,
         staging_budget_bytes: int = 0,
         enable_event_timing: bool = False,
-        use_nt_stores: bool = True,
+        use_nt_stores: bool = False,
         use_native_store: bool = True,
         _backend: Any = None,
         _codec: Any = None,
@@ -588,7 +588,7 @@ class AsyncCudaAdaCodeOffload:
                                 rec.key_hash,
                                 rec.pinned_handle.data_ptr(),
                                 rec.numel,
-                                score=float(rec.index),
+                                score=float(-rec.index),
                             )
                             rec.native_encode_job_id = job_id
                             with self._reaper_cond:
@@ -653,7 +653,6 @@ class AsyncCudaAdaCodeOffload:
                         rec.stored_bytes = int(res.stored_bytes)
                         rec.native_encode_job_id = 0
                         rec.encode_state = "encoded"
-                        rec.encode_done.set()
                     self._release_pinned_handle(pinned_h)
                     with self._stats_lock:
                         self._live_pinned -= rec.raw_bytes
@@ -675,6 +674,7 @@ class AsyncCudaAdaCodeOffload:
                             raw_fallback=res.raw_fallback,
                             num_exceptions=res.num_exceptions,
                         )
+                    rec.encode_done.set()
                 elif res.status == self._store.STATUS_CANCELLED:
                     pinned_to_drop: PinnedBufferHandle | None = None
                     with rec.lock:
@@ -685,12 +685,12 @@ class AsyncCudaAdaCodeOffload:
                             rec.encode_state = "cancelled"
                         else:
                             rec.encode_state = "bypassed"
-                        rec.encode_done.set()
                     if pinned_to_drop is not None:
                         self._release_pinned_handle(pinned_to_drop)
                         with self._stats_lock:
                             self._live_pinned -= rec.raw_bytes
                             self._note_host_locked()
+                    rec.encode_done.set()
                 else:
                     with rec.lock:
                         pinned_h = rec.pinned_handle
@@ -698,11 +698,11 @@ class AsyncCudaAdaCodeOffload:
                         rec.native_encode_job_id = 0
                         rec.encode_state = "error"
                         rec.encode_error = RuntimeError(f"NativeHostStore encode failed (status={res.status})")
-                        rec.encode_done.set()
                     self._release_pinned_handle(pinned_h)
                     with self._stats_lock:
                         self._live_pinned -= rec.raw_bytes
                         self._note_host_locked()
+                    rec.encode_done.set()
             finally:
                 with self._reaper_cond:
                     self._reaper_active_count -= 1
@@ -732,11 +732,11 @@ class AsyncCudaAdaCodeOffload:
                 record.pinned_handle = None
                 record.encode_state = "error"
                 record.encode_error = exc
-                record.encode_done.set()
             self._release_pinned_handle(pinned_h)
             with self._stats_lock:
                 self._live_pinned -= record.raw_bytes
                 self._note_host_locked()
+            record.encode_done.set()
             return
 
         stored = int(block.compressed_bytes)
@@ -749,7 +749,6 @@ class AsyncCudaAdaCodeOffload:
             record.d2h_start_event = None
             record.d2h_end_event = None
             record.encode_state = "encoded"
-            record.encode_done.set()
 
         self._release_pinned_handle(pinned_h)
         self._release_event(d2h_start_ev)
@@ -776,6 +775,7 @@ class AsyncCudaAdaCodeOffload:
                 raw_fallback=bool(block.raw_fallback),
                 num_exceptions=int(block.metadata.get("num_exceptions", 0)),
             )
+        record.encode_done.set()
 
     def _run_native_encode_inline(self, record: _TensorRecord) -> None:
         with record.lock:
@@ -799,11 +799,11 @@ class AsyncCudaAdaCodeOffload:
                 record.pinned_handle = None
                 record.encode_state = "error"
                 record.encode_error = exc
-                record.encode_done.set()
             self._release_pinned_handle(pinned_h)
             with self._stats_lock:
                 self._live_pinned -= record.raw_bytes
                 self._note_host_locked()
+            record.encode_done.set()
             return
 
         with record.lock:
@@ -813,7 +813,6 @@ class AsyncCudaAdaCodeOffload:
             record.d2h_start_event = None
             record.d2h_end_event = None
             record.encode_state = "encoded"
-            record.encode_done.set()
 
         self._release_pinned_handle(pinned_h)
         self._release_event(d2h_start)
@@ -838,6 +837,7 @@ class AsyncCudaAdaCodeOffload:
                 raw_fallback=res.raw_fallback,
                 num_exceptions=res.num_exceptions,
             )
+        record.encode_done.set()
 
     def _run_stage1(self, record: _TensorRecord) -> None:
         run_inline_py_encode = False

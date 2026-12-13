@@ -1913,13 +1913,27 @@ Prior fit_prior_sampled(
     Selector selector,
     uint8_t fixed_nbits,
     uint8_t codebook_version,
-    size_t sample_stride) {
+    size_t sample_stride,
+    double* out_sampled_exc_ratio) {
     if (n == 0) {
+        if (out_sampled_exc_ratio != nullptr) {
+            *out_sampled_exc_ratio = -1.0;
+        }
         return fit_prior_from_hist(nullptr, 0, selector, fixed_nbits, codebook_version);
     }
     uint32_t hist[256];
     const size_t sampled = compute_exponent_histogram_sampled(data, n, hist, sample_stride);
-    return fit_prior_from_hist(hist, sampled, selector, fixed_nbits, codebook_version);
+    const Prior p = fit_prior_from_hist(hist, sampled, selector, fixed_nbits, codebook_version);
+    if (out_sampled_exc_ratio != nullptr) {
+        if (sampled == 0 || p.nbits < 1 || p.nbits > 4) {
+            *out_sampled_exc_ratio = -1.0;
+        } else {
+            const size_t est_exc = estimate_exceptions_from_hist(
+                hist, sampled, p.nbits, p.base_exp, p.zero_aware);
+            *out_sampled_exc_ratio = static_cast<double>(est_exc) / static_cast<double>(sampled);
+        }
+    }
+    return p;
 }
 
 EncodeResult encode_into(

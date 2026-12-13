@@ -116,7 +116,7 @@ class CudaAdaCodeOffload:
         record_metadata: bool = False,
         use_native_store: bool = True,
         staging_budget_bytes: int = 0,
-        use_nt_stores: bool = True,
+        use_nt_stores: bool = False,
         codec_threads: int = 0,
     ) -> None:
         if mode not in MODES:

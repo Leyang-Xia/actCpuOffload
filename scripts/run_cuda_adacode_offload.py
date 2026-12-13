@@ -253,6 +253,12 @@ def _sync_reset(torch: Any, device: Any, offloader: Any) -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
 
+def _resolve_use_nt_stores(args: Any) -> bool:
+    return bool(getattr(args, "use_nt_stores", False)) and not bool(
+        getattr(args, "no_nt_stores", False)
+    )
+
+
 def run_case(
     args: argparse.Namespace,
     mode: str,
@@ -291,7 +297,7 @@ def run_case(
     dedup_storage = not bool(getattr(args, "no_dedup", False))
     staging_budget_bytes = int(max(0.0, float(getattr(args, "staging_budget_mib", 0.0))) * 1024 * 1024)
     enable_event_timing = bool(getattr(args, "event_timing", False))
-    use_nt_stores = not bool(getattr(args, "no_nt_stores", False))
+    use_nt_stores = _resolve_use_nt_stores(args)
 
     if is_async:
         hook_ctx: Any = AsyncCudaAdaCodeOffload(
@@ -360,6 +366,13 @@ def run_case(
             "codec_threads": codec_threads if is_async else 0,
             "max_workers": max_workers if is_async else 0,
             "bypass_unstarted_encode": bypass_unstarted_encode if is_async else False,
+            "dedup_storage": dedup_storage if is_async else False,
+            "staging_budget_mib": (
+                float(getattr(args, "staging_budget_mib", 0.0)) if mode == "async_adacode" else 0.0
+            ),
+            "staging_budget_bytes": (staging_budget_bytes if mode == "async_adacode" else 0),
+            "enable_event_timing": enable_event_timing if is_async else False,
+            "use_nt_stores": use_nt_stores,
             "bf16_compute_mode": bf16_compute_mode,
         },
         "training": {
@@ -588,6 +601,7 @@ def main() -> int:
     parser.add_argument("--no-dedup", action="store_true")
     parser.add_argument("--staging-budget-mib", type=float, default=0.0)
     parser.add_argument("--event-timing", action="store_true")
+    parser.add_argument("--use-nt-stores", action="store_true")
     parser.add_argument("--no-nt-stores", action="store_true")
     parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")
     parser.add_argument("--no-pin-memory", action="store_true")

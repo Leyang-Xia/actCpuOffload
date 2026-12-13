@@ -88,7 +88,8 @@ Prior fit_prior_sampled(
     Selector selector = Selector::ContiguousOpt,
     uint8_t fixed_nbits = 0,
     uint8_t codebook_version = 1,
-    size_t sample_stride = 32);
+    size_t sample_stride = 32,
+    double* out_sampled_exc_ratio = nullptr);
 
 // Zero-copy encode directly into a caller-provided buffer of capacity out_cap.
 // Sets result.overflowed = true without writing past out + out_cap if out_cap is insufficient.

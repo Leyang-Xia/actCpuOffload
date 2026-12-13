@@ -224,7 +224,7 @@ class NativeHostStore:
         self,
         *,
         num_workers: int = 0,
-        arena_chunk_bytes: int = 64 * 1024 * 1024,
+        arena_chunk_bytes: int = 16 * 1024 * 1024,
         selector: str = "contiguous_opt",
         block_shift: int = 10,
         adjuster_update_interval: int = 8,
@@ -232,7 +232,7 @@ class NativeHostStore:
         sample_stride: int = 32,
         slice_bytes: int = 2 * 1024 * 1024,
         fallback_on_expansion: bool = True,
-        use_nt_stores: bool = True,
+        use_nt_stores: bool = False,
         allow_raw_in_arena: bool = True,
     ) -> None:
         if selector not in _SELECTORS:

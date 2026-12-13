@@ -38,13 +38,13 @@ class CompressedHostStore:
         backend: Any,
         *,
         num_workers: int = 0,
-        arena_chunk_bytes: int = 64 * 1024 * 1024,
+        arena_chunk_bytes: int = 16 * 1024 * 1024,
         selector: str = "contiguous_opt",
         block_shift: int = 10,
         staging_budget_bytes: int = 0,
         raw_quota_bytes: int = 0,
         pin_memory: bool = True,
-        use_nt_stores: bool = True,
+        use_nt_stores: bool = False,
         enable_codec: bool = True,
     ) -> None:
         self.staging_pool = PinnedStagingPool(
@@ -110,6 +110,8 @@ class WarmupCalibrationTable:
         self._lock = threading.Lock()
         self._entries: dict[tuple[int, int, int, int, str], WarmupSiteStats] = {}
         self.finalized = False
+        self.hits = 0
+        self.misses = 0
 
     def _site_fallback_key(
         self, key: tuple[int, int, int, int, str]
@@ -180,8 +182,15 @@ class WarmupCalibrationTable:
         with self._lock:
             st = self._lookup_locked(key)
             if st is None:
+                self.misses += 1
                 return "compress"
+            self.hits += 1
             return self._compute_policy_locked(st, raw_bytes=raw_bytes, slack_s=slack_s)
+
+    def reset_lookup_stats(self) -> None:
+        with self._lock:
+            self.hits = 0
+            self.misses = 0
 
     def finalize_warmup(self) -> dict[str, int]:
         with self._lock:
@@ -245,6 +254,12 @@ class DeadlineAdmitController:
         with self._lock:
             self.compress_count += 1
         return "compress"
+
+    def reset(self) -> None:
+        with self._lock:
+            self.compress_count = 0
+            self.raw_pinned_count = 0
+            self.backpressure_compress_count = 0
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -315,7 +330,7 @@ class ChunkCodecSession:
         deadline_safety_factor: float = 0.80,
         dedup_storage: bool = True,
         enable_event_timing: bool = False,
-        use_nt_stores: bool = True,
+        use_nt_stores: bool = False,
         _backend: Any = None,
     ) -> None:
         if mode not in CHUNK_MODES:
@@ -352,6 +367,7 @@ class ChunkCodecSession:
         self._dedup_by_group: dict[
             tuple[int, int, int, int, str], dict[tuple[Any, ...], _ChunkEntry]
         ] = {}
+        self._group_pack_counts: dict[tuple[int, int, int, int, str], int] = {}
         self._next_entry_id = 1
 
         self._d2h_streams: dict[Any, Any] = {}
@@ -543,6 +559,14 @@ class ChunkCodecSession:
                 self._h2d_time_s += h2d_s
                 self._live_pinned = max(0, self._live_pinned - oldest.raw_bytes)
                 self._note_host_locked()
+            self.calibration.record_observation(
+                oldest.site_key,
+                raw_bytes=oldest.raw_bytes,
+                stored_bytes=oldest.stored_bytes if oldest.stored_bytes > 0 else oldest.raw_bytes,
+                encode_s=oldest.encode_time_s,
+                decode_s=oldest.decode_time_s,
+                h2d_s=h2d_s,
+            )
 
     def _dedup_key_for_tensor(self, tensor: Any, shape: tuple[int, ...]) -> tuple[Any, ...] | None:
         if not self.dedup_storage or not hasattr(tensor, "untyped_storage"):
@@ -616,8 +640,10 @@ class ChunkCodecSession:
         with self._lock:
             entry_idx = self._next_entry_id
             self._next_entry_id += 1
+            group_ordinal = self._group_pack_counts.get(group_key, 0)
+            self._group_pack_counts[group_key] = group_ordinal + 1
         pp, vp, mb, layer, mgrp = group_key
-        site_key = (pp, vp, mb, layer, f"{mgrp}#{entry_idx & 0xFFFF}")
+        site_key = (pp, vp, mb, layer, f"{mgrp}#{group_ordinal}")
 
         can_encode_dtype = backend.is_bf16(tensor) and numel >= self.min_elements
         if not can_encode_dtype or self.mode == "raw":
@@ -666,7 +692,7 @@ class ChunkCodecSession:
             device=device,
             numel=numel,
             raw_bytes=raw_bytes,
-            key_hash=hash((pp, vp, layer, mgrp, shape)) & 0xFFFFFFFFFFFFFFFF,
+            key_hash=hash((pp, vp, layer, mgrp, group_ordinal, shape)) & 0xFFFFFFFFFFFFFFFF,
             route=route,
             lock=threading.Lock(),
             encode_done=threading.Event(),
@@ -868,7 +894,6 @@ class ChunkCodecSession:
                         entry.stored_bytes = int(res.stored_bytes)
                         entry.encode_time_s = res.encode_time_s
                         entry.state = "encoded"
-                        entry.encode_done.set()
                     self.host_store.staging_pool.release(pinned_h)
                     with self._stats_lock:
                         self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
@@ -881,6 +906,7 @@ class ChunkCodecSession:
                         self._payload_bytes += int(res.stored_bytes) - ADAC_HEADER_SIZE
                         if res.raw_fallback:
                             self._raw_fallback_tensors += 1
+                    entry.encode_done.set()
                 elif res.status == store.STATUS_CANCELLED:
                     pinned_drop: PinnedBufferHandle | None = None
                     with entry.lock:
@@ -892,7 +918,6 @@ class ChunkCodecSession:
                         else:
                             entry.state = "raw_only"
                             entry.stored_bytes = entry.raw_bytes
-                        entry.encode_done.set()
                     if pinned_drop is not None:
                         self.host_store.staging_pool.release(pinned_drop)
                         with self._stats_lock:
@@ -903,6 +928,7 @@ class ChunkCodecSession:
                             self._raw_tensors += 1
                             self._compressed_bytes += entry.raw_bytes
                             self._payload_bytes += entry.raw_bytes
+                    entry.encode_done.set()
                 else:
                     with entry.lock:
                         pinned_h = entry.pinned_handle
@@ -912,11 +938,11 @@ class ChunkCodecSession:
                         entry.encode_error = RuntimeError(
                             f"NativeHostStore encode failed (status={res.status})"
                         )
-                        entry.encode_done.set()
                     self.host_store.staging_pool.release(pinned_h)
                     with self._stats_lock:
                         self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
                         self._note_host_locked()
+                    entry.encode_done.set()
             finally:
                 with self._reaper_cond:
                     self._reaper_active_count -= 1
@@ -1185,6 +1211,7 @@ class ChunkCodecSession:
         with self._lock:
             entries = self._groups.pop(norm, [])
             self._dedup_by_group.pop(norm, None)
+            self._group_pack_counts.pop(norm, None)
             for e in entries:
                 self._entries_by_id.pop(e.entry_id, None)
 
@@ -1258,6 +1285,10 @@ class ChunkCodecSession:
 
     def reset_measurements(self) -> None:
         self.end_step()
+        with self._lock:
+            self._group_pack_counts.clear()
+        self.admit.reset()
+        self.calibration.reset_lookup_stats()
         with self._stats_lock:
             if self._live_pinned or self._live_compressed:
                 raise RuntimeError("cannot reset ChunkCodecSession while host buffers are live")
@@ -1307,6 +1338,8 @@ class ChunkCodecSession:
                 "admit_raw_pinned_count": admit["raw_pinned_count"],
                 "admit_backpressure_compress_count": admit["backpressure_compress_count"],
                 "calibration_finalized": self.calibration.finalized,
+                "calibration_hits": self.calibration.hits,
+                "calibration_misses": self.calibration.misses,
             }
 
     def close(self) -> None:
@@ -1362,6 +1395,7 @@ class ChunkCodecSession:
 
         with self._lock:
             remaining_groups = list(self._groups.keys())
+            self._group_pack_counts.clear()
         for gk in remaining_groups:
             self.on_group_commit_backward(gk)
         self._reap_completed_h2d(wait=True)
