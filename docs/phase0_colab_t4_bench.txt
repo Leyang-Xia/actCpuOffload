@@ -1,0 +1,9 @@
+=== Phase 0 Kernel & HostStore Microbenchmark (SIMD=x86-AVX2, hw_threads=2) ===
+Size_MiB  Threads   CAPI_2Pass    ZeroCopy_1P   ZeroCopy_NT   Dec_1P        Dec_NT        Store_Sync    BitExact
+--------------------------------------------------------------------------------------------------------------
+8         1         1.82          5.16          5.25          5.60          5.28          5.02          PASS
+8         2         2.34          5.75          4.59          7.83          5.31          5.88          PASS
+48        1         1.97          4.20          4.66          5.97          5.21          4.31          PASS
+48        2         2.26          5.82          4.41          5.40          5.37          5.39          PASS
+192       1         1.94          4.12          4.50          5.84          5.04          4.47          PASS
+192       2         2.17          5.18          4.09          7.30          5.29          5.29          PASS

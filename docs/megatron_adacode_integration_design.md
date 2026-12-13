@@ -123,11 +123,11 @@ P0-4 的步尾 `_reap_completed_h2d(wait=True)` 与 `_records` 清理已通过 `
 | 宿主内存压力 | 坏跑期间每 0.5 s 采样 `free` 与 `/proc/pressure/memory` | 可用内存稳定 `9.7 GiB`，PSI `avg10 ≤ 0.30`，swap 未动用 | **排除** |
 | 锁页池分配器抖动 | `PinnedStagingPool` 命中率 | `hits=606 / misses=101`，**misses 全部落在预热步** | **排除** |
 | 控制面 per-record 开销 | 90 记录/步、24 MiB 总锁页 | 步时 `31–65 ms` 平稳 | **排除** |
-| 锁页体积本身 | 同步 `raw` 峰值锁页 `11058 MiB` | 步时 `0.945 s` 平稳（p50 `0.9465` / p95 `0.9473`） | **排除** |
+| 锁页体积本身 | 同步 `raw` 峰值锁页 `10546.3 MiB` | 步时 `0.945 s` 平稳（p50 `0.9465` / p95 `0.9473`） | **排除** |
 
 **真实变量是活跃锁页驻留量**：同一配置在 `4 GiB` 活跃锁页（`batch=8`）下完全健康——步时 `[0.261, 0.260, 0.261, 0.260] s`，开启 `--event-timing` 后 GPU 侧 `d2h_time_s = 0.299 s` / `h2d_time_s = 0.292 s`（折合 **52 GB/s**）；而 `8 GiB` 活跃锁页（`batch=16`）下退化为 `4–27 s` 的无规律震荡。阈值落在 `4 GiB` 与 `8 GiB` 之间，且**同步路径不受影响**。
 
-**推论（有界池是性能前提，而非仅内存口径）**：`async_adacode` 在同一 S2 配置下仅驻留 `1561 MiB` 锁页即达 `0.827 s/step`（[async_adacode_5070ti_s2_rerun.json](async_adacode_5070ti_s2_rerun.json)），正是因为其锁页 staging 在编码完成后立即归还 arena，不等反向 H2D。
+**推论（有界池是性能前提，而非仅内存口径）**：`async_adacode` 在同一 S2 配置下仅驻留 `1489.5 MiB` 锁页即达 `0.827 s/step`（[async_adacode_5070ti_s2_rerun.json](async_adacode_5070ti_s2_rerun.json)），正是因为其锁页 staging 在编码完成后立即归还 arena，不等反向 H2D。
 
 **但有界预算无法直接套用到 `async_raw`**：该模式下锁页缓冲**就是**存储本身，仅在反向 H2D 完成后才释放（`_reap_completed_h2d`），前向期间不存在任何可回收的 H2D，故 `PinnedStagingPool` 的 D2H 背压只能空转到 `acquire(timeout_s=5.0)` 超时。实测把 `--staging-budget-mib` 施加于 `async_raw` 后，即使在总锁页仅 `24 MiB` 的极小规模上也会挂死（`> 90 s` 无输出）。这是语义层面的不兼容，**不是**调参问题。
 
@@ -341,7 +341,7 @@ flowchart TB
      1. **数值与完备性**：全模式 `loss_end` 与 `resident` 绝对差 **`0.0`**，`packed_tensors == unpacked_tensors`。
      2. **S2 性能对照基线改用有界路径（门槛重写）**：~~消除 `async_raw` 退化：S2 `async_raw` 步时从 `3.000 s` 压回 `<= 0.95–1.05 s/step`~~ —— 经 §2.3.1 实测，该门槛**不可达且归因错误**：`async_raw` 的锁页缓冲即存储、仅在反向 H2D 后释放，无界驻留是其固有语义，无法套用有界预算（施加后极小规模即挂死）。改为以下可验证口径：
         - **`async_raw` 基线仅在活跃锁页 `<= 4 GiB` 的规模上有效**（`batch=8` 实测 `0.261 s/step` 平稳）；S2 及以上规模**不再以 `async_raw` 作为性能基线**，报告中须显式标注该限制。
-        - **S2 对照基线改用**：同步 `raw`（`0.945 s/step`，锁页 `11058 MiB`）与有界 `async_adacode`（`0.827 s/step`，锁页 `1561 MiB`）。
+        - **S2 对照基线改用**：同步 `raw`（`0.945 s/step`，锁页 `10546.3 MiB`）与有界 `async_adacode`（`0.827 s/step`，锁页 `1489.5 MiB`）。
         - **新增硬门槛**：`async_adacode` 的活跃锁页驻留须保持有界（`peak_pinned_bytes <= staging_budget`），因为在本平台上无界驻留是性能退化源而非仅内存口径。
      3. **内核微基准与 S2 去重端到端 Pareto 双档门槛（拆开纯内核速率与端到端策略权衡）**：
         - **3a（纯内核 1-Pass 零拷贝微基准）**：9800X3D 8 核对 48/192 MiB 载荷走 1-Pass 零拷贝（含 NT Store / L3 分块）聚合有效编码速率由 `~1.6 GB/s` 跃升至 **`>= 20–24 GB/s`**（单核有效速率从 `0.266–0.281 GB/s/core` 提升至 **`>= 2.5–3.5 GB/s/core`**，提升 **9×–13×**）。
