@@ -341,13 +341,18 @@ flowchart TB
      1. **数值与完备性**：全模式 `loss_end` 与 `resident` 绝对差 **`0.0`**，`packed_tensors == unpacked_tensors`。
      2. **S2 性能对照基线改用有界路径（门槛重写）**：~~消除 `async_raw` 退化：S2 `async_raw` 步时从 `3.000 s` 压回 `<= 0.95–1.05 s/step`~~ —— 经 §2.3.1 实测，该门槛**不可达且归因错误**：`async_raw` 的锁页缓冲即存储、仅在反向 H2D 后释放，无界驻留是其固有语义，无法套用有界预算（施加后极小规模即挂死）。改为以下可验证口径：
         - **`async_raw` 基线仅在活跃锁页 `<= 4 GiB` 的规模上有效**（`batch=8` 实测 `0.261 s/step` 平稳）；S2 及以上规模**不再以 `async_raw` 作为性能基线**，报告中须显式标注该限制。
-        - **S2 对照基线改用**：同步 `raw`（`0.945 s/step`，锁页 `10546.3 MiB`）与有界 `async_adacode`（`0.827 s/step`，锁页 `1489.5 MiB`）。
+        - **S2 对照基线改用**：同步 `raw`（`0.945–0.990 s/step`，锁页 `10546.3 MiB`）与有界 `async_adacode`（收口前 `eb373bf` `0.827 s/step`；收口后 `6ebc4c0` `warmup=2, steps=5` 同口径下默认非 NT `0.972 s/step`、开启 `--use-nt-stores` **`0.775 s/step`**，锁页 `1490.1 MiB`）。
         - **新增硬门槛**：`async_adacode` 的活跃锁页驻留须保持有界（`peak_pinned_bytes <= staging_budget`），因为在本平台上无界驻留是性能退化源而非仅内存口径。
      3. **内核微基准与 S2 去重端到端 Pareto 双档门槛（拆开纯内核速率与端到端策略权衡）**：
         - **3a（纯内核 1-Pass 零拷贝微基准）**：9800X3D 8 核对 48/192 MiB 载荷走 1-Pass 零拷贝（含 NT Store / L3 分块）聚合有效编码速率由 `~1.6 GB/s` 跃升至 **`>= 20–24 GB/s`**（单核有效速率从 `0.266–0.281 GB/s/core` 提升至 **`>= 2.5–3.5 GB/s/core`**，提升 **9×–13×**）。
         - **3b（S2 去重后 7.55 GiB BF16 端到端 Pareto 双档）**：
           - *全压缩保 CR 档（`Strict-CR`）*：保持 **`~1.39×`** 压缩比与 **`~24%+`** 主机内存节省，步时从 `9.07–9.74 s` 压降至受 8 核双通道 DDR5（`~65–85 GB/s`）物理带宽约束的 **`~1.5–2.5 s/step`**；
           - *Deadline 旁路保步时档（`Deadline-Aware`）*：通过控制器动态限流将压缩载荷控制在 DDR5 预算内、短寿命/溢出流走 `raw_pinned_quota`，将端到端步时压降至趋近 **`raw`/`async_raw` 量级（`~1.0–1.5 s/step`）**，同时保持显著可测的主机峰值与锁页节省，形成清晰 Pareto 前沿。
+3. **Phase 0 收口终验总结（`6ebc4c0`，全项达标 ✅）**
+   - **工程交付与正确性闭环**：P0-1..P0-4 与 P1-1..P1-2 全量合入并在跨平台完成终验。本地 9800X3D + RTX 5070 Ti（`6ebc4c0`）下 `./native/build/test_adacode`（`x86-AVX2`）、`./native/build/test_runtime` 与 `unittest` **`63/63`**（0 跳过）全过；`c1506d9` 亦在 Colab T4（`64/64`）与 Apple M5（`ARM64-NEON`）全过。全模式满足 `loss_delta == 0.0`、`packed_tensors == unpacked_tensors`、`8/8` 算子回放 `bit_exact=true`。
+   - **纯内核微基准超越 Gate 3a**：默认关闭多线程劣化项 `use_nt_stores` 并收敛 `16 MiB` Arena 分块后，9800X3D `48 MiB 8T` `ZeroCopy_1P` 达 **`62.88 GB/s`**、`Dec_1P` 达 **`83.27 GB/s`**、`Store_Sync` 从旧 NT 基线 `29.76 GB/s` 跃升至 **`40.97 GB/s`（`+37.7%`）**；`192 MiB`（击穿 `96 MiB` L3）8T `Store_Sync` 达 **`25.87 GB/s`**（`3.23 GB/s/core`）、`ZeroCopy_NT` 达 **`31.18 GB/s`**，`9/9` 行 `BitExact = PASS`。
+   - **S2 同口径闭环与双红线守恒**：在 `warmup=2, steps=5` 同口径独立子进程终验中，S2 `async_adacode` 默认非 NT 达 **`972.3 ms/step`**（快于同口径 `raw` **`989.6 ms/step`**），显式开启 `--use-nt-stores` 消除 `> LLC` 写分配 RFO 后进一步压至 **`775.3 ms/step`**（**`-21.7%`** vs `raw`，较早期 `9744.0 ms` 提速 **`12.6×`**）；GPU 峰值显存压低 **`75.6%–76.1%`**（`9330.6 → 2229.7–2277.2 MiB`）、`peak_host_bytes` 降至 **`6049.1 MiB`**（`-42.6%` vs `raw`）、`peak_pinned_bytes` 恒定收敛于 **`1490.1 MiB <= 1536 MiB`**，`arena_peak_committed_bytes` 从 `eb373bf` `7372.0 MiB` 骤降至 **`5553.0 MiB`（`-24.7%` / `-1819 MiB`，冗余仅 `+2.1%`，`0` 溢出）**。
+   - **流入 Phase 1 的关键物理认知（LLC 工作集 NT-Store 交叉规律）**：`<= 48 MiB`（`<= 96 MiB` L3 驻留）及低核数（`<= 2 vCPU`）场景普通写性能显著更优（`+31%–38%`），而 `>= 192 MiB` / `> LLC` 大流式载荷（如 S2 `7.80 GiB/step`）开启 NT Store 可消除 DRAM RFO，带来端到端 **`-20.3%`** 步时缩减与 **`-31.8%`** 解码提速。详细实测归档见 [phase0_phase1_evaluation.md](../reports/phase0_phase1_evaluation.md)。
 
 ---
 
@@ -361,7 +366,7 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 - **PyPI 依赖冲突与 `sm_120` 源码构建陷阱**：
   - PyPI 上的 `megatron-core==0.20.1`（`[te]` extra）与 `transformer-engine-torch >= 2.14.0` 硬编码依赖 `transformer_engine_cu13` 且 `transformer_engine_torch` 仅提供 sdist；而 PyPI 最后一版 `cu12` 轮子（`2.13.0`）低于 FGAO + TE CUDA Graphs 所要求的 `>= 2.14.0`。
   - **正确装法**：安装 `megatron-core` 时**不带 `[te]`**（核心仅依赖 `torch>=2.6.0, numpy, packaging`），并针对本机 `CUDA 12.8` 从源码编译 `TransformerEngine`：`NVTE_RELEASE_BUILD=0` 配合 `--no-build-isolation`，必须设置 **`NVTE_CUDA_ARCHS=120`**、**`NVTE_WITH_NCCL_EP=0`**（跳过 NCCL EP 子模块并规避 `libcuda.so.1` 链接报错 `#3381`），并严格限制 **`MAX_JOBS=2` 或 `3`**（默认 8 核并发编译 `nvcc` 模板必然在 `22.87 GiB` 宿主机触发 RAM OOM 杀进程）。
-  - **实测结论：接缝验证本身不需要 TE，上述源码编译可推迟到真实 TE 算子接入阶段**。FGAO 生命周期中唯一的 TE 依赖是 `PipelineOffloadManager.__enter__`/`__exit__` 里对 `megatron.core.extensions.transformer_engine.cpu_offload.CPUOffloadEnabled` 布尔标志的翻转（`megatron/core/pipeline_parallel/fine_grained_activation_offload.py` 的 `__enter__`/`__exit__`，0.20.1 约在第 840 / 854 行），桩掉该模块即可驱动真实的 `PipelineOffloadManager` / `ChunkOffloadHandler`。已由 [scripts/run_megatron_fgao_seam_smoke.py](../../scripts/run_megatron_fgao_seam_smoke.py) 验证（`batch=4, seq=512, hidden=1024, layers=8`）：`resident` `19.31 ms` / `836.6 MiB` vs `fgao` `34.01 ms` / `576.4 MiB`，稳态卸载 `616.2 MiB/step`，`loss_end` 绝对差 **`0.0`**。
+  - **实测结论：接缝验证本身不需要 TE，上述源码编译可推迟到真实 TE 算子接入阶段**。FGAO 生命周期中唯一的 TE 依赖是 `PipelineOffloadManager.__enter__`/`__exit__` 里对 `megatron.core.extensions.transformer_engine.cpu_offload.CPUOffloadEnabled` 布尔标志的翻转（`megatron/core/pipeline_parallel/fine_grained_activation_offload.py` 的 `__enter__`/`__exit__`，0.20.1 约在第 840 / 854 行），桩掉该模块即可驱动真实的 `PipelineOffloadManager` / `ChunkOffloadHandler`。已由 [scripts/run_megatron_fgao_seam_smoke.py](../../scripts/run_megatron_fgao_seam_smoke.py) 在 `6ebc4c0` 复验通过（`batch=4, seq=512, hidden=1024, layers=8`）：`resident` `20.86 ms` / `836.6 MiB` vs `fgao` `34.93 ms` / `576.4 MiB`，稳态卸载 `616.2 MiB/step`，`loss_end` 绝对差 **`0.0`**（`PASS`）。
   - **建模陷阱**：`post_warmup_callback` 的 reload margin 取自 `get_max_deduplicated_groups()`，即**不同组名的个数**，并为每个组名保留最后一组在 GPU。若每个 layer 使用互不相同的组名，margin 会等于组总数导致**全部留在 GPU、稳态零卸载**；必须与 Megatron 一致，让少量模块名（`attn_norm` / `qkv_linear` / `mlp_norm` 等）跨层重复。
 - **`sm_120` 运行时与 WSL2 WDDM 锁页规避**：
   - **规避 TE `#3299`**：RTX 5070 Ti（`sm_120`）每 block 仅 100 KB 共享内存（低于数据中心 `sm_100`），TE 的 `is_supported_by_CC_100()` 在 FP32 输入下调度 `cast_gated_tma` 会报 `CUDA error: invalid argument`——本地训练**必须全程运行 `bf16`/`fp16`**。
@@ -380,6 +385,21 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 | **综合推荐定位** | **高频主测路径（验证调度、池碎片、EDF 与死线策略）** | **接缝合规与兼容性烟雾验证路径（验证 Hooks、TE、SAC、TE CG）** |
 
 > **工程结论**：两者**互补而非二选一**——先用**方案 I** 在单卡上跑通 1F1B/VPP 多微批次交错调度与 `SharedArenaPool`/`DeadlineAdmitController` 闭环，同时并行以低风险配置编译并运行**方案 II** 做 2–4 层小模型（`bf16`, `NVTE_CPU_OFFLOAD_V1=1`）接缝烟雾测试，把多卡昂贵机时留给 Phase 2 真实分布式评测。
+
+#### 3. Phase 1 调整后执行计划（基于 Phase 0 终验结论）
+
+结合 Phase 0 终验数据与单卡 1F1B 实测，Phase 1 的基座已完成验证，后续工作按以下两条精准主线推进：
+
+- **已完成基座**：
+  - **方案 I 单卡 1F1B（`ChunkCodecSession`, `P=4, M=8`）已在 Colab T4（`c1506d9`）与本地 9800X3D + RTX 5070 Ti（`6ebc4c0`）双平台闭合**：跨步校准均实现 **`528/528 (100%)`** 命中、`arena_peak_committed_bytes` 降至 **`96.00 MiB`**，紧死线（`slack=0.05 ms, raw_quota=8 MiB`）下双平台均真机实证三路准入分流（5070 Ti `(C:247, R:22, BP:259)`、T4 `(C:0, R:34, BP:494)`），且全程 `loss_delta == 0.0`；
+  - **免 TE 的 `megatron-core==0.20.1` FGAO 接缝冒烟**（[scripts/run_megatron_fgao_seam_smoke.py](../../scripts/run_megatron_fgao_seam_smoke.py)）已复验通过，确认无须先重编 TE 即可直接驱动真实 `PipelineOffloadManager` / `ChunkOffloadHandler`。
+- **P1-A（主线）：将 `ChunkCodecSession` 挂载至真实 `Megatron-Core 0.20.1` FGAO 双方法接缝（免 TE 先行 + 大张量实测）**：
+  1. 严格遵循 §3.3 最小接缝面：仅替换 `ChunkOffloadHandler.offload` 与 `ChunkOffloadHandler.reload`，并在 `on_group_start_backward` / `pre_reload_last_layer` 触发 Stage 1 纯 CPU 预解码，不触碰 `schedules.py`；
+  2. 先沿用免 TE 的 `CPUOffloadEnabled` 桩驱动真实 `PipelineOffloadManager` 构建**大张量基准**（每组 `>= 1M` 元素，贴近 S1/S2 规模，规避小垫片 `bs=4, hidden=512` 32 次微小 chunk 放大 Python 固定调度开销的问题），系统对比 `resident`、`Native FGAO Raw` 与 `FGAO + AdaCode (strict / deadline)` 的 `loss_delta == 0.0`、显存/主存/锁页峰值及端到端步时收益；
+  3. 待免 TE 压缩适配器闭环后，再按需在隔离环境推进方案 II 的本地 `TE >= 2.14.0` 源码编译（`NVTE_CUDA_ARCHS=120`, `NVTE_WITH_NCCL_EP=0`, `MAX_JOBS=2/3`, `NVTE_CPU_OFFLOAD_V1=1`），补齐真实 TE 算子、Selective Recomputation（SAC）互斥校验与 TE CUDA Graph 兼容性验证。
+- **P1-B（运行时同步优化）：将 `use_nt_stores` 升级为尺寸/工作集自适应路由（`nt_store_policy`）**：
+  - Phase 0 终验证实 `<= 48 MiB`（`<= 96 MiB` L3）适合普通写（`Store_Sync 40.97 GB/s`），而 `>= 192 MiB` / `> LLC` 流式大张量适合 NT Store（S2 步时从 `972.3 ms` 压至 `775.3 ms`）；
+  - 在 `HostStoreConfig` 与 `CompressedHostStore` 中将静态布尔开关 `use_nt_stores` 演进为三态策略 `nt_store_policy ∈ {auto, off, on}`（保留 `--use-nt-stores` / `--no-nt-stores` 显式覆盖）：`auto` 策略结合单张量尺寸、活跃 Arena/流式工作集是否越过主机 LLC 阈值与可用核数（低核数 `<= 2` 保持普通写，大张量或活跃工作集 `> LLC` 自动切换 NT Store）动态路由，避免在 Phase 1/2 多尺度 Transformer/MoE 组中依赖手工调参。
 
 ---
 
@@ -418,7 +438,7 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 
 | 风险类别 | 触发场景与技术根因 | 工程缓解措施 |
 |---|---|---|
-| **1. 主机 DRAM 通道饱和与 RFO 放大风险** | 8×GPU 高并发卸载下 x86 RFO 将实际流量推至 $(5+3/r)D \approx 7.15D$（10 GB/s/GPU 逼近 `570 GB/s`），叠加 8 进程线程超订或跨 Socket 访存拖慢 `decode` 反噬 GPU 步时 | 启用 **Non-Temporal Streaming Store** 与 2–4 MiB L3 分块把流量压回 $(4+2/r)D$；严格启用 `DeadlineAdmitController` 控 $\lambda_{\text{compress}}$；统一线程池以 `<1 ms` 切片级 `DEMAND_DECODE > PREFETCH_DECODE > ENCODE` 抢占保护反向；按 `cores_per_socket / gpus_per_socket - reserve` 建池并绑定 GPU 同侧 NUMA（`pthread_setaffinity_np` + `mbind`） |
+| **1. 主机 DRAM 通道饱和与 RFO 放大风险** | 8×GPU 高并发卸载下 x86 RFO 将实际流量推至 $(5+3/r)D \approx 7.15D$（10 GB/s/GPU 逼近 `570 GB/s`），叠加 8 进程线程超订或跨 Socket 访存拖慢 `decode` 反噬 GPU 步时 | 启用自适应 `nt_store_policy=auto`（`> LLC` 大张量/大工作集自动切换 **Non-Temporal Streaming Store**，小块保持常规写避开 WC 争用）与 2–4 MiB L3 分块把流量压回 $(4+2/r)D$；严格启用 `DeadlineAdmitController` 控 $\lambda_{\text{compress}}$；统一线程池以 `<1 ms` 切片级 `DEMAND_DECODE > PREFETCH_DECODE > ENCODE` 抢占保护反向；按 `cores_per_socket / gpus_per_socket - reserve` 建池并绑定 GPU 同侧 NUMA（`pthread_setaffinity_np` + `mbind`） |
 | **2. MoE 动态 Shape 与 `PinnedActivationBuffer` 冲突** | MoE 路由导致每步 `expert_fc1`/`moe_act` 长度跳变：`OffloadTensorPool` 不缓存该组导致内存涨，原生 `PinnedActivationBuffer` `_live == 0` 才归零的 bump 机制在 1F1B 稳态无法局部归还 | 压缩载荷存于支持变长合并的 `SharedArenaPool`；`PinnedStagingPool` 在单块锁页区内运行自建 **Slab/TLSF 局部回收器**；`QuantilePredictor` 按 **shape 无关的 `exc_ratio`** 预测 $Q_{0.99}$ 预留；`NativeAdjusterTable` 按 `(pp, vp, layer_id, group, op_role)` 键控 |
 | **3. CUDA Graph 与 PyTorch 版本演进限制** | `full_iteration` CG 依赖 PyTorch `set_override_stale_capture_stream`（PyTorch 2.11 缺失）；TE CG 要求静态锁页地址且 CPU 不能 signal `cudaEvent_t` | 运行时检测 API 存在性自动屏蔽 `full_iteration` CG；TE CG 优先走 `--delay-offload-until-cuda-graph`，若图内使用静态锁页则采用**跨微批次 Ping-Pong 槽位复用** + **D2H/H2D 槽位隔离** + **`cudaGraphLaunch` 前 CPU 等待解/编码完成的栅栏** |
 | **4. 压缩率漂移、FP8 边界与 32-bit 长度溢出** | 不同模型/层分布差异大（SwiGLU `1.33×–1.35×` vs ReLU `1.46×–1.59×` vs FP8/高熵张量）；`Header.num_elements` 为 `uint32_t` | 接缝 A 严格门控 `dtype == torch.bfloat16`（FP8 线性输入自动走 Raw 零浪费）；保持 C++ `nbits=0` 膨胀即退回与 `score_deadline_aware`；保留 `codebook_version` 与周期 1%–5% 采样校准；对超 `uint32_t` 平铺张量强制校验并自动分片 |
