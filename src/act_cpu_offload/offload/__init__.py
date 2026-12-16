@@ -19,6 +19,15 @@ from .chunk_session import (
     WarmupCalibrationTable,
 )
 from .cuda_adacode import CudaAdaCodeOffload, OffloadStats
+from .megatron_fgao import (
+    FGAO_MODES,
+    MegatronFGAOAdaCodeAdapter,
+    ensure_nvte_cpu_offload_v1,
+    install_te_cpu_offload_stub,
+    patch_megatron_fgao,
+    resolve_megatron_fgao_module,
+    validate_fgao_compatibility,
+)
 from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
 
 __all__ = [
@@ -33,6 +42,8 @@ __all__ = [
     "CompressedHostStore",
     "CudaAdaCodeOffload",
     "DeadlineAdmitController",
+    "FGAO_MODES",
+    "MegatronFGAOAdaCodeAdapter",
     "OffloadStats",
     "PRIORITY_DEMAND_DECODE",
     "PRIORITY_ENCODE",
@@ -42,4 +53,9 @@ __all__ = [
     "PrefetchScheduler",
     "PriorityWorkerPool",
     "WarmupCalibrationTable",
+    "ensure_nvte_cpu_offload_v1",
+    "install_te_cpu_offload_stub",
+    "patch_megatron_fgao",
+    "resolve_megatron_fgao_module",
+    "validate_fgao_compatibility",
 ]

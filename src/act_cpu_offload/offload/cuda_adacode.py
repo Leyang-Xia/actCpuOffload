@@ -116,11 +116,15 @@ class CudaAdaCodeOffload:
         record_metadata: bool = False,
         use_native_store: bool = True,
         staging_budget_bytes: int = 0,
-        use_nt_stores: bool = False,
+        nt_store_policy: str | None = None,
+        use_nt_stores: bool | None = None,
+        nt_store_llc_bytes: int = 0,
         codec_threads: int = 0,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
+        from ..codecs.native_runtime import normalize_nt_store_policy
+
         self.model = model
         self.mode = mode
         self.selector = selector
@@ -130,7 +134,9 @@ class CudaAdaCodeOffload:
         self.record_metadata = record_metadata
         self.use_native_store = bool(use_native_store)
         self.staging_budget_bytes = max(0, int(staging_budget_bytes))
-        self.use_nt_stores = bool(use_nt_stores)
+        self.nt_store_policy = normalize_nt_store_policy(nt_store_policy, use_nt_stores)
+        self.use_nt_stores = self.nt_store_policy == "on"
+        self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self.codec_threads = int(codec_threads)
         self.codec: Any = None
         self._store: Any = None
@@ -160,7 +166,8 @@ class CudaAdaCodeOffload:
                 num_workers=max(1, self.codec_threads) if self.codec_threads > 0 else 1,
                 selector=self.selector,
                 block_shift=self.block_shift,
-                use_nt_stores=self.use_nt_stores,
+                nt_store_policy=self.nt_store_policy,
+                nt_store_llc_bytes=self.nt_store_llc_bytes,
             )
         return self._store
 

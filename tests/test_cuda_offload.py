@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from pathlib import Path
 import threading
 import unittest
@@ -827,8 +828,20 @@ class TestCudaBenchmarkSchema(unittest.TestCase):
             self.skipTest("torch is not installed")
         import argparse
         from unittest import mock
+        from act_cpu_offload.codecs.native_runtime import NativeHostStore, normalize_nt_store_policy
         from act_cpu_offload.offload.async_cuda_adacode import AsyncOffloadStats
-        from scripts.run_cuda_adacode_offload import _resolve_use_nt_stores, run_case
+        from scripts.run_cuda_adacode_offload import (
+            _resolve_nt_store_policy,
+            _resolve_use_nt_stores,
+            run_case,
+        )
+
+        self.assertEqual(normalize_nt_store_policy(), "auto")
+        self.assertEqual(normalize_nt_store_policy(None, True), "on")
+        self.assertEqual(normalize_nt_store_policy(None, False), "off")
+        self.assertEqual(normalize_nt_store_policy("auto", True), "auto")
+        with self.assertRaises(ValueError):
+            normalize_nt_store_policy("invalid")
 
         args = argparse.Namespace(
             device="cpu",
@@ -850,17 +863,26 @@ class TestCudaBenchmarkSchema(unittest.TestCase):
             no_dedup=False,
             staging_budget_mib=128.0,
             event_timing=False,
+            nt_store_policy="auto",
+            nt_store_llc_mib=0.0,
             use_nt_stores=False,
             no_nt_stores=False,
             no_pin_memory=True,
         )
+        self.assertEqual(_resolve_nt_store_policy(args), "auto")
         self.assertFalse(_resolve_use_nt_stores(args))
         args.use_nt_stores = True
+        self.assertEqual(_resolve_nt_store_policy(args), "on")
         self.assertTrue(_resolve_use_nt_stores(args))
         args.no_nt_stores = True
+        self.assertEqual(_resolve_nt_store_policy(args), "off")
         self.assertFalse(_resolve_use_nt_stores(args))
         args.use_nt_stores = False
         args.no_nt_stores = False
+        args.nt_store_policy = "on"
+        self.assertEqual(_resolve_nt_store_policy(args), "on")
+        self.assertTrue(_resolve_use_nt_stores(args))
+        args.nt_store_policy = "auto"
 
         captured_kwargs: dict[str, Any] = {}
 
@@ -899,13 +921,47 @@ class TestCudaBenchmarkSchema(unittest.TestCase):
         ):
             out = run_case(args, "async_adacode", emulate_bf16_linear=True, bf16_compute_mode="emulated")
 
-        self.assertFalse(captured_kwargs["use_nt_stores"])
+        self.assertEqual(captured_kwargs["nt_store_policy"], "auto")
+        self.assertEqual(captured_kwargs["nt_store_llc_bytes"], 0)
         cfg = out["config"]
         self.assertEqual(cfg["staging_budget_mib"], 128.0)
         self.assertEqual(cfg["staging_budget_bytes"], 128 * 1024 * 1024)
         self.assertTrue(cfg["dedup_storage"])
         self.assertFalse(cfg["enable_event_timing"])
+        self.assertEqual(cfg["nt_store_policy"], "auto")
         self.assertFalse(cfg["use_nt_stores"])
+
+        try:
+            s_auto = NativeHostStore(num_workers=4, nt_store_policy="auto", nt_store_llc_bytes=6 * 1024 * 1024)
+        except OSError:
+            return
+        try:
+            from act_cpu_offload.traces.synthetic import generate_synthetic_bf16_tensor
+
+            self.assertEqual(s_auto.nt_store_policy, "auto")
+            self.assertFalse(s_auto.use_nt_stores)
+            t_small = torch.frombuffer(
+                bytearray(generate_synthetic_bf16_tensor("qkv_proj", 2 * 1024 * 1024, seed=11).tobytes()),
+                dtype=torch.uint16,
+            ).clone().view(torch.bfloat16)
+            t_big = torch.frombuffer(
+                bytearray(generate_synthetic_bf16_tensor("qkv_proj", 4 * 1024 * 1024, seed=12).tobytes()),
+                dtype=torch.uint16,
+            ).clone().view(torch.bfloat16)
+            dst_big = torch.empty_like(t_big)
+            e1 = s_auto.encode_sync(1, t_small.data_ptr(), t_small.numel())
+            self.assertEqual(s_auto.stats()["nt_store_encode_jobs"], 0)
+            e2 = s_auto.encode_sync(2, t_big.data_ptr(), t_big.numel())
+            s_auto.decode_sync(e2.slot_id, dst_big.data_ptr(), dst_big.numel(), free_slot=True)
+            s_auto.free_slot(e1.slot_id)
+            st = s_auto.stats()
+            self.assertEqual(st["effective_llc_bytes"], 6 * 1024 * 1024)
+            self.assertEqual(st["nt_store_policy"], "auto")
+            if (os.cpu_count() or 1) > 2:
+                self.assertEqual(st["nt_store_encode_jobs"], 1)
+                self.assertEqual(st["nt_store_decode_jobs"], 1)
+        finally:
+            s_auto.close()
 
 
 class TestNativeHostStorePython(unittest.TestCase):

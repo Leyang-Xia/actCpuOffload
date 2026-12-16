@@ -394,12 +394,27 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
   - **方案 I 单卡 1F1B（`ChunkCodecSession`, `P=4, M=8`）已在 Colab T4（`c1506d9`）与本地 9800X3D + RTX 5070 Ti（`6ebc4c0`）双平台闭合**：跨步校准均实现 **`528/528 (100%)`** 命中、`arena_peak_committed_bytes` 降至 **`96.00 MiB`**，紧死线（`slack=0.05 ms, raw_quota=8 MiB`）下双平台均真机实证三路准入分流（5070 Ti `(C:247, R:22, BP:259)`、T4 `(C:0, R:34, BP:494)`），且全程 `loss_delta == 0.0`；
   - **免 TE 的 `megatron-core==0.20.1` FGAO 接缝冒烟**（[scripts/run_megatron_fgao_seam_smoke.py](../../scripts/run_megatron_fgao_seam_smoke.py)）已复验通过，确认无须先重编 TE 即可直接驱动真实 `PipelineOffloadManager` / `ChunkOffloadHandler`。
 - **P1-A（主线）：将 `ChunkCodecSession` 挂载至真实 `Megatron-Core 0.20.1` FGAO 双方法接缝（免 TE 先行 + 大张量实测）**：
-  1. 严格遵循 §3.3 最小接缝面：仅替换 `ChunkOffloadHandler.offload` 与 `ChunkOffloadHandler.reload`，并在 `on_group_start_backward` / `pre_reload_last_layer` 触发 Stage 1 纯 CPU 预解码，不触碰 `schedules.py`；
-  2. 先沿用免 TE 的 `CPUOffloadEnabled` 桩驱动真实 `PipelineOffloadManager` 构建**大张量基准**（每组 `>= 1M` 元素，贴近 S1/S2 规模，规避小垫片 `bs=4, hidden=512` 32 次微小 chunk 放大 Python 固定调度开销的问题），系统对比 `resident`、`Native FGAO Raw` 与 `FGAO + AdaCode (strict / deadline)` 的 `loss_delta == 0.0`、显存/主存/锁页峰值及端到端步时收益；
+  1. 严格遵循 §3.3 最小接缝面：仅替换 `ChunkOffloadHandler.offload` 与 `ChunkOffloadHandler.reload`，并在 `on_group_start_backward` / `pre_reload_last_layer` 触发 Stage 1 纯 CPU 预解码，不触碰 `schedules.py`；已实现于 [megatron_fgao.py](../../src/act_cpu_offload/offload/megatron_fgao.py)（含 `MegatronFGAOAdaCodeAdapter`、`patch_megatron_fgao`、`validate_fgao_compatibility`、`install_te_cpu_offload_stub` 与 `ensure_nvte_cpu_offload_v1`）；
+  2. 先沿用免 TE 的 `CPUOffloadEnabled` 桩驱动真实 `PipelineOffloadManager` 构建**大张量基准**（[run_megatron_fgao_bench.py](../../scripts/run_megatron_fgao_bench.py)，每组 `>= 1M` 元素，贴近 S1/S2 规模，规避小垫片 `bs=4, hidden=512` 32 次微小 chunk 放大 Python 固定调度开销的问题），系统对比 `resident`、`Native FGAO Raw` 与 `FGAO + AdaCode (strict / deadline)` 的 `loss_delta == 0.0`、显存/主存/锁页峰值及端到端步时收益；当前已在本地 Apple M5 与 **Colab `Tesla T4`（真实 `megatron-core==0.20.1`）** 完成全栈验证——CUDA 全套单测 **`74/74`（0 跳过）** 通过，Dense（`L=12, H=1024`）与 MoE+1F1B（`L=6, M=4, H=1024`）在 `prefetch_depth=6`、分级推测配额与 `_pace_inflight_h2d(0.35)` 优化后预取命中率达 **`85.2%–100.0%`（有效命中率 `99.6%–100.0%`）**、锁页降幅 **`51.5%–71.2%`** 且全程 `loss_delta == 0.0`（完整实测数据见 [phase0_phase1_evaluation.md §4.4](../reports/phase0_phase1_evaluation.md#L212-L275)）；受限于 Colab T4 12 GiB Host RAM，更大规模（`L=16, H=1536`）待在本地 RTX 5070 Ti（`megatron-core==0.20.1`）补测：
+     ```bash
+     cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+     cmake --build native/build -j --target act_codec_shared test_adacode test_runtime bench_phase0
+     ./native/build/test_adacode && ./native/build/test_runtime
+     PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+     # 免 TE 驱动真实 Megatron-Core 0.20.1 FGAO 大张量基准（独立子进程隔离 WDDM/HostAllocator）
+     PYTHONPATH=src python3 scripts/run_megatron_fgao_bench.py \
+       --backend megatron --mode all --isolate-subprocesses \
+       --layers 16 --batch-size 8 --seq-len 1024 --hidden-size 1536 \
+       --min-offloaded-tensor-size 1048576 --warmup 2 --steps 5 \
+       --staging-budget-mib 1536 --raw-quota-mib 256 --prefetch-depth 6 \
+       --max-inflight-h2d-fraction 0.35 --nt-store-policy auto --bf16-fallback native \
+       --json-out results/phase1_5070ti_megatron_fgao.json
+     ```
   3. 待免 TE 压缩适配器闭环后，再按需在隔离环境推进方案 II 的本地 `TE >= 2.14.0` 源码编译（`NVTE_CUDA_ARCHS=120`, `NVTE_WITH_NCCL_EP=0`, `MAX_JOBS=2/3`, `NVTE_CPU_OFFLOAD_V1=1`），补齐真实 TE 算子、Selective Recomputation（SAC）互斥校验与 TE CUDA Graph 兼容性验证。
 - **P1-B（运行时同步优化）：将 `use_nt_stores` 升级为尺寸/工作集自适应路由（`nt_store_policy`）**：
   - Phase 0 终验证实 `<= 48 MiB`（`<= 96 MiB` L3）适合普通写（`Store_Sync 40.97 GB/s`），而 `>= 192 MiB` / `> LLC` 流式大张量适合 NT Store（S2 步时从 `972.3 ms` 压至 `775.3 ms`）；
-  - 在 `HostStoreConfig` 与 `CompressedHostStore` 中将静态布尔开关 `use_nt_stores` 演进为三态策略 `nt_store_policy ∈ {auto, off, on}`（保留 `--use-nt-stores` / `--no-nt-stores` 显式覆盖）：`auto` 策略结合单张量尺寸、活跃 Arena/流式工作集是否越过主机 LLC 阈值与可用核数（低核数 `<= 2` 保持普通写，大张量或活跃工作集 `> LLC` 自动切换 NT Store）动态路由，避免在 Phase 1/2 多尺度 Transformer/MoE 组中依赖手工调参。
+  - 已在 C++ `HostStoreConfig` / `CompressedHostStore`（[runtime.hpp](../../native/include/act_codec/runtime.hpp)、[runtime.cpp](../../native/src/runtime.cpp)）、[native_runtime.py](../../src/act_cpu_offload/codecs/native_runtime.py) 与各 Python 运行时/CLI 中将静态布尔开关 `use_nt_stores` 演进为三态策略 `nt_store_policy ∈ {auto, off, on}`（保留 `--use-nt-stores` / `--no-nt-stores` 显式覆盖与 `--nt-store-llc-mib` 覆盖）：`auto` 策略结合单张量尺寸（`>= 4 MiB`）、活跃 Arena/流式工作集是否越过自动探测的主机 LLC 阈值与有效工作线程数（`> 2`）动态路由，避免在 Phase 1/2 多尺度 Transformer/MoE 组中依赖手工调参。
 
 ---
 

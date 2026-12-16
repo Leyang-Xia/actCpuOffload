@@ -9,7 +9,27 @@ from typing import Any
 from .native_adacode import load_library
 
 _SELECTORS = {"adacode_topk": 0, "contiguous_opt": 1, "zero_aware": 2}
+NT_STORE_POLICIES = ("auto", "off", "on")
+_NT_STORE_POLICY_IDS = {"off": 0, "on": 1, "auto": 2}
+_NT_STORE_POLICY_NAMES = {0: "off", 1: "on", 2: "auto"}
 _RUNTIME_BOUND = False
+
+
+def normalize_nt_store_policy(
+    nt_store_policy: str | None = None,
+    use_nt_stores: bool | None = None,
+) -> str:
+    """Resolve ``nt_store_policy`` (``auto``/``off``/``on``) with legacy bool fallback."""
+    if nt_store_policy is not None:
+        norm = str(nt_store_policy).strip().lower()
+        if norm not in NT_STORE_POLICIES:
+            raise ValueError(
+                f"nt_store_policy must be one of {NT_STORE_POLICIES}, got {nt_store_policy!r}"
+            )
+        return norm
+    if use_nt_stores is not None:
+        return "on" if bool(use_nt_stores) else "off"
+    return "auto"
 
 
 class ActrStoreConfig(ctypes.Structure):
@@ -23,7 +43,8 @@ class ActrStoreConfig(ctypes.Structure):
         ("sample_stride", ctypes.c_size_t),
         ("slice_bytes", ctypes.c_size_t),
         ("fallback_on_expansion", ctypes.c_int),
-        ("use_nt_stores", ctypes.c_int),
+        ("nt_store_policy", ctypes.c_int),
+        ("nt_store_llc_bytes", ctypes.c_size_t),
         ("allow_raw_in_arena", ctypes.c_int),
     ]
 
@@ -74,6 +95,10 @@ class ActrStoreStats(ctypes.Structure):
         ("total_decode_time_s", ctypes.c_double),
         ("total_encode_queue_wait_s", ctypes.c_double),
         ("total_decode_queue_wait_s", ctypes.c_double),
+        ("nt_store_encode_jobs", ctypes.c_uint64),
+        ("nt_store_decode_jobs", ctypes.c_uint64),
+        ("effective_llc_bytes", ctypes.c_size_t),
+        ("nt_store_policy", ctypes.c_int),
     ]
 
 
@@ -232,11 +257,17 @@ class NativeHostStore:
         sample_stride: int = 32,
         slice_bytes: int = 2 * 1024 * 1024,
         fallback_on_expansion: bool = True,
-        use_nt_stores: bool = False,
+        nt_store_policy: str | None = None,
+        use_nt_stores: bool | None = None,
+        nt_store_llc_bytes: int = 0,
         allow_raw_in_arena: bool = True,
     ) -> None:
         if selector not in _SELECTORS:
             raise ValueError(f"Unsupported selector: {selector!r}")
+        policy = normalize_nt_store_policy(nt_store_policy, use_nt_stores)
+        self.nt_store_policy = policy
+        self.use_nt_stores = policy == "on"
+        self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self._lib = _load_runtime_library()
         cfg = ActrStoreConfig(
             num_workers=max(0, int(num_workers)),
@@ -248,7 +279,8 @@ class NativeHostStore:
             sample_stride=max(1, int(sample_stride)),
             slice_bytes=max(4096, int(slice_bytes)),
             fallback_on_expansion=1 if fallback_on_expansion else 0,
-            use_nt_stores=1 if use_nt_stores else 0,
+            nt_store_policy=_NT_STORE_POLICY_IDS[policy],
+            nt_store_llc_bytes=self.nt_store_llc_bytes,
             allow_raw_in_arena=1 if allow_raw_in_arena else 0,
         )
         self._handle: Any = self._lib.actr_store_create(ctypes.byref(cfg))
@@ -382,4 +414,8 @@ class NativeHostStore:
             "total_decode_time_s": float(raw.total_decode_time_s),
             "total_encode_queue_wait_s": float(raw.total_encode_queue_wait_s),
             "total_decode_queue_wait_s": float(raw.total_decode_queue_wait_s),
+            "nt_store_encode_jobs": int(raw.nt_store_encode_jobs),
+            "nt_store_decode_jobs": int(raw.nt_store_decode_jobs),
+            "effective_llc_bytes": int(raw.effective_llc_bytes),
+            "nt_store_policy": _NT_STORE_POLICY_NAMES.get(int(raw.nt_store_policy), "auto"),
         }

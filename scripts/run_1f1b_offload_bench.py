@@ -22,6 +22,7 @@ from scripts.run_cuda_adacode_offload import (  # noqa: E402
     BF16EmulatedLinear,
     _git_commit,
     _resolve_bf16_compute_mode,
+    _resolve_nt_store_policy,
 )
 
 
@@ -224,9 +225,8 @@ def run_1f1b_mode(
     staging_budget_bytes = int(max(0.0, args.staging_budget_mib) * 1024 * 1024)
     raw_quota_bytes = int(max(0.0, args.raw_quota_mib) * 1024 * 1024)
 
-    use_nt_stores = bool(getattr(args, "use_nt_stores", False)) and not bool(
-        getattr(args, "no_nt_stores", False)
-    )
+    nt_store_policy = _resolve_nt_store_policy(args)
+    nt_store_llc_bytes = int(max(0.0, float(getattr(args, "nt_store_llc_mib", 0.0))) * 1024 * 1024)
     session = ChunkCodecSession(
         mode=mode,
         selector=args.selector,
@@ -236,7 +236,8 @@ def run_1f1b_mode(
         staging_budget_bytes=staging_budget_bytes,
         raw_quota_bytes=raw_quota_bytes,
         enable_event_timing=args.event_timing,
-        use_nt_stores=use_nt_stores,
+        nt_store_policy=nt_store_policy,
+        nt_store_llc_bytes=nt_store_llc_bytes,
         _backend=backend,
     )
     session.register_module(stages_mod)
@@ -396,6 +397,18 @@ def main() -> None:
     parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")
     parser.add_argument("--no-pin-memory", action="store_true")
     parser.add_argument("--event-timing", action="store_true")
+    parser.add_argument(
+        "--nt-store-policy",
+        choices=("auto", "off", "on"),
+        default="auto",
+        help="Adaptive NT-store policy ('auto' switches on when working set exceeds LLC and workers > 2).",
+    )
+    parser.add_argument(
+        "--nt-store-llc-mib",
+        type=float,
+        default=0.0,
+        help="Override detected host LLC size (MiB) for nt-store-policy=auto (0 = auto-detect).",
+    )
     parser.add_argument("--use-nt-stores", action="store_true")
     parser.add_argument("--no-nt-stores", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
@@ -449,9 +462,8 @@ def main() -> None:
             f"{case['compression_ratio']:7.2f} {delta:12.6g} {case['stats']['dedup_hits']:7d}"
         )
 
-    use_nt_stores = bool(getattr(args, "use_nt_stores", False)) and not bool(
-        getattr(args, "no_nt_stores", False)
-    )
+    nt_store_policy = _resolve_nt_store_policy(args)
+    use_nt_stores = nt_store_policy == "on"
     payload = {
         "experiment": "1f1b_chunk_codec_session",
         "collected_at": datetime.now(timezone.utc).isoformat(),
@@ -472,6 +484,8 @@ def main() -> None:
             "staging_budget_mib": args.staging_budget_mib,
             "raw_quota_mib": args.raw_quota_mib,
             "slack_ms": args.slack_ms,
+            "nt_store_policy": nt_store_policy,
+            "nt_store_llc_mib": float(getattr(args, "nt_store_llc_mib", 0.0)),
             "use_nt_stores": use_nt_stores,
             "event_timing": bool(args.event_timing),
         },

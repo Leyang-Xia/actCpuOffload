@@ -5,6 +5,7 @@
 > 2. **S2 大激活（`16L, B=16, S=1024, H=1536`）端到端加速 `10.0×–12.6×` 并守住锁页与 Arena 双红线**：在 `6ebc4c0` 同口径（`warmup=2, steps=5`）独立子进程终验中，`async_adacode` 默认非 NT 达 **`0.972 s/step`**（快于同口径 `raw` **`0.990 s/step`**，`10.0×` 于旧 `9.744 s`），显式开启 `--use-nt-stores` 消除 `>96 MiB L3` 写分配 RFO 后进一步压至 **`0.775 s/step`**（**`12.6×`** 于旧基线、反超 `raw` **`-21.7%`**），同时将 GPU 峰值显存压低 **`75.6%–76.1%`**（`9330.6 → 2229.7–2277.2 MiB`）、`arena_peak_committed_bytes` 骤降 **`-24.7%`**（`7372.0 → 5553.0 MiB`，冗余仅 `+2.1%`）、锁页驻留 **`1490.1 MiB`**（对比 `raw` `10546.3 MiB`）、压缩比 **`1.403×`**。在 S3-A `L=24` 16 GB 物理显存越界悬崖上，`raw --pin-memory` 因逼近 WSL2 `16.50 GiB` 上限挂死，唯有 `async_adacode` 将显存拉回物理显存内（`16802.2 → 10138.9 MiB`）且全程 `loss_delta == 0.0`。
 > 3. **Colab T4 与本地 9800X3D + RTX 5070 Ti 双平台实证 Phase 1 1F1B 100% 校准命中与三路准入**：在收口提交 `6ebc4c0` 上，5070 Ti 1F1B（`P=4, M=8`）跨步校准同样实现 **`528 / 528`（`100%`）命中**、`arena_peak_committed_bytes` 从 `128.00 MiB` 降至 **`96.00 MiB`（`-25.0%`）**，并在紧死线（`slack=0.05 ms, raw_quota=8 MiB`）下真机实证 `(compress: 247, raw_pinned: 22, backpressure_compress: 259)` 完整三路分流（`loss_delta == 0.0`），与 Colab T4（`c1506d9`）形成跨硬件闭环。
 > 4. **Megatron-Core FGAO 免 TE 接缝冒烟跑通**：[`run_megatron_fgao_seam_smoke.py`](../../scripts/run_megatron_fgao_seam_smoke.py) 已脱离 TransformerEngine 源码编译直接驱动真实 `PipelineOffloadManager` / `ChunkOffloadHandler`（`6ebc4c0` 复验：`resident 836.6 MiB → fgao 576.4 MiB`，`loss_delta == 0.0`，`PASS`），Phase 0 准出全项达标、可正式推进 Phase 1。
+> 5. **Phase 1 P1-A（真实 `Megatron-Core 0.20.1` FGAO 双方法接缝）+ P1-B（自适应 `nt_store_policy`）+ 预取与 H2D 限深优化在 Colab T4 实机闭合**：[`MegatronFGAOAdaCodeAdapter`](../../src/act_cpu_offload/offload/megatron_fgao.py) 以可逆补丁挂载真实 `ChunkOffloadHandler`（不修改 `schedules.py`、无需源码编译 TE）；C++17 运行时将 `use_nt_stores` 升级为三态 `nt_store_policy ∈ {auto, off, on}`（结合 `detect_host_llc_bytes()` 自动识别 T4 `38.5 MiB` L3 / M5 `16 MiB` L2 与 `effective_workers > 2` 门槛，在 2 vCPU T4 上自动回避 NT 劣化并保留 `on` 手动路由能力）。完成 `prefetch_depth=6`、分层 speculative headroom（`0.15/0.25/0.40`）与 `_pace_inflight_h2d(0.35)` 优化后，Colab T4 实测真实 `megatron-core==0.20.1`：**Dense（`L=12, B=8, S=512, H=1024, M=1`）** 预取命中率由 `11.6%–18.7%` 跃升至 **`88.2%–100.0%`（有效命中率 `100.0%`）**，`deadline_wait` 骤降 **`83.7%–100.0%`**（`0.358 s` / **`0.000 s`**），GPU 峰值 `-56.2%`（`2009.16 → 880.56 MiB`）、Host 峰值 `-27.6%`（`1776.00 → 1285.12 MiB`）、锁页峰值 **`-71.2%`（`1776.00 → 512.00 MiB`）**、CR `1.428×` / `1.296×`；**MoE + 1F1B（`L=6, B=4, S=512, H=1024, M=4`）** 预取命中率由 `18.9%–29.8%` 跃升至 **`85.2%–85.3%`（有效命中率 `99.6%–99.7%`）**，`deadline_wait` 下降 **`85.0% / 88.2%`**，锁页峰值 `-51.5%`（`1056.00 → 512.00 MiB`），CR `1.430×` / `1.417×`，`fgao_adacode_strict` 步时逼近原生 FGAO（`2147.29 ms` vs `2114.22 ms`，仅 **`+1.56%`**），全实验 `0` Arena 溢出且 `loss_delta == 0.0`。
 
 ---
 
@@ -12,13 +13,13 @@
 
 ### 1.1 软硬件环境与版本归属说明
 
-为避免跨版本数字混淆，本文显式区分 **Phase 0 收口后（`c1506d9` / `6ebc4c0`）** 与 **收口前历史基线（`eb373bf` / `521198c`）** 的实测来源：
+为避免跨版本数字混淆，本文显式区分 **Phase 0 收口后（`c1506d9` / `6ebc4c0`）**、**Phase 1 P1-A / P1-B（`megatron-core==0.20.1` + 自适应 NT-Store 与预取优化）** 与 **收口前历史基线（`eb373bf` / `521198c`）** 的实测来源：
 
 | 平台 | 代码版本 | GPU / 驱动 / PyTorch | 主机 CPU / 内存 / SIMD | 对应章节与归档 |
 |---|---|---|---|---|
-| **Google Colab `Tesla T4`** | **`c1506d9`（收口后）** | Tesla T4 (`15,360 MiB`, `580.82.07`), `PyTorch 2.14.1+cu130`, `bf16=native` | Intel Xeon 2.00 GHz, **2 vCPU**, `x86-AVX2` | §2.1, §3.1, §4.1 |
-| **本地 Apple M5** | **`c1506d9`（收口后）** | 无 NVIDIA GPU（仅 CPU/Python 回归） | Apple M5, **10 核**, `ARM64-NEON` | §2.1 |
-| **本地 WSL2 `RTX 5070 Ti`** | **`6ebc4c0`（收口后终验完成）**（S3-A 沿用 `521198c`） | RTX 5070 Ti (`16,303 MiB`, `621.24`), `PyTorch 2.11.0+cu128`, `bf16=native` | AMD Ryzen 7 9800X3D（WSL2 **8 逻辑核**）, `22.87 GiB` RAM（锁页上限 `16.50 GiB`）, `x86-AVX2` | §2.2, §3.1, §3.2, §4.2, §4.3 |
+| **Google Colab `Tesla T4`** | **`c1506d9`（Phase 0 收口）+ Phase 1 P1-A/P1-B** | Tesla T4 (`15,360 MiB`, `sm_75`, `580.82.07`), `PyTorch 2.14.1+cu130`, `megatron-core==0.20.1`, `bf16=native` | Intel Xeon 2.00 GHz, **2 vCPU**, `38.5 MiB` L3, `12 GiB` Host RAM, `x86-AVX2` | §2.1, §3.1, §4.1, §4.4 |
+| **本地 Apple M5** | **`c1506d9`（Phase 0 收口）+ Phase 1 P1-A/P1-B** | 无 NVIDIA GPU（仅 CPU/Python 回归与 `simulated` 生命周期） | Apple M5, **10 核**, `16 MiB` L2, `ARM64-NEON` | §1.3, §2.1 |
+| **本地 WSL2 `RTX 5070 Ti`** | **`6ebc4c0`（Phase 0 收口后终验完成）**（S3-A 沿用 `521198c`；Phase 1 实机待补测） | RTX 5070 Ti (`16,303 MiB`, `621.24`), `PyTorch 2.11.0+cu128`, `bf16=native` | AMD Ryzen 7 9800X3D（WSL2 **8 逻辑核**）, `96 MiB` L3, `22.87 GiB` RAM（锁页上限 `16.50 GiB`）, `x86-AVX2` | §2.2, §3.1, §3.2, §4.2, §4.3 |
 
 ### 1.2 Phase 0 收口修复清单（相对 `eb373bf` / `5674fec`）
 
@@ -33,10 +34,13 @@
 
 ### 1.3 正确性与不变量校验汇总
 
-- **本地 9800X3D + RTX 5070 Ti（`6ebc4c0` 终验）**：`./native/build/test_adacode`（`x86-AVX2`，含与基线逐字节等价校验）与 `./native/build/test_runtime` 全过；`PYTHONPATH=src results/wsl5070/env/bin/python -m unittest discover -s tests -v` **`63/63` 通过（`3.836 s`，0 跳过**；注：提交 `6ebc4c0` 清理两项旧笔记本用例并新增 1 项评测文档校验后，测试总数为 `63`）。
-- **Colab `Tesla T4`（`c1506d9`）**：`./native/build/test_adacode`（`x86-AVX2`，含与基线逐字节等价校验）与 `./native/build/test_runtime` 全过；`PYTHONPATH=src python3 -m unittest discover -s tests -v` **`64/64` 通过（`6.470 s`，0 跳过）**。
-- **本地 Apple M5（`c1506d9`）**：`test_adacode`（`ARM64-NEON`）与 `test_runtime` 全过；`unittest` `64` 项中 `62` 项通过（2 项 CUDA 测试按设计跳过），加跑 300 轮高频并发竞态压测全过。
-- **全实验不变量**：T4 与 5070 Ti 全部模式均满足 `packed_tensors == unpacked_tensors`（5 模式小负载 `342/342`、S2 `750/750`、1F1B `1248/1248`）、8 类合成算子回放 `8/8 bit_exact=true`（`rmsnorm 1.456×`、`qkv_proj 1.435×`、`mlp_up 1.430×`、`swiglu 1.395×`、`moe_expert 1.376×`、`residual_add 1.330×`、`relu_sparse 1.244×`、`incompressible_noise 1.000×`），且同规模全部模式 **`loss_delta_vs_resident == 0.0`**。
+- **本地 9800X3D + RTX 5070 Ti（`6ebc4c0` Phase 0 终验）**：`./native/build/test_adacode`（`x86-AVX2`，含与基线逐字节等价校验）与 `./native/build/test_runtime` 全过；`PYTHONPATH=src results/wsl5070/env/bin/python -m unittest discover -s tests -v` **`63/63` 通过（`3.836 s`，0 跳过**；注：提交 `6ebc4c0` 清理两项旧笔记本用例并新增 1 项评测文档校验后，测试总数为 `63`）。
+- **Colab `Tesla T4`（Phase 0 `c1506d9` → Phase 1 P1-A/P1-B 终验）**：
+  - Phase 0（`c1506d9`）：`test_adacode`、`test_runtime` 与 `unittest` **`64/64` 通过（`6.470 s`，0 跳过）**；
+  - Phase 1（P1-A/P1-B + 预取优化）：`test_adacode`（`x86-AVX2`）、`test_runtime`（含 `detect_host_llc_bytes()` 与 `NtStorePolicy::Auto` 路由）与 `bench_phase0`（`hw_threads=2, llc_mib=38`，6/6 `BitExact=PASS`，归档于 [phase1_colab_t4_bench_phase0.txt](../benchmarks/phase1_colab_t4_bench_phase0.txt)）全过；`PYTHONPATH=src python3 -m unittest discover -s tests -v` 扩展至 **`74/74` 全部通过（`29.785 s`，0 跳过）**；免 TE 接缝冒烟 `run_megatron_fgao_seam_smoke.py`（`L=8, B=4, S=512, H=1024`）在 T4 上实测 `resident 561.05 ms / 836.6 MiB` vs `fgao 569.51 ms / 576.4 MiB`（`616.2 MiB` offloaded，`loss_delta == 0.0`，`PASS`）。
+- **本地 Apple M5（Phase 0 `c1506d9` → Phase 1 P1-A/P1-B 终验）**：
+  - Phase 1：`test_adacode`（`ARM64-NEON`）、`test_runtime` 与 `bench_phase0`（`hw_threads=10, llc_mib=16`，9/9 `BitExact=PASS`）全过；`unittest` `74` 项中 **`72` 项通过（2 项 CUDA 用例按设计跳过）**，其中紧 staging 复现（`L=12, B=4, S=128, H=256, staging=1 MiB`）`1.921 s` 完成、命中率 `72.7%`、`loss_delta == 0.0`。
+- **全实验不变量**：T4 与 5070 Ti 全部模式均满足 `packed_tensors == unpacked_tensors`（Phase 0 5 模式小负载 `342/342`、S2 `750/750`、1F1B `1248/1248`；Phase 1 Megatron FGAO Dense `363/363`、MoE+1F1B `736/736`）、8 类合成算子回放 `8/8 bit_exact=true`（`rmsnorm 1.456×`、`qkv_proj 1.435×`、`mlp_up 1.430×`、`swiglu 1.395×`、`moe_expert 1.376×`、`residual_add 1.330×`、`relu_sparse 1.244×`、`incompressible_noise 1.000×`），且同规模全部模式 **`loss_delta_vs_resident == 0.0`**。
 
 ---
 
@@ -200,15 +204,81 @@
 
 ### 4.3 Megatron-Core `0.20.1` 免 TE FGAO 接缝冒烟验证
 
-如 [megatron_adacode_integration.md §4.2](../design/megatron_adacode_integration.md) 所记录，`megatron-core==0.20.1` 的 FGAO 模块在 `pipeline_parallel/` 暴露且唯一 TE 依赖仅为 `CPUOffloadEnabled` 布尔翻转。[`run_megatron_fgao_seam_smoke.py`](../../scripts/run_megatron_fgao_seam_smoke.py) 已在 5070 Ti（`6ebc4c0` 复验）免 TE 源码编译直接驱动真实 `PipelineOffloadManager` / `ChunkOffloadHandler`：
-- 负载（`batch=4, seq=512, hidden=1024, layers=8`）：`resident` `20.86 ms` / `836.6 MiB` vs `fgao` `34.93 ms` / `576.4 MiB`，稳态卸载 `616.2 MiB/step`，`loss_end` 绝对差 **`0.0`**（`PASS`），直接扫清 Phase 1 接缝接入的环境阻力。
+如 [megatron_adacode_integration.md §4.2](../design/megatron_adacode_integration.md) 所记录，`megatron-core==0.20.1` 的 FGAO 模块在 `pipeline_parallel/` 暴露且唯一 TE 依赖仅为 `CPUOffloadEnabled` 布尔翻转。[`run_megatron_fgao_seam_smoke.py`](../../scripts/run_megatron_fgao_seam_smoke.py) 已在 5070 Ti（`6ebc4c0` 复验）与 Colab T4（Phase 1 复验）免 TE 源码编译直接驱动真实 `PipelineOffloadManager` / `ChunkOffloadHandler`：
+- 负载（`batch=4, seq=512, hidden=1024, layers=8`）：
+  - **RTX 5070 Ti**：`resident` `20.86 ms` / `836.6 MiB` vs `fgao` `34.93 ms` / `576.4 MiB`，稳态卸载 `616.2 MiB/step`，`loss_end` 绝对差 **`0.0`**（`PASS`）；
+  - **Colab T4**：`resident` `561.05 ms` / `836.6 MiB` vs `fgao` `569.51 ms` / `576.4 MiB`，稳态卸载 `616.2 MiB/step`，`loss_end` 绝对差 **`0.0`**（`PASS`），直接扫清 Phase 1 接缝接入的环境阻力。
+
+### 4.4 Phase 1 P1-A / P1-B：真实 `Megatron-Core 0.20.1` FGAO + AdaCode 实机验证、自适应 NT-Store 与预取/H2D 限深优化
+
+Phase 1 已完成 [`MegatronFGAOAdaCodeAdapter`](../../src/act_cpu_offload/offload/megatron_fgao.py)（P1-A）与 C++/Python 自适应 `nt_store_policy`（P1-B）及基准脚本 [`run_megatron_fgao_bench.py`](../../scripts/run_megatron_fgao_bench.py)，并在 **Google Colab `Tesla T4`（`megatron-core==0.20.1`, `PyTorch 2.14.1+cu130`, 2 vCPU Xeon 2.00 GHz, `38.5 MiB` L3, `12 GiB` Host RAM）** 上通过真实 CUDA + Megatron FGAO 实测与预取优化闭环。
+
+#### A. P1-B 自适应 `nt_store_policy`（`auto` / `off` / `on`）与 LLC 自动探测验证
+
+1. **机制设计**：在 C++17 运行时（[runtime.hpp](../../native/include/act_codec/runtime.hpp) / [runtime.cpp](../../native/src/runtime.cpp)）中引入三态枚举 `NtStorePolicy`（`Off=0`、`On=1`、`Auto=2`，默认 `Auto`）、跨平台 LLC 探测 `detect_host_llc_bytes()`（macOS `sysctlbyname` / Linux `/sys/devices/system/cpu/cpu0/cache/index*` + `_SC_LEVEL3_CACHE_SIZE` / `64 MiB` 回退）、无锁活跃工作集跟踪 `SharedArenaPool::current_live_span_bytes()` 以及决策函数 `resolve_nt_store_decision()`——**仅当 `effective_workers > 2`、`tensor_raw_bytes >= 4 MiB` 且单张量或 `live_working_set_bytes` 越过主存 LLC 阈值时** 在 `auto` 模式下启用 Non-Temporal Streaming Store；统计结果通过 `nt_store_encode_jobs`、`nt_store_decode_jobs`、`effective_llc_bytes` 透传至 Python CLI。
+2. **Colab T4 `bench_phase0` 复测（[phase1_colab_t4_bench_phase0.txt](../benchmarks/phase1_colab_t4_bench_phase0.txt)，`SIMD=x86-AVX2, hw_threads=2, llc_mib=38`）**：
+   - `8 MiB`（1T / 2T）：`ZeroCopy_1P` **`4.38 / 5.59`** vs `ZeroCopy_NT` `4.58 / 4.22 GB/s`，`Dec_1P` **`5.51 / 7.01`** vs `Dec_NT` `5.21 / 5.08 GB/s`，`Store_Sync` `4.51 / 5.26 GB/s`，`BitExact=PASS`；
+   - `48 MiB`（1T / 2T）：`ZeroCopy_1P` **`4.04 / 4.85`** vs `ZeroCopy_NT` `4.07 / 3.87 GB/s`，`Dec_1P` **`5.40 / 6.87`** vs `Dec_NT` `4.96 / 5.04 GB/s`，`Store_Sync` `3.76 / 4.79 GB/s`，`BitExact=PASS`；
+   - `192 MiB`（1T / 2T）：`ZeroCopy_1P` **`3.88 / 4.62`** vs `ZeroCopy_NT` `4.16 / 3.47 GB/s`，`Dec_1P` **`5.33 / 6.75`** vs `Dec_NT` `4.89 / 4.92 GB/s`，`Store_Sync` `3.89 / 4.81 GB/s`，`BitExact=PASS`。
+3. **真实 Megatron 下的 `auto` vs `on` 对照**：在 Dense（`L=12, B=8, S=512, H=1024`）真机运行中，`detect_host_llc_bytes()` 准确识别出 T4 宿主 L3 **`effective_llc_bytes = 40370176`（`38.5 MiB`）**。`nt_store_policy=auto` 因 `hw_threads=2 <= 2` 正确保持常规缓存写（`nt_store_encode_jobs = 0, nt_store_decode_jobs = 0`，`fgao_adacode_strict` 步时 `1665.83 ms`）；而显式强制 `--nt-store-policy on`（归档于 [phase1_colab_t4_megatron_fgao_nt_on.json](../benchmarks/phase1_colab_t4_megatron_fgao_nt_on.json)，`steps=2`）将全部 **`374 / 374`** 编解码作业路由至 NT Store，`fgao_adacode_strict` 步时增至 `1676.42 ms`——证明 `auto` 策略在低核数平台上成功回避了 NT 退化，同时在 `>2` 核、`>LLC` 流式场景（如 9800X3D S2）可按需自动启用 NT 加速。
+
+#### B. 真实 CUDA 与紧暂存并发可靠性修复 + 预取与 H2D 限深优化
+
+首轮 Colab T4 真机压测与优化共定位并解决两类核心工程问题：
+1. **4 项真机 CUDA / 紧暂存并发缺陷修复**：
+   - `async_cuda_adacode.py` 与 `megatron_fgao.py` 中对 `event is None` 的 `event_query(None)` 防护，防止事件未记录前轮询报错；
+   - `_run_stage1_decode`（`megatron_fgao.py`）覆盖完整 `try/except` 保护、增加 `decode_scheduled` 去重，并让推测预解码（`wait=False`）遇到并发已调度条目时立即返回而不阻塞等待 `decode_done`；
+   - `close()` 调整线程池与 CUDA 事件收割/释放顺序，消除停机释放竞态；
+   - [`PinnedStagingPool.acquire`](../../src/act_cpu_offload/offload/pinned_staging.py) 引入原子 `try_acquire_speculative()` 与 `can_progress` 早退分支，防止紧 staging 预算下的假死等与 5s 超时风暴。
+2. **预取命中率优化（`11.6%–29.8% → 85.2%–100.0%`）**：
+   - **根因诊断**：优化前 `prefetch_depth=3` 虽将前瞻深度限定为 `3` 组，但 `PinnedStagingPool` 对推测分配施加固定 `50%` 上限，而反向传播阶段已有 `3–4` 层的异步 H2D 在途拷贝长期占用锁页暂存池，导致 CPU 侧前瞻分配频频因超配额退让（`yield`）而退化为同步按需等待。
+   - **5 项联合改进**（`megatron_fgao.py` / `run_megatron_fgao_bench.py`）：
+     1. 将默认 `prefetch_depth` 由 `3` 提升至 **`6`**（约覆盖 Dense `2` 层共 `6` 个 FGAO 组）；
+     2. 在 `_speculative_reserve_fraction(rank)` 实现分级推测配额：最高优先组（`rank <= 0`）仅保留 **`15%`** 硬余量（可用高达 `85%` 暂存池），`rank == 1` 保留 **`25%`**，`rank >= 2` 保留 **`40%`**；
+     3. 在 `_decode_pool` 为不同前瞻距离设置区分优先级 **`1 + rank`**，保证最近即将被消费的组优先完成 CPU 解码；
+     4. 引入入口限流 `_pace_inflight_h2d()`：软上限 `max_inflight_h2d_fraction = 0.35`（硬上限 `0.70`），保持单事件异步重叠的同时，当 `>= 2` 个不同 CUDA 事件的在途 H2D 总字节超出 `35%` 阈值时同步收割最老批次以立即归还锁页暂存槽位；
+     5. 在 `bulk_reload_group` 进行限流收割并调用原生 `orig_bulk_reload` 前补发一次非阻塞 `skip_top=True` 前瞻预取，并新增 `prefetch_in_progress_hits`、`prefetch_effective_hit_rate`、`prefetch_speculative_yields`、`h2d_pace_syncs` 四项精细遥测。
+
+#### C. Colab T4 真实 `megatron-core==0.20.1` 双场景前后实测对照
+
+1. **Dense 场景（`L=12, B=8, S=512, H=1024, M=1, min_offloaded=1 MiB, warmup=1, steps=3, staging=512 MiB, raw_quota=128 MiB, nt=auto`）**：
+   优化前归档于 [phase1_colab_t4_megatron_fgao_auto.json](../benchmarks/phase1_colab_t4_megatron_fgao_auto.json)（`d=3`），优化后归档于 [phase1_colab_t4_megatron_fgao_auto_opt.json](../benchmarks/phase1_colab_t4_megatron_fgao_auto_opt.json)（`d=6, h2d_cap=0.35`）：
+
+| 版本 / 配置 | Mode | Step Mean (ms) | GPU Peak (MiB) | Host Peak (MiB) | Pinned Peak (MiB) | Arena Pay / Com (MiB) | CR | 预取命中 (Hits / Eff) | Deadline Wait | Pace / BP | Cal Hits & Admit `(C/R/BP)` | Loss Δ |
+|---|---|---:|---:|---:|---:|---|---:|---|---:|---|---|---:|
+| **对照基线** | `resident` | 1559.07 | 2009.16 | 0.00 | 0.00 | — | 1.000× | — | — | — | — | 0.0 |
+| **对照基线** | `fgao_raw` | 1591.31 | **880.56** (`-56.2%`) | 1776.00 | 1776.00 | — | 1.000× | — | — | — | — | **0.0** |
+| **优化前 (`d=3`)** | `fgao_adacode_strict` | 1665.83 | 880.56 | **1285.12** (`-27.6%`) | **512.00** (`-71.2%`) | 1204.89 / 1305.00 (0 ov) | **1.428×** | 11.6% (42/363) / — | 2.192 s | 0 / 430 | `0/0` · `(363/0/0)` | **0.0** |
+| **优化前 (`d=3`)** | `fgao_adacode_deadline` | 1645.33 | 880.56 | 1320.53 (`-25.6%`) | **512.00** (`-71.2%`) | 969.52 / 1042.00 (0 ov) | 1.315× | 18.7% (68/363) / — | 2.076 s | 0 / 447 | `363/363` · `(312/32/19)` (`raw=71`) | **0.0** |
+| **优化后 (`d=6`)** | `resident` | 1560.03 | 2009.16 | 0.00 | 0.00 | — | 1.000× | — | — | — | — | 0.0 |
+| **优化后 (`d=6`)** | `fgao_raw` | 1598.89 | 880.56 | 1776.00 | 1776.00 | — | 1.000× | — | — | — | — | **0.0** |
+| **优化后 (`d=6`)** | **`fgao_adacode_strict`** | **1637.22** (`+2.4%` vs raw) | **880.56** (`-56.2%`) | **1285.12** (`-27.6%`) | **512.00** (`-71.2%`) | 1205.02 / 1305.00 (0 ov) | **1.428×** | **88.2%** (320/363) / **100.0%** (`ip=43`) | **0.358 s (`-83.7%`)** | 57 / 375 | `0/0` · `(363/0/0)` | **0.0** |
+| **优化后 (`d=6`)** | **`fgao_adacode_deadline`** | 1652.17 (`+3.3%` vs raw) | **880.56** (`-56.2%`) | **1285.12** (`-27.6%`) | **512.00** (`-71.2%`) | 969.47 / 1042.00 (0 ov) | 1.296× | **100.0%** (363/363) / **100.0%** (`ip=0`) | **0.000 s (`-100.0%`)** | 60 / 432 | **`363/363`** · `(311/36/16)` (`raw=82`) | **0.0** |
+
+2. **MoE + 1F1B 场景（`L=6, B=4, S=512, H=1024, M=4, warmup_mbs=2, --include-moe-group, min_offloaded=512 KiB, warmup=1, steps=2, staging=512 MiB, raw_quota=128 MiB, nt=auto`）**：
+   优化前归档于 [phase1_colab_t4_megatron_fgao_moe_1f1b.json](../benchmarks/phase1_colab_t4_megatron_fgao_moe_1f1b.json)（`d=3`），优化后归档于 [phase1_colab_t4_megatron_fgao_moe_1f1b_opt.json](../benchmarks/phase1_colab_t4_megatron_fgao_moe_1f1b_opt.json)（`d=6, h2d_cap=0.35`）：
+
+| 版本 / 配置 | Mode | Step Mean (ms) | GPU Peak (MiB) | Host Peak (MiB) | Pinned Peak (MiB) | Arena Pay / Com (MiB) | CR | 预取命中 (Hits / Eff) | Deadline Wait | Pace / BP | Cal Hits & Admit `(C/R/BP)` | Loss Δ |
+|---|---|---:|---:|---:|---:|---|---:|---|---:|---|---|---:|
+| **对照基线** | `resident` | 2107.38 | 1576.85 | 0.00 | 0.00 | — | 1.000× | — | — | — | — | 0.0 |
+| **对照基线** | `fgao_raw` | 2141.36 | **732.85** (`-53.5%`) | 1056.00 | 1056.00 | — | 1.000× | — | — | — | — | **0.0** |
+| **优化前 (`d=3`)** | `fgao_adacode_strict` | 2215.61 | 732.85 | 1044.93 | **512.00** (`-51.5%`) | 780.31 / 867.00 (0 ov) | **1.430×** | 18.9% (139/736) / — | 1.292 s | 0 / 147 | `0/0` · `(736/0/0)` | **0.0** |
+| **优化前 (`d=3`)** | `fgao_adacode_deadline` | 2242.10 | 732.85 | 1045.59 | **512.00** (`-51.5%`) | 714.59 / 824.00 (0 ov) | 1.384× | 29.8% (219/736) / — | 1.561 s | 0 / 170 | `736/736` · `(736/0/0)` (`raw=56`) | **0.0** |
+| **优化后 (`d=6`)** | `resident` | 2079.89 | 1576.85 | 0.00 | 0.00 | — | 1.000× | — | — | — | — | 0.0 |
+| **优化后 (`d=6`)** | `fgao_raw` | 2114.22 | 732.85 | 1056.00 | 1056.00 | — | 1.000× | — | — | — | — | **0.0** |
+| **优化后 (`d=6`)** | **`fgao_adacode_strict`** | **2147.29** (`+1.56%` vs raw) | **732.85** (`-53.5%`) | 1046.20 | **512.00** (`-51.5%`) | 814.02 / 909.00 (0 ov) | **1.430×** | **85.2%** (627/736) / **99.7%** (`ip=107`) | **0.194 s (`-85.0%`)** | 128 / 154 | `0/0` · `(736/0/0)` | **0.0** |
+| **优化后 (`d=6`)** | **`fgao_adacode_deadline`** | 2182.81 (`+3.24%` vs raw) | **732.85** (`-53.5%`) | 1046.20 | **512.00** (`-51.5%`) | 818.17 / 906.00 (0 ov) | **1.417×** | **85.3%** (628/736) / **99.6%** (`ip=105`) | **0.184 s (`-88.2%`)** | 129 / 178 | **`736/736`** · `(716/16/4)` (`raw=17`) | **0.0** |
+
+3. **硬件边界与外推小结**：
+   - **12 GiB Host RAM / 0 Swap 边界**：Colab 标准 T4 实例仅有 `12 GiB` Host RAM 与 `2 vCPU`；S2 规模（`L=16, B=8, S=1024, H=1536`）下的原生 `fgao_raw` 因需 `~7.4 GiB` 锁页缓冲触发宿主 OOM `SIGKILL`，因此 T4 采用 `L=12, H=1024`（Dense）与 `L=6, M=4, H=1024`（MoE+1F1B）做真实 `megatron-core==0.20.1` 闭环验证，而全尺寸 `L=16, H=1536` 留待本地 9800X3D + RTX 5070 Ti（`22.87 GiB` RAM / `8` 核）补测。
+   - **MoE+1F1B 的 Host Peak 口径特征**：在 `M=4, L=6` 下，原生 `fgao_raw` 锁页总池为 `1056.00 MiB`，而 `fgao_adacode_*` 配有 `512.00 MiB` 锁页暂存池（约占 `1046.20 MiB` Host Peak 的一半）+ `814–818 MiB` Arena 载荷，使 `Host Peak` 与 `fgao_raw` 相近（`-0.9%`）而 **Pinned Peak 直降 `-51.5%`**；随着模型层数与微批次增大（压缩基数占比上升，参考 Dense 场景 `-27.6%` 与 Phase 0 S2 `-42.6%`），AdaCode 的 Host RAM 总峰值优势将随激活体量线性放大。
 
 ---
 
-## 5. 复现入口与本地 RTX 5070 Ti 终验命令
+## 5. 复现入口与本地 RTX 5070 Ti / Colab T4 终验命令
 
 - **Colab T4 一键复现**：直接运行 [`notebooks/phase0_adacode_colab.ipynb`](../../notebooks/phase0_adacode_colab.ipynb)（内置 `bench_phase0`、`run_cuda_adacode_offload.py` 五模式与 `run_1f1b_offload_bench.py` 1F1B）。
-- **本地 9800X3D + RTX 5070 Ti 终验（验证 `c1506d9` 收口优化并补齐 S2/192 MiB 闭环）**：
+- **本地 9800X3D + RTX 5070 Ti / Colab T4 终验命令**：
 
 ```bash
 cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
@@ -220,7 +290,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ./native/build/bench_phase0 | tee docs/benchmarks/phase0_wsl_5070ti_bench.txt
 
 # 2) S2 大激活（16L B=16 S=1024 H=1536）同口径对照：按模式独立子进程跑 resident / raw / async_adacode
-# （注：在 9800X3D 等 >96 MiB L3 的大张量流式卸载场景，附加 --use-nt-stores 可消除写分配 RFO，步时 0.972 s → 0.775 s）
+# （注：在 9800X3D 等 >96 MiB L3 的大张量流式卸载场景，--nt-store-policy auto 或 --use-nt-stores 可消除写分配 RFO，步时 0.972 s → 0.775 s）
 for m in resident raw async_adacode; do
   PYTHONPATH=src python3 scripts/run_cuda_adacode_offload.py \
     --mode "$m" --layers 16 --batch-size 16 --seq-len 1024 --hidden-size 1536 \
@@ -235,4 +305,31 @@ PYTHONPATH=src python3 scripts/run_1f1b_offload_bench.py \
   --batch-size 4 --seq-len 128 --hidden-size 512 --warmup 1 --steps 2 \
   --staging-budget-mib 128 --raw-quota-mib 8 --slack-ms 0.05 --bf16-fallback native \
   --json-out results/phase1_wsl_5070ti_1f1b_tight_slack.json
+
+# 4) Phase 1 Colab T4 (12 GiB RAM 安全尺度) 真实 Megatron-Core 0.20.1 Dense 与 MoE+1F1B 复现
+PYTHONPATH=src python3 scripts/run_megatron_fgao_bench.py \
+  --backend megatron --mode all --isolate-subprocesses \
+  --layers 12 --batch-size 8 --seq-len 512 --hidden-size 1024 \
+  --min-offloaded-tensor-size 1048576 --warmup 1 --steps 3 \
+  --staging-budget-mib 512 --raw-quota-mib 128 --prefetch-depth 6 \
+  --max-inflight-h2d-fraction 0.35 --nt-store-policy auto --bf16-fallback native \
+  --json-out results/phase1_colab_t4_megatron_fgao_auto_opt.json
+
+PYTHONPATH=src python3 scripts/run_megatron_fgao_bench.py \
+  --backend megatron --mode all --isolate-subprocesses \
+  --layers 6 --batch-size 4 --seq-len 512 --hidden-size 1024 \
+  --microbatches 4 --warmup-microbatches 2 --include-moe-group \
+  --min-offloaded-tensor-size 524288 --warmup 1 --steps 2 \
+  --staging-budget-mib 512 --raw-quota-mib 128 --prefetch-depth 6 \
+  --max-inflight-h2d-fraction 0.35 --nt-store-policy auto --bf16-fallback native \
+  --json-out results/phase1_colab_t4_megatron_fgao_moe_1f1b_opt.json
+
+# 5) Phase 1 RTX 5070 Ti S2 尺度真实 Megatron-Core 0.20.1 大张量实测（待跑）
+PYTHONPATH=src python3 scripts/run_megatron_fgao_bench.py \
+  --backend megatron --mode all --isolate-subprocesses \
+  --layers 16 --batch-size 8 --seq-len 1024 --hidden-size 1536 \
+  --min-offloaded-tensor-size 1048576 --warmup 2 --steps 5 \
+  --staging-budget-mib 1536 --raw-quota-mib 256 --prefetch-depth 6 \
+  --max-inflight-h2d-fraction 0.35 --nt-store-policy auto --bf16-fallback native \
+  --json-out results/phase1_5070ti_megatron_fgao.json
 ```

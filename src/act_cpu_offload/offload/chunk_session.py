@@ -44,9 +44,17 @@ class CompressedHostStore:
         staging_budget_bytes: int = 0,
         raw_quota_bytes: int = 0,
         pin_memory: bool = True,
-        use_nt_stores: bool = False,
+        nt_store_policy: str | None = None,
+        use_nt_stores: bool | None = None,
+        nt_store_llc_bytes: int = 0,
         enable_codec: bool = True,
     ) -> None:
+        from ..codecs.native_runtime import normalize_nt_store_policy
+
+        policy = normalize_nt_store_policy(nt_store_policy, use_nt_stores)
+        self.nt_store_policy = policy
+        self.use_nt_stores = policy == "on"
+        self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self.staging_pool = PinnedStagingPool(
             backend,
             pin_memory=pin_memory,
@@ -63,7 +71,8 @@ class CompressedHostStore:
                 arena_chunk_bytes=arena_chunk_bytes,
                 selector=selector,
                 block_shift=block_shift,
-                use_nt_stores=use_nt_stores,
+                nt_store_policy=policy,
+                nt_store_llc_bytes=self.nt_store_llc_bytes,
             )
 
     def wait_idle(self) -> None:
@@ -109,6 +118,7 @@ class WarmupCalibrationTable:
         self.deadline_safety_factor = float(deadline_safety_factor)
         self._lock = threading.Lock()
         self._entries: dict[tuple[int, int, int, int, str], WarmupSiteStats] = {}
+        self._group_lifetimes: dict[tuple[int, int, int, int, str], list[float]] = {}
         self.finalized = False
         self.hits = 0
         self.misses = 0
@@ -155,8 +165,41 @@ class WarmupCalibrationTable:
             return st
         return None
 
+    def record_group_lifetime(
+        self,
+        group_key: tuple[int, int, int, int, str],
+        lifetime_s: float,
+    ) -> None:
+        norm = normalize_group_key(group_key)
+        fb = self._site_fallback_key(norm)
+        val = max(0.0, float(lifetime_s))
+        with self._lock:
+            for k in (norm, fb):
+                acc = self._group_lifetimes.get(k)
+                if acc is None:
+                    self._group_lifetimes[k] = [val, 1.0]
+                else:
+                    acc[0] += val
+                    acc[1] += 1.0
+
+    def lifetime_for(self, group_key: tuple[int, int, int, int, str]) -> float | None:
+        norm = normalize_group_key(group_key)
+        with self._lock:
+            acc = self._group_lifetimes.get(norm)
+            if acc is not None and acc[1] > 0.0:
+                return acc[0] / acc[1]
+            acc = self._group_lifetimes.get(self._site_fallback_key(norm))
+            if acc is not None and acc[1] > 0.0:
+                return acc[0] / acc[1]
+            return None
+
     def _compute_policy_locked(
-        self, st: WarmupSiteStats, *, raw_bytes: int, slack_s: float | None
+        self,
+        st: WarmupSiteStats,
+        *,
+        raw_bytes: int,
+        slack_s: float | None,
+        lifetime_s: float | None = None,
     ) -> str:
         ratio = (
             st.total_raw_bytes / st.total_stored_bytes
@@ -170,6 +213,13 @@ class WarmupCalibrationTable:
             predicted_restore_s = mean_restore_per_byte * raw_bytes
             if predicted_restore_s > max(0.0, float(slack_s)) * self.deadline_safety_factor:
                 return "raw_pinned"
+        elif lifetime_s is not None and st.total_raw_bytes > 0:
+            mean_roundtrip_per_byte = (
+                st.total_encode_s + st.total_decode_s + st.total_h2d_s
+            ) / st.total_raw_bytes
+            predicted_roundtrip_s = mean_roundtrip_per_byte * raw_bytes
+            if predicted_roundtrip_s > max(0.0, float(lifetime_s)) * self.deadline_safety_factor:
+                return "raw_pinned"
         return "compress"
 
     def policy_for(
@@ -178,6 +228,7 @@ class WarmupCalibrationTable:
         *,
         raw_bytes: int,
         slack_s: float | None = None,
+        lifetime_s: float | None = None,
     ) -> str:
         with self._lock:
             st = self._lookup_locked(key)
@@ -185,7 +236,12 @@ class WarmupCalibrationTable:
                 self.misses += 1
                 return "compress"
             self.hits += 1
-            return self._compute_policy_locked(st, raw_bytes=raw_bytes, slack_s=slack_s)
+            return self._compute_policy_locked(
+                st,
+                raw_bytes=raw_bytes,
+                slack_s=slack_s,
+                lifetime_s=lifetime_s,
+            )
 
     def reset_lookup_stats(self) -> None:
         with self._lock:
@@ -229,6 +285,7 @@ class DeadlineAdmitController:
         slack_s: float | None,
         calibration: WarmupCalibrationTable,
         staging_pool: PinnedStagingPool,
+        lifetime_s: float | None = None,
     ) -> str:
         if mode == "resident":
             return "resident"
@@ -241,7 +298,12 @@ class DeadlineAdmitController:
                 self.compress_count += 1
             return "compress"
 
-        desired = calibration.policy_for(key, raw_bytes=raw_bytes, slack_s=slack_s)
+        desired = calibration.policy_for(
+            key,
+            raw_bytes=raw_bytes,
+            slack_s=slack_s,
+            lifetime_s=lifetime_s,
+        )
         if desired == "raw_pinned":
             if staging_pool.can_acquire_raw_quota(raw_bytes):
                 with self._lock:
@@ -330,11 +392,15 @@ class ChunkCodecSession:
         deadline_safety_factor: float = 0.80,
         dedup_storage: bool = True,
         enable_event_timing: bool = False,
-        use_nt_stores: bool = False,
+        nt_store_policy: str | None = None,
+        use_nt_stores: bool | None = None,
+        nt_store_llc_bytes: int = 0,
         _backend: Any = None,
     ) -> None:
         if mode not in CHUNK_MODES:
             raise ValueError(f"mode must be one of {CHUNK_MODES}")
+        from ..codecs.native_runtime import normalize_nt_store_policy
+
         self.mode = mode
         self.selector = selector
         self.block_shift = int(block_shift)
@@ -345,7 +411,9 @@ class ChunkCodecSession:
         self.raw_quota_bytes = max(0, int(raw_quota_bytes))
         self.dedup_storage = bool(dedup_storage)
         self.enable_event_timing = bool(enable_event_timing)
-        self.use_nt_stores = bool(use_nt_stores)
+        self.nt_store_policy = normalize_nt_store_policy(nt_store_policy, use_nt_stores)
+        self.use_nt_stores = self.nt_store_policy == "on"
+        self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self._backend = _backend
 
         self.calibration = WarmupCalibrationTable(
@@ -459,7 +527,8 @@ class ChunkCodecSession:
             staging_budget_bytes=self.staging_budget_bytes if enable_codec else 0,
             raw_quota_bytes=self.raw_quota_bytes if enable_codec else 0,
             pin_memory=self.pin_memory,
-            use_nt_stores=self.use_nt_stores,
+            nt_store_policy=self.nt_store_policy,
+            nt_store_llc_bytes=self.nt_store_llc_bytes,
             enable_codec=enable_codec,
         )
         self._shutting_down = False
@@ -1340,6 +1409,10 @@ class ChunkCodecSession:
                 "calibration_finalized": self.calibration.finalized,
                 "calibration_hits": self.calibration.hits,
                 "calibration_misses": self.calibration.misses,
+                "nt_store_policy": self.nt_store_policy,
+                "nt_store_encode_jobs": int(native.get("nt_store_encode_jobs", 0)),
+                "nt_store_decode_jobs": int(native.get("nt_store_decode_jobs", 0)),
+                "effective_llc_bytes": int(native.get("effective_llc_bytes", 0)),
             }
 
     def close(self) -> None:

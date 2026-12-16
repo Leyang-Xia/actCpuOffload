@@ -61,6 +61,11 @@ class SharedArenaPool {
     // Free a slot and coalesce adjacent free spans.
     bool free(uint64_t slot_id);
 
+    // Lock-free estimate of currently live span bytes across all chunks.
+    size_t current_live_span_bytes() const {
+        return current_live_span_atomic_.load(std::memory_order_relaxed);
+    }
+
     // Record a prediction overflow event for telemetry.
     void record_overflow(size_t extra_bytes);
 
@@ -104,6 +109,7 @@ class SharedArenaPool {
     size_t current_committed_bytes_ = 0;
     size_t peak_committed_bytes_ = 0;
     size_t current_live_span_bytes_ = 0;
+    std::atomic<size_t> current_live_span_atomic_{0};
     size_t peak_live_span_bytes_ = 0;
     size_t current_payload_bytes_ = 0;
     size_t peak_payload_bytes_ = 0;
@@ -184,6 +190,23 @@ class NativeAdjusterTable {
     std::unordered_map<uint64_t, Entry> entries_;
 };
 
+enum class NtStorePolicy : int {
+    Off = 0,
+    On = 1,
+    Auto = 2,
+};
+
+// Detect host Last-Level Cache (LLC) capacity in bytes (fallback 64 MiB).
+size_t detect_host_llc_bytes();
+
+// Decide whether to emit non-temporal streaming stores for a transfer.
+bool resolve_nt_store_decision(
+    NtStorePolicy policy,
+    size_t tensor_raw_bytes,
+    size_t live_working_set_bytes,
+    size_t llc_bytes,
+    size_t effective_workers);
+
 struct HostStoreConfig {
     size_t num_workers = 0;  // 0 -> auto (clamped <= 8)
     size_t arena_chunk_bytes = 16u * 1024u * 1024u;
@@ -194,7 +217,8 @@ struct HostStoreConfig {
     size_t sample_stride = 32;
     size_t slice_bytes = 2u * 1024u * 1024u;  // 2 MiB slice granularity
     bool fallback_on_expansion = true;
-    bool use_nt_stores = false;
+    NtStorePolicy nt_store_policy = NtStorePolicy::Auto;
+    size_t nt_store_llc_bytes = 0;  // 0 = auto-detect host LLC (fallback 64 MiB)
     bool allow_raw_in_arena = true;
 };
 
@@ -244,6 +268,10 @@ struct StoreRuntimeStats {
     double total_decode_time_s = 0.0;
     double total_encode_queue_wait_s = 0.0;
     double total_decode_queue_wait_s = 0.0;
+    uint64_t nt_store_encode_jobs = 0;
+    uint64_t nt_store_decode_jobs = 0;
+    size_t effective_llc_bytes = 0;
+    NtStorePolicy nt_store_policy = NtStorePolicy::Auto;
 };
 
 // Unified block-range preemptive C++ host store combining SharedArenaPool,
@@ -286,6 +314,8 @@ class CompressedHostStore {
     bool get_slot(uint64_t slot_id, const uint8_t** out_ptr, size_t* out_bytes) const {
         return arena_.get(slot_id, out_ptr, out_bytes);
     }
+    bool should_use_nt_stores(size_t tensor_raw_bytes) const;
+    size_t effective_llc_bytes() const { return effective_llc_bytes_; }
     StoreRuntimeStats stats() const;
     size_t num_workers() const { return threads_.size(); }
 
@@ -319,6 +349,7 @@ class CompressedHostStore {
         // Encode shared state
         Prior active_prior;
         bool direct_raw = false;
+        bool use_nt = false;
         size_t fixed_size = 0;
         size_t pred_bytes = 0;
         size_t max_allowed_exc = 0;
@@ -357,6 +388,7 @@ class CompressedHostStore {
     void mark_job_done(const std::shared_ptr<Job>& job);
 
     const HostStoreConfig config_;
+    size_t effective_llc_bytes_ = 0;
     SharedArenaPool arena_;
     ExcRatioQuantilePredictor predictor_;
     NativeAdjusterTable adjuster_;
@@ -391,7 +423,8 @@ struct ActrStoreConfig {
     size_t sample_stride;
     size_t slice_bytes;
     int fallback_on_expansion;
-    int use_nt_stores;
+    int nt_store_policy;  // 0=Off, 1=On, 2=Auto
+    size_t nt_store_llc_bytes;
     int allow_raw_in_arena;
 };
 
@@ -436,6 +469,10 @@ struct ActrStoreStats {
     double total_decode_time_s;
     double total_encode_queue_wait_s;
     double total_decode_queue_wait_s;
+    uint64_t nt_store_encode_jobs;
+    uint64_t nt_store_decode_jobs;
+    size_t effective_llc_bytes;
+    int nt_store_policy;
 };
 
 typedef struct ActrStoreHandle ActrStoreHandle;

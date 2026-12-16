@@ -64,7 +64,8 @@ int main() {
 
     std::cout << "=== Phase 0 Kernel & HostStore Microbenchmark (SIMD="
               << act_codec::simd_backend_name() << ", hw_threads="
-              << act_codec::max_hardware_threads() << ") ===\n";
+              << act_codec::max_hardware_threads() << ", llc_mib="
+              << (detect_host_llc_bytes() / (1024u * 1024u)) << ") ===\n";
     std::cout << std::left << std::setw(10) << "Size_MiB"
               << std::setw(10) << "Threads"
               << std::setw(14) << "CAPI_2Pass"
@@ -128,7 +129,6 @@ int main() {
             HostStoreConfig scfg;
             scfg.num_workers = thr;
             scfg.arena_chunk_bytes = 16u * 1024u * 1024u;
-            scfg.use_nt_stores = false;
             CompressedHostStore store(scfg);
             // Warmup cold prior
             auto warm = store.encode_sync(1, src.data(), n);

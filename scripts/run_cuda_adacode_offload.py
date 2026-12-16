@@ -253,10 +253,18 @@ def _sync_reset(torch: Any, device: Any, offloader: Any) -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
 
+def _resolve_nt_store_policy(args: Any) -> str:
+    if bool(getattr(args, "no_nt_stores", False)):
+        return "off"
+    if bool(getattr(args, "use_nt_stores", False)):
+        return "on"
+    from act_cpu_offload.codecs.native_runtime import normalize_nt_store_policy
+
+    return normalize_nt_store_policy(getattr(args, "nt_store_policy", "auto"))
+
+
 def _resolve_use_nt_stores(args: Any) -> bool:
-    return bool(getattr(args, "use_nt_stores", False)) and not bool(
-        getattr(args, "no_nt_stores", False)
-    )
+    return _resolve_nt_store_policy(args) == "on"
 
 
 def run_case(
@@ -297,7 +305,9 @@ def run_case(
     dedup_storage = not bool(getattr(args, "no_dedup", False))
     staging_budget_bytes = int(max(0.0, float(getattr(args, "staging_budget_mib", 0.0))) * 1024 * 1024)
     enable_event_timing = bool(getattr(args, "event_timing", False))
-    use_nt_stores = _resolve_use_nt_stores(args)
+    nt_store_policy = _resolve_nt_store_policy(args)
+    use_nt_stores = nt_store_policy == "on"
+    nt_store_llc_bytes = int(max(0.0, float(getattr(args, "nt_store_llc_mib", 0.0))) * 1024 * 1024)
 
     if is_async:
         hook_ctx: Any = AsyncCudaAdaCodeOffload(
@@ -313,7 +323,8 @@ def run_case(
             dedup_storage=dedup_storage,
             staging_budget_bytes=staging_budget_bytes,
             enable_event_timing=enable_event_timing,
-            use_nt_stores=use_nt_stores,
+            nt_store_policy=nt_store_policy,
+            nt_store_llc_bytes=nt_store_llc_bytes,
         )
     else:
         hook_ctx = CudaAdaCodeOffload(
@@ -323,7 +334,8 @@ def run_case(
             min_elements=args.min_elements,
             pin_memory=not args.no_pin_memory,
             staging_budget_bytes=staging_budget_bytes,
-            use_nt_stores=use_nt_stores,
+            nt_store_policy=nt_store_policy,
+            nt_store_llc_bytes=nt_store_llc_bytes,
             codec_threads=codec_threads,
         )
 
@@ -372,6 +384,8 @@ def run_case(
             ),
             "staging_budget_bytes": (staging_budget_bytes if mode == "async_adacode" else 0),
             "enable_event_timing": enable_event_timing if is_async else False,
+            "nt_store_policy": nt_store_policy,
+            "nt_store_llc_mib": float(getattr(args, "nt_store_llc_mib", 0.0)),
             "use_nt_stores": use_nt_stores,
             "bf16_compute_mode": bf16_compute_mode,
         },
@@ -601,6 +615,18 @@ def main() -> int:
     parser.add_argument("--no-dedup", action="store_true")
     parser.add_argument("--staging-budget-mib", type=float, default=0.0)
     parser.add_argument("--event-timing", action="store_true")
+    parser.add_argument(
+        "--nt-store-policy",
+        choices=("auto", "off", "on"),
+        default="auto",
+        help="Adaptive NT-store policy ('auto' switches on when working set exceeds LLC and workers > 2).",
+    )
+    parser.add_argument(
+        "--nt-store-llc-mib",
+        type=float,
+        default=0.0,
+        help="Override detected host LLC size (MiB) for nt-store-policy=auto (0 = auto-detect).",
+    )
     parser.add_argument("--use-nt-stores", action="store_true")
     parser.add_argument("--no-nt-stores", action="store_true")
     parser.add_argument("--bf16-fallback", choices=("auto", "native", "emulated"), default="auto")

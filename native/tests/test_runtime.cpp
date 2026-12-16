@@ -96,10 +96,29 @@ int main() {
     // 1c. Defaults and cold sampled predictor seeding keep first-step committed arena tight.
     {
         HostStoreConfig dcfg;
-        REQUIRE(!dcfg.use_nt_stores);
+        REQUIRE(dcfg.nt_store_policy == NtStorePolicy::Auto);
+        REQUIRE(dcfg.nt_store_llc_bytes == 0);
         REQUIRE(dcfg.arena_chunk_bytes == 16u * 1024u * 1024u);
 
+        const size_t detected_llc = detect_host_llc_bytes();
+        REQUIRE(detected_llc >= (size_t{1} << 20));
+        REQUIRE(detected_llc <= (size_t{4} << 30));
+
+        constexpr size_t kMib = size_t{1} << 20;
+        // Policy Off / On override everything.
+        REQUIRE(!resolve_nt_store_decision(NtStorePolicy::Off, 192 * kMib, 256 * kMib, 64 * kMib, 8));
+        REQUIRE(resolve_nt_store_decision(NtStorePolicy::On, 1 * kMib, 1 * kMib, 64 * kMib, 1));
+        // Auto stays off for <= 2 workers or tensors < 4 MiB or working set <= LLC.
+        REQUIRE(!resolve_nt_store_decision(NtStorePolicy::Auto, 192 * kMib, 192 * kMib, 64 * kMib, 2));
+        REQUIRE(!resolve_nt_store_decision(NtStorePolicy::Auto, 192 * kMib, 192 * kMib, 64 * kMib, 1));
+        REQUIRE(!resolve_nt_store_decision(NtStorePolicy::Auto, 2 * kMib, 128 * kMib, 64 * kMib, 8));
+        REQUIRE(!resolve_nt_store_decision(NtStorePolicy::Auto, 48 * kMib, 64 * kMib, 64 * kMib, 8));
+        // Auto turns on when workers > 2, tensor >= 4 MiB, and either tensor or working set > LLC.
+        REQUIRE(resolve_nt_store_decision(NtStorePolicy::Auto, 192 * kMib, 192 * kMib, 96 * kMib, 8));
+        REQUIRE(resolve_nt_store_decision(NtStorePolicy::Auto, 8 * kMib, 100 * kMib, 96 * kMib, 8));
+
         CompressedHostStore store(dcfg);
+        REQUIRE(store.effective_llc_bytes() == detected_llc);
         auto t = make_bf16(4u * 1024u * 1024u, 125, 31415);  // 8 MiB raw, ~2% exc
         auto er = store.encode_sync(777, t.data(), t.size());
         REQUIRE(er.status == JobStatus::Completed);
@@ -108,10 +127,46 @@ int main() {
         REQUIRE(st.arena.overflow_count == 0);
         REQUIRE(st.arena.peak_live_span_bytes < (er.raw_bytes * 75) / 100);
         REQUIRE(st.arena.peak_live_span_bytes <= er.stored_bytes + (er.raw_bytes / 20));
+        REQUIRE(st.effective_llc_bytes == detected_llc);
+        REQUIRE(st.nt_store_policy == NtStorePolicy::Auto);
         std::vector<uint16_t> out(t.size(), 0);
         auto dr = store.decode_sync(er.slot_id, out.data(), out.size(), true);
         REQUIRE(dr.status == JobStatus::Completed);
         REQUIRE(out == t);
+    }
+
+    // 1d. Live CompressedHostStore dynamic working-set NT-store switching under Auto policy.
+    {
+        HostStoreConfig acfg;
+        acfg.num_workers = 4;
+        acfg.arena_chunk_bytes = 8u * 1024u * 1024u;
+        acfg.nt_store_policy = NtStorePolicy::Auto;
+        acfg.nt_store_llc_bytes = 6u * 1024u * 1024u;  // 6 MiB LLC threshold
+        CompressedHostStore astore(acfg);
+        REQUIRE(astore.effective_llc_bytes() == 6u * 1024u * 1024u);
+
+        // 4 MiB tensor with empty arena: working_set 4 MiB <= 6 MiB -> NT off.
+        auto t4 = make_bf16(2u * 1024u * 1024u, 125, 404);
+        auto er1 = astore.encode_sync(11, t4.data(), t4.size());
+        REQUIRE(er1.status == JobStatus::Completed);
+        REQUIRE(astore.stats().nt_store_encode_jobs == 0);
+
+        // 8 MiB tensor -> exceeds 6 MiB LLC -> NT on when hw_threads > 2.
+        auto t8 = make_bf16(4u * 1024u * 1024u, 125, 808);
+        auto er2 = astore.encode_sync(12, t8.data(), t8.size());
+        REQUIRE(er2.status == JobStatus::Completed);
+        std::vector<uint16_t> out8(t8.size(), 0);
+        auto dr2 = astore.decode_sync(er2.slot_id, out8.data(), out8.size(), true);
+        REQUIRE(dr2.status == JobStatus::Completed);
+        REQUIRE(out8 == t8);
+        if (act_codec::max_hardware_threads() > 2) {
+            REQUIRE(astore.stats().nt_store_encode_jobs == 1);
+            REQUIRE(astore.stats().nt_store_decode_jobs == 1);
+        } else {
+            REQUIRE(astore.stats().nt_store_encode_jobs == 0);
+            REQUIRE(astore.stats().nt_store_decode_jobs == 0);
+        }
+        REQUIRE(astore.free_slot(er1.slot_id));
     }
 
     // 2. ExcRatioQuantilePredictor: shape-invariant across MoE token swings.
@@ -136,7 +191,7 @@ int main() {
         cfg.num_workers = 4;
         cfg.arena_chunk_bytes = 8u * 1024u * 1024u;
         cfg.slice_bytes = 512u * 1024u;  // force multiple slices on >= 1 MiB tensors
-        cfg.use_nt_stores = true;
+        cfg.nt_store_policy = NtStorePolicy::On;
         CompressedHostStore store(cfg);
 
         // Sync roundtrip
@@ -244,7 +299,8 @@ int main() {
         cfg.sample_stride = 32;
         cfg.slice_bytes = 1024u * 1024u;
         cfg.fallback_on_expansion = 1;
-        cfg.use_nt_stores = 1;
+        cfg.nt_store_policy = 1;
+        cfg.nt_store_llc_bytes = 64u * 1024u * 1024u;
         cfg.allow_raw_in_arena = 1;
 
         ActrStoreHandle* h = actr_store_create(&cfg);
@@ -262,6 +318,10 @@ int main() {
         REQUIRE(st.arena_current_live_span_bytes == 0);
         REQUIRE(st.encode_jobs == 1);
         REQUIRE(st.decode_jobs == 1);
+        REQUIRE(st.nt_store_encode_jobs == 1);
+        REQUIRE(st.nt_store_decode_jobs == 1);
+        REQUIRE(st.effective_llc_bytes == 64u * 1024u * 1024u);
+        REQUIRE(st.nt_store_policy == 1);
         actr_store_destroy(h);
     }
 

@@ -2,12 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
+#include <string>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <unistd.h>
+#endif
 
 namespace act_codec {
 namespace runtime {
@@ -29,6 +38,91 @@ Selector parse_selector_int(int s) {
 
 }  // namespace
 
+size_t detect_host_llc_bytes() {
+    uint64_t best = 0;
+#if defined(__APPLE__)
+    const char* keys[] = {"hw.l3cachesize", "hw.perflevel0.l2cachesize", "hw.l2cachesize"};
+    for (const char* key : keys) {
+        size_t len = 0;
+        if (sysctlbyname(key, nullptr, &len, nullptr, 0) != 0) continue;
+        uint64_t val = 0;
+        if (len == sizeof(uint64_t)) {
+            if (sysctlbyname(key, &val, &len, nullptr, 0) == 0 && len == sizeof(uint64_t) && val > best) {
+                best = val;
+            }
+        } else if (len == sizeof(uint32_t)) {
+            uint32_t v32 = 0;
+            if (sysctlbyname(key, &v32, &len, nullptr, 0) == 0 && len == sizeof(uint32_t) && v32 > best) {
+                best = static_cast<uint64_t>(v32);
+            }
+        }
+    }
+#elif defined(__linux__)
+    int highest_level = -1;
+    for (int idx = 0; idx < 8; ++idx) {
+        const std::string base = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(idx);
+        std::ifstream lf(base + "/level");
+        std::ifstream sf(base + "/size");
+        int level = 0;
+        std::string size_str;
+        if (!(lf >> level) || !(sf >> size_str) || size_str.empty()) {
+            continue;
+        }
+        uint64_t mult = 1;
+        const char tail = static_cast<char>(std::toupper(static_cast<unsigned char>(size_str.back())));
+        if (tail == 'K') {
+            mult = 1024ULL;
+            size_str.pop_back();
+        } else if (tail == 'M') {
+            mult = 1024ULL * 1024ULL;
+            size_str.pop_back();
+        } else if (tail == 'G') {
+            mult = 1024ULL * 1024ULL * 1024ULL;
+            size_str.pop_back();
+        }
+        if (size_str.empty()) continue;
+        char* endp = nullptr;
+        const unsigned long long raw_num = std::strtoull(size_str.c_str(), &endp, 10);
+        if (endp == size_str.c_str() || *endp != '\0') continue;
+        const uint64_t bytes = raw_num * mult;
+        if (level > highest_level) {
+            highest_level = level;
+            best = bytes;
+        } else if (level == highest_level && bytes > best) {
+            best = bytes;
+        }
+    }
+#ifdef _SC_LEVEL3_CACHE_SIZE
+    if (best == 0) {
+        const long sc = sysconf(_SC_LEVEL3_CACHE_SIZE);
+        if (sc > 0) {
+            best = static_cast<uint64_t>(sc);
+        }
+    }
+#endif
+#endif
+    constexpr uint64_t kMinLlc = uint64_t{1} << 20;
+    constexpr uint64_t kDefaultLlc = uint64_t{64} << 20;
+    constexpr uint64_t kMaxLlc = uint64_t{4} << 30;
+    if (best < kMinLlc) {
+        return static_cast<size_t>(kDefaultLlc);
+    }
+    return static_cast<size_t>(std::min<uint64_t>(best, kMaxLlc));
+}
+
+bool resolve_nt_store_decision(
+    NtStorePolicy policy,
+    size_t tensor_raw_bytes,
+    size_t live_working_set_bytes,
+    size_t llc_bytes,
+    size_t effective_workers) {
+    if (policy == NtStorePolicy::Off) return false;
+    if (policy == NtStorePolicy::On) return true;
+    return (effective_workers > 2) &&
+           (tensor_raw_bytes >= (size_t{4} << 20)) &&
+           (tensor_raw_bytes > llc_bytes || live_working_set_bytes > llc_bytes);
+}
+
 // ============================================================================
 // SharedArenaPool
 // ============================================================================
@@ -49,6 +143,8 @@ SharedArenaPool::~SharedArenaPool() {
     free_by_off_.clear();
     free_by_size_.clear();
     slots_.clear();
+    current_live_span_bytes_ = 0;
+    current_live_span_atomic_.store(0, std::memory_order_relaxed);
 }
 
 void SharedArenaPool::insert_free_span_locked(uint32_t chunk_idx, size_t off, size_t len) {
@@ -181,6 +277,7 @@ uint64_t SharedArenaPool::allocate(size_t payload_cap, uint8_t** out_ptr, size_t
     slots_.emplace(slot_id, Slot{cidx, off, ssize, payload_cap});
 
     current_live_span_bytes_ += ssize;
+    current_live_span_atomic_.store(current_live_span_bytes_, std::memory_order_relaxed);
     peak_live_span_bytes_ = std::max(peak_live_span_bytes_, current_live_span_bytes_);
     current_payload_bytes_ += payload_cap;
     peak_payload_bytes_ = std::max(peak_payload_bytes_, current_payload_bytes_);
@@ -211,6 +308,7 @@ void SharedArenaPool::shrink_tail(uint64_t slot_id, size_t actual_payload_bytes)
         const size_t tail_off = slot.span_off + keep_span;
         slot.span_size = keep_span;
         current_live_span_bytes_ -= freed;
+        current_live_span_atomic_.store(current_live_span_bytes_, std::memory_order_relaxed);
         coalesce_and_insert_locked(slot.chunk_idx, tail_off, freed);
     }
 }
@@ -234,6 +332,7 @@ bool SharedArenaPool::free(uint64_t slot_id) {
     slots_.erase(it);
 
     current_live_span_bytes_ -= slot.span_size;
+    current_live_span_atomic_.store(current_live_span_bytes_, std::memory_order_relaxed);
     current_payload_bytes_ -= slot.payload_bytes;
     ++free_count_;
 
@@ -444,6 +543,8 @@ void NativeAdjusterTable::maybe_recalibrate(
 
 CompressedHostStore::CompressedHostStore(const HostStoreConfig& config)
     : config_(config),
+      effective_llc_bytes_(
+          (config.nt_store_llc_bytes > 0) ? config.nt_store_llc_bytes : detect_host_llc_bytes()),
       arena_(config.arena_chunk_bytes),
       predictor_(16, 0.99, 0.03),
       adjuster_(
@@ -476,6 +577,20 @@ CompressedHostStore::~CompressedHostStore() {
     }
 }
 
+bool CompressedHostStore::should_use_nt_stores(size_t tensor_raw_bytes) const {
+    const size_t live = arena_.current_live_span_bytes();
+    const size_t working_set = (live > std::numeric_limits<size_t>::max() - tensor_raw_bytes)
+        ? std::numeric_limits<size_t>::max()
+        : (live + tensor_raw_bytes);
+    const size_t effective_workers = std::min(threads_.size(), std::max<size_t>(1, max_hardware_threads()));
+    return resolve_nt_store_decision(
+        config_.nt_store_policy,
+        tensor_raw_bytes,
+        working_set,
+        effective_llc_bytes_,
+        effective_workers);
+}
+
 EncodeJobResult CompressedHostStore::encode_sync(uint64_t key_hash, const uint16_t* data, size_t n) {
     const uint64_t t0 = steady_now_ns();
     EncodeJobResult res;
@@ -486,6 +601,7 @@ EncodeJobResult CompressedHostStore::encode_sync(uint64_t key_hash, const uint16
         return res;
     }
 
+    const bool use_nt = should_use_nt_stores(res.raw_bytes);
     const uint8_t bshift = adjuster_.block_shift();
     EncodeOptions opts;
     opts.selector = adjuster_.selector();
@@ -513,7 +629,7 @@ EncodeJobResult CompressedHostStore::encode_sync(uint64_t key_hash, const uint16
 
     const size_t threads = (n >= (size_t{2} << 20)) ? std::min<size_t>(threads_.size(), 4) : 1;
     EncodeResult enc = encode_into(
-        data, n, out_ptr, out_cap, opts, &active, threads, config_.use_nt_stores);
+        data, n, out_ptr, out_cap, opts, &active, threads, use_nt);
 
     if (enc.overflowed) {
         arena_.free(slot_id);
@@ -536,7 +652,7 @@ EncodeJobResult CompressedHostStore::encode_sync(uint64_t key_hash, const uint16
                 return res;
             }
             enc = encode_into(
-                data, n, out_ptr, out_cap, opts, &active, threads, config_.use_nt_stores);
+                data, n, out_ptr, out_cap, opts, &active, threads, use_nt);
             if (enc.overflowed) {
                 arena_.free(slot_id);
                 res.status = JobStatus::Failed;
@@ -575,6 +691,7 @@ EncodeJobResult CompressedHostStore::encode_sync(uint64_t key_hash, const uint16
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         ++stats_.encode_jobs;
+        if (use_nt) ++stats_.nt_store_encode_jobs;
         if (enc.raw_fallback) ++stats_.raw_fallback_jobs;
         stats_.total_encode_time_s += elapsed_s;
     }
@@ -595,8 +712,13 @@ DecodeJobResult CompressedHostStore::decode_sync(
         return res;
     }
     Header hdr;
+    size_t raw_bytes = in_bytes;
+    if (parse_adac_header(in_ptr, in_bytes, hdr)) {
+        raw_bytes = static_cast<size_t>(hdr.num_elements) * sizeof(uint16_t);
+    }
+    const bool use_nt = should_use_nt_stores(raw_bytes);
     const size_t threads = (in_bytes >= (size_t{4} << 20)) ? std::min<size_t>(threads_.size(), 4) : 1;
-    const bool ok = decode_into(in_ptr, in_bytes, dst, dst_cap, threads, &hdr, config_.use_nt_stores);
+    const bool ok = decode_into(in_ptr, in_bytes, dst, dst_cap, threads, &hdr, use_nt);
     if (free_slot) {
         arena_.free(slot_id);
     }
@@ -611,6 +733,7 @@ DecodeJobResult CompressedHostStore::decode_sync(
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         ++stats_.decode_jobs;
+        if (use_nt) ++stats_.nt_store_decode_jobs;
         stats_.total_decode_time_s += elapsed_s;
     }
     return res;
@@ -876,6 +999,7 @@ void CompressedHostStore::init_encode_job(const std::shared_ptr<Job>& job) {
         ? (n * 2 - job->fixed_size - 1)
         : std::numeric_limits<size_t>::max();
 
+    job->use_nt = should_use_nt_stores(n * sizeof(uint16_t));
     job->pred_bytes = predictor_.predict_bytes(job->key_hash, n, nbits, bshift);
     size_t out_cap = 0;
     job->slot_id = arena_.allocate(job->pred_bytes, &job->arena_out_ptr, &out_cap);
@@ -1022,6 +1146,7 @@ void CompressedHostStore::finalize_encode_job(const std::shared_ptr<Job>& job) {
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             ++stats_.encode_jobs;
+            if (job->use_nt) ++stats_.nt_store_encode_jobs;
             if (job->enc_result.raw_fallback) ++stats_.raw_fallback_jobs;
             stats_.total_encode_time_s += enc_elapsed_s;
             stats_.total_encode_queue_wait_s += q_wait_s;
@@ -1057,6 +1182,7 @@ void CompressedHostStore::finalize_encode_job(const std::shared_ptr<Job>& job) {
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             ++stats_.encode_jobs;
+            if (job->use_nt) ++stats_.nt_store_encode_jobs;
             ++stats_.raw_fallback_jobs;
             stats_.total_encode_time_s += enc_elapsed_s;
             stats_.total_encode_queue_wait_s += q_wait_s;
@@ -1106,6 +1232,7 @@ void CompressedHostStore::finalize_encode_job(const std::shared_ptr<Job>& job) {
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             ++stats_.encode_jobs;
+            if (job->use_nt) ++stats_.nt_store_encode_jobs;
             ++stats_.raw_fallback_jobs;
             stats_.total_encode_time_s += enc_elapsed_s;
             stats_.total_encode_queue_wait_s += q_wait_s;
@@ -1178,6 +1305,7 @@ void CompressedHostStore::finalize_encode_job(const std::shared_ptr<Job>& job) {
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         ++stats_.encode_jobs;
+        if (job->use_nt) ++stats_.nt_store_encode_jobs;
         stats_.total_encode_time_s += enc_elapsed_s;
         stats_.total_encode_queue_wait_s += q_wait_s;
     }
@@ -1219,6 +1347,7 @@ void CompressedHostStore::init_decode_job(const std::shared_ptr<Job>& job) {
         job->init_ok.store(false, std::memory_order_release);
         return;
     }
+    job->use_nt = should_use_nt_stores(n * sizeof(uint16_t));
     const size_t block_size = size_t{1} << h.block_shift;
     const size_t num_blocks = (n + block_size - 1) / block_size;
     const size_t num_lanes = (n + 7) / 8;
@@ -1299,6 +1428,7 @@ void CompressedHostStore::finalize_decode_job(const std::shared_ptr<Job>& job) {
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         ++stats_.decode_jobs;
+        if (!job->direct_raw && job->use_nt) ++stats_.nt_store_decode_jobs;
         stats_.total_decode_time_s += dec_elapsed_s;
         stats_.total_decode_queue_wait_s += q_wait_s;
     }
@@ -1326,7 +1456,7 @@ void CompressedHostStore::execute_slice(const std::shared_ptr<Job>& job, size_t 
                     opts,
                     &job->active_prior,
                     1,
-                    config_.use_nt_stores);
+                    job->use_nt);
 
                 if (enc.overflowed) {
                     arena_.free(job->slot_id);
@@ -1358,7 +1488,7 @@ void CompressedHostStore::execute_slice(const std::shared_ptr<Job>& job, size_t 
                                 opts,
                                 &job->active_prior,
                                 1,
-                                config_.use_nt_stores);
+                                job->use_nt);
                             if (enc.overflowed) {
                                 job->enc_result.status = JobStatus::Failed;
                             }
@@ -1421,7 +1551,7 @@ void CompressedHostStore::execute_slice(const std::shared_ptr<Job>& job, size_t 
                             0,
                             rem_allowed,
                             s_exc,
-                            config_.use_nt_stores);
+                            job->use_nt);
                         job->slice_exc_counts[slice_idx] = s_exc;
                         const size_t prev_g = job->global_exc.fetch_add(s_exc, std::memory_order_relaxed);
                         if (!ok || (job->max_allowed_exc != std::numeric_limits<size_t>::max() &&
@@ -1464,7 +1594,7 @@ void CompressedHostStore::execute_slice(const std::shared_ptr<Job>& job, size_t 
                     job->dec_block_base,
                     job->dec_invalid_exp,
                     job->dst_data,
-                    config_.use_nt_stores);
+                    job->use_nt);
                 if (!ok) {
                     job->aborted.store(true, std::memory_order_release);
                 }
@@ -1536,6 +1666,8 @@ StoreRuntimeStats CompressedHostStore::stats() const {
         s = stats_;
     }
     s.arena = arena_.stats();
+    s.effective_llc_bytes = effective_llc_bytes_;
+    s.nt_store_policy = config_.nt_store_policy;
     return s;
 }
 
@@ -1605,7 +1737,14 @@ ActrStoreHandle* actr_store_create(const ActrStoreConfig* cfg) {
             hc.slice_bytes = cfg->slice_bytes;
         }
         hc.fallback_on_expansion = (cfg->fallback_on_expansion != 0);
-        hc.use_nt_stores = (cfg->use_nt_stores != 0);
+        if (cfg->nt_store_policy == 0) {
+            hc.nt_store_policy = act_codec::runtime::NtStorePolicy::Off;
+        } else if (cfg->nt_store_policy == 1) {
+            hc.nt_store_policy = act_codec::runtime::NtStorePolicy::On;
+        } else {
+            hc.nt_store_policy = act_codec::runtime::NtStorePolicy::Auto;
+        }
+        hc.nt_store_llc_bytes = cfg->nt_store_llc_bytes;
         hc.allow_raw_in_arena = (cfg->allow_raw_in_arena != 0);
     }
     auto* handle = new ActrStoreHandle();
@@ -1741,6 +1880,10 @@ void actr_get_stats(ActrStoreHandle* store, ActrStoreStats* out_stats) {
     out_stats->total_decode_time_s = s.total_decode_time_s;
     out_stats->total_encode_queue_wait_s = s.total_encode_queue_wait_s;
     out_stats->total_decode_queue_wait_s = s.total_decode_queue_wait_s;
+    out_stats->nt_store_encode_jobs = s.nt_store_encode_jobs;
+    out_stats->nt_store_decode_jobs = s.nt_store_decode_jobs;
+    out_stats->effective_llc_bytes = s.effective_llc_bytes;
+    out_stats->nt_store_policy = static_cast<int>(s.nt_store_policy);
 }
 
 }  // extern "C"

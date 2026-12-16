@@ -123,16 +123,20 @@ class _CudaRuntimeBackend:
         dst_stream.wait_stream(src_stream)
 
     def wait_event(self, stream: Any, event: Any) -> None:
-        stream.wait_event(event)
+        if event is not None:
+            stream.wait_event(event)
 
     def record_event(self, event: Any, stream: Any) -> None:
         event.record(stream)
 
     def event_query(self, event: Any) -> bool:
+        if event is None:
+            return True
         return bool(event.query())
 
     def event_synchronize(self, event: Any) -> None:
-        event.synchronize()
+        if event is not None:
+            event.synchronize()
 
     def event_elapsed_s(self, start_event: Any, end_event: Any) -> float:
         return max(0.0, float(start_event.elapsed_time(end_event)) / 1000.0)
@@ -241,13 +245,16 @@ class AsyncCudaAdaCodeOffload:
         dedup_storage: bool = True,
         staging_budget_bytes: int = 0,
         enable_event_timing: bool = False,
-        use_nt_stores: bool = False,
+        nt_store_policy: str | None = None,
+        use_nt_stores: bool | None = None,
+        nt_store_llc_bytes: int = 0,
         use_native_store: bool = True,
         _backend: Any = None,
         _codec: Any = None,
     ) -> None:
         if mode not in ASYNC_MODES:
             raise ValueError(f"mode must be one of {ASYNC_MODES}")
+        from ..codecs.native_runtime import normalize_nt_store_policy
         config = AsyncPipelineConfig(
             prefetch_depth=prefetch_depth,
             codec_threads=codec_threads,
@@ -271,7 +278,9 @@ class AsyncCudaAdaCodeOffload:
         self.dedup_storage = bool(dedup_storage)
         self.staging_budget_bytes = max(0, int(staging_budget_bytes))
         self.enable_event_timing = bool(enable_event_timing)
-        self.use_nt_stores = bool(use_nt_stores)
+        self.nt_store_policy = normalize_nt_store_policy(nt_store_policy, use_nt_stores)
+        self.use_nt_stores = self.nt_store_policy == "on"
+        self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self.use_native_store = bool(use_native_store)
         self._backend = _backend
         self.codec: Any = _codec
@@ -1508,7 +1517,8 @@ class AsyncCudaAdaCodeOffload:
                 num_workers=num_store_workers,
                 selector=self.selector,
                 block_shift=self.block_shift,
-                use_nt_stores=self.use_nt_stores,
+                nt_store_policy=self.nt_store_policy,
+                nt_store_llc_bytes=self.nt_store_llc_bytes,
             )
             self._encode_reaper = threading.Thread(
                 target=self._encode_reaper_loop,
