@@ -164,6 +164,14 @@ def _load_runtime_library() -> ctypes.CDLL:
     lib.actr_wait_encode.argtypes = [handle_p, ctypes.c_uint64]
     lib.actr_wait_encode.restype = ActrEncodeResult
 
+    lib.actr_store_wait_next_encode.argtypes = [
+        handle_p,
+        ctypes.c_double,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ActrEncodeResult),
+    ]
+    lib.actr_store_wait_next_encode.restype = ctypes.c_int
+
     lib.actr_wait_decode.argtypes = [handle_p, ctypes.c_uint64]
     lib.actr_wait_decode.restype = ActrDecodeResult
 
@@ -377,6 +385,22 @@ class NativeHostStore:
     def wait_encode(self, job_id: int) -> NativeEncodeResult:
         h = self._require_handle()
         return _to_encode_result(self._lib.actr_wait_encode(h, int(job_id)))
+
+    def wait_next_encode(self, timeout_s: float = 0.01) -> tuple[int, NativeEncodeResult] | None:
+        h = self._require_handle()
+        job_id = ctypes.c_uint64(0)
+        raw = ActrEncodeResult()
+        ok = int(
+            self._lib.actr_store_wait_next_encode(
+                h,
+                float(timeout_s),
+                ctypes.byref(job_id),
+                ctypes.byref(raw),
+            )
+        )
+        if not ok:
+            return None
+        return (int(job_id.value), _to_encode_result(raw))
 
     def wait_decode(self, job_id: int) -> NativeDecodeResult:
         h = self._require_handle()

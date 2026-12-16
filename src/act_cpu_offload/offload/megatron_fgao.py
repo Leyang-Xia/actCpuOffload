@@ -215,6 +215,7 @@ class _FGAOEntry:
     pinned_handle: PinnedBufferHandle | None = None
     slot_id: int = 0
     stored_bytes: int = 0
+    encoded_by_codec: bool = False
     encode_time_s: float = 0.0
     decode_time_s: float = 0.0
     encode_error: BaseException | None = None
@@ -332,6 +333,7 @@ class MegatronFGAOAdaCodeAdapter:
         self._d2h_watcher: threading.Thread | None = None
 
         self._inflight_encode_reap_q: deque[_FGAOEntry] = deque()
+        self._inflight_encode_by_id: dict[int, _FGAOEntry] = {}
         self._reaper_active_count = 0
         self._stop_reaper = False
         self._encode_reaper: threading.Thread | None = None
@@ -418,7 +420,14 @@ class MegatronFGAOAdaCodeAdapter:
         self._stop_watcher = False
         self._stop_reaper = False
         if enable_codec:
-            self._decode_pool = PriorityWorkerPool(max_workers=2)
+            decode_workers = max(
+                2,
+                min(
+                    4,
+                    self.codec_threads if self.codec_threads > 0 else (os.cpu_count() or 4),
+                ),
+            )
+            self._decode_pool = PriorityWorkerPool(max_workers=decode_workers)
             self._encode_reaper = threading.Thread(
                 target=self._encode_reaper_loop,
                 name="actc-fgao-encode-reaper",
@@ -502,14 +511,15 @@ class MegatronFGAOAdaCodeAdapter:
             with self._stats_lock:
                 self._live_pinned = max(0, self._live_pinned - item.raw_bytes)
                 self._note_host_locked()
-            self.calibration.record_observation(
-                item.site_key,
-                raw_bytes=item.raw_bytes,
-                stored_bytes=item.stored_bytes if item.stored_bytes > 0 else item.raw_bytes,
-                encode_s=item.encode_time_s,
-                decode_s=item.decode_time_s,
-                h2d_s=0.0,
-            )
+            if item.encoded_by_codec:
+                self.calibration.record_observation(
+                    item.site_key,
+                    raw_bytes=item.raw_bytes,
+                    stored_bytes=item.stored_bytes if item.stored_bytes > 0 else item.raw_bytes,
+                    encode_s=item.encode_time_s,
+                    decode_s=item.decode_time_s,
+                    h2d_s=0.0,
+                )
 
     def _reap_completed_h2d(self, *, wait: bool) -> None:
         assert self.host_store is not None
@@ -562,13 +572,24 @@ class MegatronFGAOAdaCodeAdapter:
 
     def _on_backpressure(self) -> None:
         self._reap_completed_h2d(wait=False)
+        batch: list[_FGAOEntry] = []
+        ev_to_sync: Any = None
         with self._reap_lock:
-            oldest = self._inflight_h2d.popleft() if self._inflight_h2d else None
-        if oldest is not None:
+            if self._inflight_h2d:
+                first = self._inflight_h2d.popleft()
+                ev_to_sync = first.h2d_end_event
+                batch.append(first)
+                if ev_to_sync is not None:
+                    while (
+                        self._inflight_h2d
+                        and self._inflight_h2d[0].h2d_end_event is ev_to_sync
+                    ):
+                        batch.append(self._inflight_h2d.popleft())
+        if batch:
             backend = self._runtime()
-            if oldest.h2d_end_event is not None:
-                backend.event_synchronize(oldest.h2d_end_event)
-            self._release_reaped_h2d([oldest])
+            if ev_to_sync is not None:
+                backend.event_synchronize(ev_to_sync)
+            self._release_reaped_h2d(batch)
 
         ctx: _ActiveOffloadCtx | None = getattr(self._tls, "active_offload_ctx", None)
         if ctx is not None and ctx.pending_flush_entries:
@@ -591,7 +612,11 @@ class MegatronFGAOAdaCodeAdapter:
             if self._pending_d2h_q or self._d2h_active_count > 0:
                 return True
         with self._reaper_cond:
-            if self._inflight_encode_reap_q or self._reaper_active_count > 0:
+            if (
+                self._inflight_encode_by_id
+                or self._inflight_encode_reap_q
+                or self._reaper_active_count > 0
+            ):
                 return True
         with self._reap_lock:
             if self._inflight_h2d:
@@ -801,6 +826,17 @@ class MegatronFGAOAdaCodeAdapter:
         if should_compress:
             if ctx is not None:
                 ctx.pending_flush_entries.append(entry)
+                if sum(e.raw_bytes for e in ctx.pending_flush_entries) >= 32 * 1024 * 1024:
+                    flush_list = list(ctx.pending_flush_entries)
+                    ctx.pending_flush_entries.clear()
+                    d2h_ev = self._create_event()
+                    stream_obj = (
+                        d2h_stream
+                        if d2h_stream is not None
+                        else backend.current_stream(orig_device)
+                    )
+                    backend.record_event(d2h_ev, stream_obj)
+                    self._enqueue_staging_entries(flush_list, d2h_ev)
             else:
                 d2h_ev = self._create_event()
                 stream_obj = d2h_stream if d2h_stream is not None else backend.current_stream(orig_device)
@@ -822,6 +858,7 @@ class MegatronFGAOAdaCodeAdapter:
         assert self.host_store is not None
         store = self.host_store.native_store
         assert store is not None
+        use_ooo_reaper = hasattr(store, "wait_next_encode")
 
         while True:
             ready_batch: list[_FGAOEntry] = []
@@ -849,7 +886,7 @@ class MegatronFGAOAdaCodeAdapter:
                 if ready_batch:
                     self._d2h_active_count += len(ready_batch)
                 elif not_ready and not self._stop_watcher:
-                    self._d2h_cond.wait(timeout=0.0002)
+                    self._d2h_cond.wait(timeout=0.00005)
                     continue
 
             if not ready_batch:
@@ -867,106 +904,141 @@ class MegatronFGAOAdaCodeAdapter:
                         assert entry.pinned_handle is not None
                         entry.state = "queued"
                         entry.d2h_end_event = None
-                        job_id = store.submit_encode(
-                            entry.key_hash,
-                            entry.pinned_handle.data_ptr(),
-                            entry.numel,
-                            score=float(-entry.entry_id),
-                        )
-                        entry.native_encode_job_id = job_id
                         with self._reaper_cond:
-                            self._inflight_encode_reap_q.append(entry)
+                            job_id = store.submit_encode(
+                                entry.key_hash,
+                                entry.pinned_handle.data_ptr(),
+                                entry.numel,
+                                score=float(-entry.entry_id),
+                            )
+                            entry.native_encode_job_id = job_id
+                            self._inflight_encode_by_id[job_id] = entry
+                            if not use_ooo_reaper:
+                                self._inflight_encode_reap_q.append(entry)
                             self._reaper_cond.notify()
             finally:
                 with self._d2h_cond:
                     self._d2h_active_count -= len(ready_batch)
                     self._d2h_cond.notify_all()
 
-    def _encode_reaper_loop(self) -> None:
+    def _handle_encode_result(self, entry: _FGAOEntry, res: Any) -> None:
         assert self.host_store is not None
         store = self.host_store.native_store
         assert store is not None
 
-        while True:
-            with self._reaper_cond:
-                while not self._inflight_encode_reap_q and not self._stop_reaper:
-                    self._reaper_cond.wait()
-                if self._stop_reaper and not self._inflight_encode_reap_q:
-                    return
-                entry = self._inflight_encode_reap_q.popleft()
-                self._reaper_active_count += 1
-
-            try:
-                with entry.lock:
-                    job_id = entry.native_encode_job_id
-                    if job_id != 0:
-                        entry.native_encode_wait_started = True
-                if job_id == 0:
-                    continue
-
-                res = store.wait_encode(job_id)
-                if res.status == store.STATUS_COMPLETED:
-                    with entry.lock:
-                        pinned_h = entry.pinned_handle
-                        entry.pinned_handle = None
-                        entry.native_encode_job_id = 0
-                        entry.slot_id = res.slot_id
-                        entry.stored_bytes = int(res.stored_bytes)
-                        entry.encode_time_s = res.encode_time_s
-                        entry.state = "encoded"
-                    self.host_store.staging_pool.release(pinned_h)
-                    with self._stats_lock:
-                        self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
-                        self._live_compressed += int(res.stored_bytes)
-                        self._note_host_locked()
-                        self._encode_time_s += res.encode_time_s
-                        self._adacode_tensors += 1
-                        self._compressed_bytes += int(res.stored_bytes)
-                        self._header_bytes += ADAC_HEADER_SIZE
-                        self._payload_bytes += int(res.stored_bytes) - ADAC_HEADER_SIZE
-                        if res.raw_fallback:
-                            self._raw_fallback_tensors += 1
-                    entry.encode_done.set()
-                elif res.status == store.STATUS_CANCELLED:
-                    pinned_drop: PinnedBufferHandle | None = None
-                    with entry.lock:
-                        entry.native_encode_job_id = 0
-                        if self._shutting_down:
-                            pinned_drop = entry.pinned_handle
-                            entry.pinned_handle = None
-                            entry.state = "cancelled"
-                        else:
-                            entry.state = "raw_only"
-                            entry.stored_bytes = entry.raw_bytes
-                    if pinned_drop is not None:
-                        self.host_store.staging_pool.release(pinned_drop)
-                        with self._stats_lock:
-                            self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
-                            self._note_host_locked()
-                    elif not self._shutting_down:
-                        with self._stats_lock:
-                            self._raw_tensors += 1
-                            self._compressed_bytes += entry.raw_bytes
-                            self._payload_bytes += entry.raw_bytes
-                    entry.encode_done.set()
+        if res.status == store.STATUS_COMPLETED:
+            with entry.lock:
+                pinned_h = entry.pinned_handle
+                entry.pinned_handle = None
+                entry.native_encode_job_id = 0
+                entry.slot_id = res.slot_id
+                entry.stored_bytes = int(res.stored_bytes)
+                entry.encoded_by_codec = True
+                entry.encode_time_s = res.encode_time_s
+                entry.state = "encoded"
+            self.host_store.staging_pool.release(pinned_h)
+            with self._stats_lock:
+                self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
+                self._live_compressed += int(res.stored_bytes)
+                self._note_host_locked()
+                self._encode_time_s += res.encode_time_s
+                self._adacode_tensors += 1
+                self._compressed_bytes += int(res.stored_bytes)
+                self._header_bytes += ADAC_HEADER_SIZE
+                self._payload_bytes += int(res.stored_bytes) - ADAC_HEADER_SIZE
+                if res.raw_fallback:
+                    self._raw_fallback_tensors += 1
+            entry.encode_done.set()
+        elif res.status == store.STATUS_CANCELLED:
+            pinned_drop: PinnedBufferHandle | None = None
+            with entry.lock:
+                entry.native_encode_job_id = 0
+                if self._shutting_down:
+                    pinned_drop = entry.pinned_handle
+                    entry.pinned_handle = None
+                    entry.state = "cancelled"
                 else:
-                    with entry.lock:
-                        pinned_h = entry.pinned_handle
-                        entry.pinned_handle = None
-                        entry.native_encode_job_id = 0
-                        entry.state = "error"
-                        entry.encode_error = RuntimeError(
-                            f"NativeHostStore encode failed (status={res.status})"
-                        )
-                    self.host_store.staging_pool.release(pinned_h)
-                    with self._stats_lock:
-                        self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
-                        self._note_host_locked()
-                    entry.encode_done.set()
-            finally:
+                    entry.state = "raw_only"
+                    entry.stored_bytes = entry.raw_bytes
+            if pinned_drop is not None:
+                self.host_store.staging_pool.release(pinned_drop)
+                with self._stats_lock:
+                    self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
+                    self._note_host_locked()
+            elif not self._shutting_down:
+                with self._stats_lock:
+                    self._raw_tensors += 1
+                    self._compressed_bytes += entry.raw_bytes
+                    self._payload_bytes += entry.raw_bytes
+            entry.encode_done.set()
+        else:
+            with entry.lock:
+                pinned_h = entry.pinned_handle
+                entry.pinned_handle = None
+                entry.native_encode_job_id = 0
+                entry.state = "error"
+                entry.encode_error = RuntimeError(
+                    f"NativeHostStore encode failed (status={res.status})"
+                )
+            self.host_store.staging_pool.release(pinned_h)
+            with self._stats_lock:
+                self._live_pinned = max(0, self._live_pinned - entry.raw_bytes)
+                self._note_host_locked()
+            entry.encode_done.set()
+
+    def _encode_reaper_loop(self) -> None:
+        assert self.host_store is not None
+        store = self.host_store.native_store
+        assert store is not None
+        use_ooo_reaper = hasattr(store, "wait_next_encode")
+
+        while True:
+            if use_ooo_reaper:
                 with self._reaper_cond:
-                    self._reaper_active_count -= 1
-                    self._reaper_cond.notify_all()
+                    while not self._inflight_encode_by_id and not self._stop_reaper:
+                        self._reaper_cond.wait()
+                    if self._stop_reaper and not self._inflight_encode_by_id:
+                        return
+                popped = store.wait_next_encode(timeout_s=0.005)
+                if popped is None:
+                    continue
+                job_id, res = popped
+                with self._reaper_cond:
+                    entry = self._inflight_encode_by_id.pop(job_id, None)
+                    if entry is None:
+                        continue
+                    self._reaper_active_count += 1
+                try:
+                    self._handle_encode_result(entry, res)
+                finally:
+                    with self._reaper_cond:
+                        self._reaper_active_count -= 1
+                        self._reaper_cond.notify_all()
+            else:
+                with self._reaper_cond:
+                    while not self._inflight_encode_reap_q and not self._stop_reaper:
+                        self._reaper_cond.wait()
+                    if self._stop_reaper and not self._inflight_encode_reap_q:
+                        return
+                    entry = self._inflight_encode_reap_q.popleft()
+                    self._reaper_active_count += 1
+
+                try:
+                    with entry.lock:
+                        job_id = entry.native_encode_job_id
+                        if job_id != 0:
+                            entry.native_encode_wait_started = True
+                    if job_id == 0:
+                        continue
+
+                    res = store.wait_encode(job_id)
+                    with self._reaper_cond:
+                        self._inflight_encode_by_id.pop(job_id, None)
+                    self._handle_encode_result(entry, res)
+                finally:
+                    with self._reaper_cond:
+                        self._reaper_active_count -= 1
+                        self._reaper_cond.notify_all()
 
     def _run_stage1_decode(
         self,
@@ -1006,7 +1078,7 @@ class MegatronFGAOAdaCodeAdapter:
         dst_handle: PinnedBufferHandle | None = None
         staging_accounted = False
         try:
-            allow_bypass = self.mode == "adacode_deadline"
+            allow_bypass = (self.mode == "adacode_deadline") and self.calibration.finalized
             with entry.lock:
                 if entry.decode_done.is_set():
                     return
@@ -1039,6 +1111,7 @@ class MegatronFGAOAdaCodeAdapter:
                     and not entry.native_encode_wait_started
                 ):
                     if entry.native_encode_job_id != 0 and store.cancel_job(entry.native_encode_job_id):
+                        cancelled_jid = entry.native_encode_job_id
                         entry.native_encode_job_id = 0
                         entry.state = "raw_only"
                         entry.stored_bytes = entry.raw_bytes
@@ -1048,6 +1121,9 @@ class MegatronFGAOAdaCodeAdapter:
                         entry.decode_wait_d2h_event = entry.d2h_end_event
                         entry.d2h_end_event = None
                         entry.decode_done.set()
+                        with self._reaper_cond:
+                            self._inflight_encode_by_id.pop(cancelled_jid, None)
+                            self._reaper_cond.notify_all()
                         with self._stats_lock:
                             self._raw_tensors += 1
                             self._compressed_bytes += entry.raw_bytes
@@ -1530,8 +1606,25 @@ class MegatronFGAOAdaCodeAdapter:
                 with entry.lock:
                     entry.is_demand = True
                     dec_job = entry.native_decode_job_id
+                    need_kick = (
+                        adapter._decode_pool is not None
+                        and not entry.decode_done.is_set()
+                        and not entry.decode_started
+                        and not entry.decode_scheduled
+                    )
+                    if need_kick:
+                        entry.decode_scheduled = True
                 if dec_job != 0 and adapter.host_store and adapter.host_store.native_store:
                     adapter.host_store.native_store.promote_job(dec_job, new_tier=0, deadline_ms=0.0)
+                elif need_kick and adapter._decode_pool is not None:
+                    adapter._decode_pool.submit(
+                        0,
+                        lambda e=entry: adapter._run_stage1_decode(
+                            e,
+                            priority_tier=0,
+                            deadline_ms=0.0,
+                        ),
+                    )
 
             ctx = _ActiveReloadCtx(
                 handler=handler_self,
@@ -1616,7 +1709,11 @@ class MegatronFGAOAdaCodeAdapter:
             if self.host_store is not None:
                 self.host_store.wait_idle()
             with self._reaper_cond:
-                while self._inflight_encode_reap_q or self._reaper_active_count > 0:
+                while (
+                    self._inflight_encode_by_id
+                    or self._inflight_encode_reap_q
+                    or self._reaper_active_count > 0
+                ):
                     self._reaper_cond.wait(timeout=0.001)
             if self._decode_pool is not None:
                 self._decode_pool.wait_idle()
@@ -1624,6 +1721,7 @@ class MegatronFGAOAdaCodeAdapter:
                 if (
                     not self._pending_d2h_q
                     and self._d2h_active_count == 0
+                    and not self._inflight_encode_by_id
                     and not self._inflight_encode_reap_q
                     and self._reaper_active_count == 0
                 ):
@@ -1750,9 +1848,13 @@ class MegatronFGAOAdaCodeAdapter:
                         and native_store is not None
                     ):
                         if native_store.cancel_job(entry.native_encode_job_id):
+                            cancelled_jid = entry.native_encode_job_id
                             entry.native_encode_job_id = 0
                             entry.state = "cancelled"
                             entry.encode_done.set()
+                            with self._reaper_cond:
+                                self._inflight_encode_by_id.pop(cancelled_jid, None)
+                                self._reaper_cond.notify_all()
 
             with self._reaper_cond:
                 self._stop_reaper = True

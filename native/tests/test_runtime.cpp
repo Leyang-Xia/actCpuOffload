@@ -325,6 +325,84 @@ int main() {
         actr_store_destroy(h);
     }
 
+    // 5. SliceScratchPool reuse, 2 MiB slice default, wait_next_encode OOO completion, and cancel_job
+    {
+        HostStoreConfig dflt;
+        REQUIRE(dflt.slice_bytes == size_t{2} * 1024u * 1024u);
+
+        HostStoreConfig ocfg;
+        ocfg.num_workers = 4;
+        ocfg.slice_bytes = 512u * 1024u;
+        ocfg.arena_chunk_bytes = 8u * 1024u * 1024u;
+        CompressedHostStore ostore(ocfg);
+
+        constexpr size_t kBigN = 1572864;  // 3 MiB -> 3 slices
+        std::vector<std::vector<uint16_t>> vecs;
+        for (int i = 0; i < 6; ++i) {
+            vecs.push_back(make_bf16(kBigN, static_cast<uint8_t>(124 + (i % 3)), 4000 + i));
+        }
+
+        // Submit multiple encodes and reap via wait_next_encode across 2 rounds to exercise scratch reuse.
+        for (int round = 0; round < 2; ++round) {
+            std::unordered_map<uint64_t, size_t> jid_to_idx;
+            for (size_t i = 0; i < vecs.size(); ++i) {
+                const uint64_t jid = ostore.submit_encode(
+                    9000 + i, vecs[i].data(), vecs[i].size(), static_cast<double>(i));
+                jid_to_idx[jid] = i;
+            }
+            size_t reaped = 0;
+            while (reaped < vecs.size()) {
+                uint64_t done_jid = 0;
+                EncodeJobResult eres;
+                if (!ostore.wait_next_encode(&done_jid, &eres, 1.0)) {
+                    REQUIRE(false);
+                }
+                REQUIRE(jid_to_idx.count(done_jid) == 1);
+                REQUIRE(eres.status == JobStatus::Completed);
+                REQUIRE(eres.slot_id != 0);
+                const size_t idx = jid_to_idx[done_jid];
+                std::vector<uint16_t> out(kBigN, 0);
+                auto dres = ostore.decode_sync(eres.slot_id, out.data(), out.size(), true);
+                REQUIRE(dres.status == JobStatus::Completed);
+                REQUIRE(out == vecs[idx]);
+                ++reaped;
+            }
+            uint64_t extra_jid = 0;
+            EncodeJobResult extra_res;
+            REQUIRE(!ostore.wait_next_encode(&extra_jid, &extra_res, 0.0));
+        }
+
+        // Fast-path cancel on single-worker store must not leave phantom wait_next_encode items.
+        HostStoreConfig scfg;
+        scfg.num_workers = 1;
+        scfg.slice_bytes = 512u * 1024u;
+        CompressedHostStore sstore(scfg);
+        std::vector<uint64_t> jids;
+        for (int i = 0; i < 10; ++i) {
+            jids.push_back(sstore.submit_encode(700 + i, vecs[i % vecs.size()].data(), kBigN, static_cast<double>(i)));
+        }
+        size_t fast_cancelled = 0;
+        for (int i = 9; i >= 0; --i) {
+            if (sstore.cancel_job(jids[static_cast<size_t>(i)])) {
+                ++fast_cancelled;
+            }
+        }
+        size_t remaining = 10 - fast_cancelled;
+        size_t popped_count = 0;
+        while (popped_count < remaining) {
+            uint64_t done_jid = 0;
+            EncodeJobResult eres;
+            REQUIRE(sstore.wait_next_encode(&done_jid, &eres, 2.0));
+            if (eres.status == JobStatus::Completed && eres.slot_id != 0) {
+                REQUIRE(sstore.free_slot(eres.slot_id));
+            }
+            ++popped_count;
+        }
+        uint64_t extra_jid = 0;
+        EncodeJobResult extra_res;
+        REQUIRE(!sstore.wait_next_encode(&extra_jid, &extra_res, 0.01));
+    }
+
     std::cout << "test_runtime: ALL TESTS PASSED\n";
     return 0;
 }

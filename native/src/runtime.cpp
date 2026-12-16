@@ -570,11 +570,75 @@ CompressedHostStore::~CompressedHostStore() {
         stop_ = true;
     }
     jobs_cv_.notify_all();
+    completed_encode_cv_.notify_all();
     for (auto& th : threads_) {
         if (th.joinable()) {
             th.join();
         }
     }
+    {
+        std::lock_guard<std::mutex> slk(scratch_mtx_);
+        scratch_free_.clear();
+    }
+}
+
+CompressedHostStore::SliceScratch CompressedHostStore::acquire_slice_scratch(size_t min_bytes) {
+    const size_t aligned = (min_bytes + 4095u) & ~size_t{4095u};
+    const size_t req = std::max<size_t>(min_bytes, aligned);
+    {
+        std::lock_guard<std::mutex> lk(scratch_mtx_);
+        size_t best_idx = std::numeric_limits<size_t>::max();
+        size_t best_cap = std::numeric_limits<size_t>::max();
+        for (size_t i = 0; i < scratch_free_.size(); ++i) {
+            if (scratch_free_[i].cap >= min_bytes && scratch_free_[i].cap < best_cap) {
+                best_idx = i;
+                best_cap = scratch_free_[i].cap;
+                if (best_cap == req) {
+                    break;
+                }
+            }
+        }
+        if (best_idx != std::numeric_limits<size_t>::max()) {
+            SliceScratch buf = std::move(scratch_free_[best_idx]);
+            if (best_idx + 1 < scratch_free_.size()) {
+                scratch_free_[best_idx] = std::move(scratch_free_.back());
+            }
+            scratch_free_.pop_back();
+            return buf;
+        }
+        if (scratch_free_.size() >= kMaxCachedScratchBufs / 2) {
+            // Evict the smallest stale scratch buffer so pool converges to active slice size.
+            size_t small_idx = 0;
+            for (size_t i = 1; i < scratch_free_.size(); ++i) {
+                if (scratch_free_[i].cap < scratch_free_[small_idx].cap) {
+                    small_idx = i;
+                }
+            }
+            if (small_idx + 1 < scratch_free_.size()) {
+                scratch_free_[small_idx] = std::move(scratch_free_.back());
+            }
+            scratch_free_.pop_back();
+        }
+    }
+    SliceScratch fresh;
+    fresh.cap = req;
+    fresh.data.reset(new uint8_t[req]);
+    return fresh;
+}
+
+void CompressedHostStore::release_slice_scratch(std::vector<SliceScratch>& bufs) {
+    if (bufs.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(scratch_mtx_);
+        for (auto& b : bufs) {
+            if (b.data && scratch_free_.size() < kMaxCachedScratchBufs) {
+                scratch_free_.push_back(std::move(b));
+            }
+        }
+    }
+    bufs.clear();
 }
 
 bool CompressedHostStore::should_use_nt_stores(size_t tensor_raw_bytes) const {
@@ -944,6 +1008,11 @@ void CompressedHostStore::worker_loop() {
 
 void CompressedHostStore::mark_job_done(const std::shared_ptr<Job>& job) {
     {
+        std::lock_guard<std::mutex> dlk(job->done_mtx);
+        job->done = true;
+    }
+    job->done_cv.notify_all();
+    {
         std::lock_guard<std::mutex> lk(jobs_mtx_);
         active_jobs_.erase(
             std::remove(active_jobs_.begin(), active_jobs_.end(), job),
@@ -951,15 +1020,20 @@ void CompressedHostStore::mark_job_done(const std::shared_ptr<Job>& job) {
         if (pending_or_running_jobs_ > 0) {
             --pending_or_running_jobs_;
         }
+        if (job->is_encode) {
+            completed_encode_ids_.push_back(job->id);
+            if (completed_encode_ids_.size() > 8192) {
+                while (!completed_encode_ids_.empty() &&
+                       job_map_.find(completed_encode_ids_.front()) == job_map_.end()) {
+                    completed_encode_ids_.pop_front();
+                }
+            }
+            completed_encode_cv_.notify_one();
+        }
         if (pending_or_running_jobs_ == 0) {
             idle_cv_.notify_all();
         }
     }
-    {
-        std::lock_guard<std::mutex> dlk(job->done_mtx);
-        job->done = true;
-    }
-    job->done_cv.notify_all();
 }
 
 void CompressedHostStore::init_encode_job(const std::shared_ptr<Job>& job) {
@@ -1029,7 +1103,7 @@ void CompressedHostStore::finalize_encode_job(const std::shared_ptr<Job>& job) {
             arena_.free(job->slot_id);
             job->slot_id = 0;
         }
-        job->slice_exc_bufs.clear();
+        release_slice_scratch(job->slice_exc_bufs);
         job->local_block_exc.clear();
     };
 
@@ -1278,12 +1352,12 @@ void CompressedHostStore::finalize_encode_job(const std::shared_ptr<Job>& job) {
         uint8_t* exc_dst = job->arena_out_ptr + job->fixed_size;
         for (size_t s = 0; s < job->total_slices; ++s) {
             if (job->slice_exc_counts[s] > 0) {
-                std::memcpy(exc_dst + slice_offsets[s], job->slice_exc_bufs[s].get(), job->slice_exc_counts[s]);
+                std::memcpy(exc_dst + slice_offsets[s], job->slice_exc_bufs[s].data.get(), job->slice_exc_counts[s]);
             }
         }
     }
     arena_.shrink_tail(job->slot_id, total_len);
-    job->slice_exc_bufs.clear();
+    release_slice_scratch(job->slice_exc_bufs);
     job->local_block_exc.clear();
 
     const double exc_ratio = (n > 0) ? (static_cast<double>(running_exc) / static_cast<double>(n)) : 0.0;
@@ -1518,7 +1592,7 @@ void CompressedHostStore::execute_slice(const std::shared_ptr<Job>& job, size_t 
                 if (b0 < b1) {
                     const size_t elem0 = b0 * job->block_size;
                     const size_t elem1 = std::min(job->num_elements, b1 * job->block_size);
-                    job->slice_exc_bufs[slice_idx].reset(new uint8_t[(elem1 - elem0) + 32]);
+                    job->slice_exc_bufs[slice_idx] = acquire_slice_scratch((elem1 - elem0) + 32);
 
                     const uint8_t nbits = job->active_prior.nbits;
                     const bool zero_aware = job->active_prior.zero_aware && (nbits >= 2);
@@ -1545,7 +1619,7 @@ void CompressedHostStore::execute_slice(const std::shared_ptr<Job>& job, size_t 
                             job->active_prior.base_exp,
                             sign_mass,
                             exp_data,
-                            job->slice_exc_bufs[slice_idx].get(),
+                            job->slice_exc_bufs[slice_idx].data.get(),
                             nullptr,
                             job->local_block_exc.data() + b0,
                             0,
@@ -1628,6 +1702,54 @@ EncodeJobResult CompressedHostStore::wait_encode(uint64_t job_id) {
         job_map_.erase(job_id);
     }
     return res;
+}
+
+bool CompressedHostStore::wait_next_encode(
+    uint64_t* out_job_id,
+    EncodeJobResult* out_result,
+    double timeout_s) {
+    const auto deadline = (timeout_s > 0.0)
+        ? (std::chrono::steady_clock::now() +
+           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+               std::chrono::duration<double>(timeout_s)))
+        : std::chrono::steady_clock::time_point{};
+
+    std::unique_lock<std::mutex> lk(jobs_mtx_);
+    for (;;) {
+        while (!completed_encode_ids_.empty()) {
+            const uint64_t jid = completed_encode_ids_.front();
+            completed_encode_ids_.pop_front();
+            auto it = job_map_.find(jid);
+            if (it == job_map_.end()) {
+                continue;
+            }
+            const auto job = it->second;
+            job_map_.erase(it);
+            if (out_job_id != nullptr) {
+                *out_job_id = jid;
+            }
+            if (out_result != nullptr) {
+                *out_result = job->enc_result;
+            }
+            return true;
+        }
+        if (stop_ || timeout_s == 0.0) {
+            return false;
+        }
+        if (timeout_s < 0.0) {
+            completed_encode_cv_.wait(lk, [&]() {
+                return stop_ || !completed_encode_ids_.empty();
+            });
+        } else {
+            if (!completed_encode_cv_.wait_until(lk, deadline, [&]() {
+                    return stop_ || !completed_encode_ids_.empty();
+                })) {
+                if (completed_encode_ids_.empty()) {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 DecodeJobResult CompressedHostStore::wait_decode(uint64_t job_id) {
@@ -1829,6 +1951,28 @@ ActrEncodeResult actr_wait_encode(ActrStoreHandle* store, uint64_t job_id) {
         return fail;
     }
     return to_c_enc(store->store->wait_encode(job_id));
+}
+
+int actr_store_wait_next_encode(
+    ActrStoreHandle* store,
+    double timeout_s,
+    uint64_t* out_job_id,
+    ActrEncodeResult* out_result) {
+    if (store == nullptr || !store->store) {
+        return 0;
+    }
+    uint64_t jid = 0;
+    act_codec::runtime::EncodeJobResult res;
+    if (!store->store->wait_next_encode(&jid, &res, timeout_s)) {
+        return 0;
+    }
+    if (out_job_id != nullptr) {
+        *out_job_id = jid;
+    }
+    if (out_result != nullptr) {
+        *out_result = to_c_enc(res);
+    }
+    return 1;
 }
 
 ActrDecodeResult actr_wait_decode(ActrStoreHandle* store, uint64_t job_id) {

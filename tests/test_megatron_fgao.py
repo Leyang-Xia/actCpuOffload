@@ -565,6 +565,8 @@ class TestMegatronFGAOAdapter(unittest.TestCase):
             self.assertEqual(len(p1["cases"]), 4)
             for c in p1["cases"]:
                 self.assertEqual(c["loss_delta_vs_resident"], 0.0)
+            raw_case_m1 = next(c for c in p1["cases"] if c["mode"] == "fgao_raw")
+            self.assertEqual(raw_case_m1["megatron_raw_unpooled_peak_bytes"], 0)
 
             with mock.patch.object(
                 sys,
@@ -607,6 +609,12 @@ class TestMegatronFGAOAdapter(unittest.TestCase):
             self.assertEqual(len(p3["cases"]), 4)
             for c in p3["cases"]:
                 self.assertEqual(c["loss_delta_vs_resident"], 0.0)
+            raw_case_m3 = next(c for c in p3["cases"] if c["mode"] == "fgao_raw")
+            self.assertGreater(raw_case_m3["megatron_raw_unpooled_peak_bytes"], 0)
+            self.assertGreaterEqual(
+                raw_case_m3["host_peak_bytes"],
+                raw_case_m3["megatron_raw_pool_bytes"] + raw_case_m3["megatron_raw_unpooled_peak_bytes"],
+            )
 
     def test_cuda_runtime_backend_none_event_safety(self) -> None:
         from act_cpu_offload.offload.async_cuda_adacode import _CudaRuntimeBackend

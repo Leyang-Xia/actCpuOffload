@@ -13,6 +13,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 from typing import Any
@@ -907,6 +908,98 @@ def _measure_raw_pool_bytes(mgr: Any) -> int:
     return total
 
 
+class _RawOffloadPeakObserver:
+    """Measure live and unpooled pinned offload residency for native ``fgao_raw`` runs."""
+
+    def __init__(self, fgao_mod: Any) -> None:
+        self.fgao_mod = fgao_mod
+        self._lock = threading.Lock()
+        self._orig_offload: Any = None
+        self._orig_reload: Any = None
+        self.live_unpooled_bytes = 0
+        self.peak_unpooled_bytes = 0
+        self.live_total_bytes = 0
+        self.peak_live_total_bytes = 0
+
+    def __enter__(self) -> "_RawOffloadPeakObserver":
+        ChunkHandler = self.fgao_mod.ChunkOffloadHandler
+        self._orig_offload = ChunkHandler.offload
+        self._orig_reload = ChunkHandler.reload
+        orig_offload = self._orig_offload
+        orig_reload = self._orig_reload
+        observer = self
+
+        def wrapped_offload(
+            handler_self: Any,
+            src_tensor: Any,
+            pin_memory: bool = True,
+            use_cpu_pool: bool = True,
+        ) -> Any:
+            state = orig_offload(
+                handler_self,
+                src_tensor,
+                pin_memory=pin_memory,
+                use_cpu_pool=use_cpu_pool,
+            )
+            if isinstance(state, tuple) and len(state) >= 3 and hasattr(state[1], "numel"):
+                nbytes = int(state[1].numel()) * int(state[1].element_size())
+                used_pool = bool(state[2])
+                with observer._lock:
+                    observer.live_total_bytes += nbytes
+                    if observer.live_total_bytes > observer.peak_live_total_bytes:
+                        observer.peak_live_total_bytes = observer.live_total_bytes
+                    if not used_pool:
+                        observer.live_unpooled_bytes += nbytes
+                        if observer.live_unpooled_bytes > observer.peak_unpooled_bytes:
+                            observer.peak_unpooled_bytes = observer.live_unpooled_bytes
+            return state
+
+        def wrapped_reload(
+            handler_self: Any,
+            state: Any,
+            non_blocking: Any = None,
+        ) -> Any:
+            nbytes = 0
+            used_pool = True
+            if isinstance(state, tuple) and len(state) >= 3 and hasattr(state[1], "numel"):
+                nbytes = int(state[1].numel()) * int(state[1].element_size())
+                used_pool = bool(state[2])
+            try:
+                return orig_reload(handler_self, state, non_blocking=non_blocking)
+            finally:
+                if nbytes > 0:
+                    with observer._lock:
+                        observer.live_total_bytes = max(0, observer.live_total_bytes - nbytes)
+                        if not used_pool:
+                            observer.live_unpooled_bytes = max(
+                                0, observer.live_unpooled_bytes - nbytes
+                            )
+
+        ChunkHandler.offload = wrapped_offload
+        ChunkHandler.reload = wrapped_reload
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        del args
+        ChunkHandler = self.fgao_mod.ChunkOffloadHandler
+        if self._orig_offload is not None:
+            ChunkHandler.offload = self._orig_offload
+            self._orig_offload = None
+        if self._orig_reload is not None:
+            ChunkHandler.reload = self._orig_reload
+            self._orig_reload = None
+
+    def on_step_reset(self) -> None:
+        with self._lock:
+            self.live_unpooled_bytes = 0
+            self.live_total_bytes = 0
+
+    def reset_peaks(self) -> None:
+        with self._lock:
+            self.peak_unpooled_bytes = self.live_unpooled_bytes
+            self.peak_live_total_bytes = self.live_total_bytes
+
+
 def run_fgao_mode(
     args: argparse.Namespace,
     mode: str,
@@ -992,15 +1085,20 @@ def run_fgao_mode(
         )
 
     mgr = fgao_mod.PipelineOffloadManager.get_instance()
+    raw_observer = _RawOffloadPeakObserver(fgao_mod) if mode == "fgao_raw" else None
     step_losses: list[float] = []
     step_times: list[float] = []
     stats_snapshot: dict[str, Any] = {}
     raw_pool_bytes = 0
+    raw_unpooled_peak_bytes = 0
+    raw_live_peak_bytes = 0
     offload_summary_total_bytes = 0
 
     try:
         if adapter is not None:
             adapter.__enter__()
+        if raw_observer is not None:
+            raw_observer.__enter__()
         for step in range(args.warmup + args.steps):
             optimizer.zero_grad(set_to_none=True)
             if step == args.warmup:
@@ -1009,6 +1107,8 @@ def run_fgao_mode(
                     torch.cuda.reset_peak_memory_stats(device)
                 if adapter is not None:
                     adapter.reset_measurements()
+                if raw_observer is not None:
+                    raw_observer.reset_peaks()
 
             if use_cuda:
                 torch.cuda.synchronize(device)
@@ -1052,6 +1152,8 @@ def run_fgao_mode(
                 torch.cuda.synchronize(device)
             if offload:
                 mgr.reset()
+            if raw_observer is not None:
+                raw_observer.on_step_reset()
             elapsed = time.perf_counter() - t0
             if step >= args.warmup:
                 step_losses.append(total_loss)
@@ -1060,9 +1162,14 @@ def run_fgao_mode(
         if offload:
             offload_summary_total_bytes = int(mgr.offload_summary_total_bytes)
             raw_pool_bytes = _measure_raw_pool_bytes(mgr)
+        if raw_observer is not None:
+            raw_unpooled_peak_bytes = int(raw_observer.peak_unpooled_bytes)
+            raw_live_peak_bytes = int(raw_observer.peak_live_total_bytes)
         if adapter is not None:
             stats_snapshot = adapter.stats()
     finally:
+        if raw_observer is not None:
+            raw_observer.__exit__(None, None, None)
         if adapter is not None:
             adapter.__exit__(None, None, None)
 
@@ -1072,7 +1179,11 @@ def run_fgao_mode(
         pinned_peak_bytes = 0
         compression_ratio = 1.0
     elif mode == "fgao_raw":
-        host_peak_bytes = max(raw_pool_bytes, offload_summary_total_bytes)
+        host_peak_bytes = max(
+            raw_pool_bytes + raw_unpooled_peak_bytes,
+            raw_live_peak_bytes,
+            offload_summary_total_bytes,
+        )
         pinned_peak_bytes = host_peak_bytes
         compression_ratio = 1.0
     else:
@@ -1091,6 +1202,8 @@ def run_fgao_mode(
         "compression_ratio": compression_ratio,
         "megatron_offload_summary_bytes": offload_summary_total_bytes,
         "megatron_raw_pool_bytes": raw_pool_bytes,
+        "megatron_raw_unpooled_peak_bytes": raw_unpooled_peak_bytes,
+        "megatron_raw_live_peak_bytes": raw_live_peak_bytes,
         "stats": stats_snapshot,
     }
 

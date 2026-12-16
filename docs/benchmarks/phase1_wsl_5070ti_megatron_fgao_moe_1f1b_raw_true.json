@@ -1,0 +1,48 @@
+{
+  "experiment": "megatron_fgao_adacode",
+  "collected_at": "2026-12-16T16:15:48.638455+00:00",
+  "git_commit": "9d86c32",
+  "backend": "megatron",
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "bf16_compute_mode": "native",
+  "config": {
+    "layers": 8,
+    "batch_size": 4,
+    "seq_len": 1024,
+    "hidden_size": 1536,
+    "vocab_size": 4096,
+    "min_offloaded_tensor_size": 1048576,
+    "include_moe_group": true,
+    "microbatches": 4,
+    "warmup_microbatches": 2,
+    "warmup": 2,
+    "steps": 3,
+    "codec_threads": 0,
+    "prefetch_depth": 6,
+    "staging_budget_mib": 1536.0,
+    "raw_quota_mib": 256.0,
+    "max_inflight_h2d_fraction": 0.35,
+    "slack_ms": 0.0,
+    "nt_store_policy": "auto",
+    "nt_store_llc_mib": 0.0,
+    "use_nt_stores": false
+  },
+  "cases": [
+    {
+      "mode": "fgao_raw",
+      "loss": 8.341180562973022,
+      "mean_step_s": 0.46056267600033607,
+      "p50_step_s": 0.4588990020001802,
+      "gpu_peak_bytes": 2067466752,
+      "host_peak_bytes": 5303697408,
+      "pinned_peak_bytes": 5303697408,
+      "compression_ratio": 1.0,
+      "megatron_offload_summary_bytes": 2135949312,
+      "megatron_raw_pool_bytes": 4076863488,
+      "megatron_raw_unpooled_peak_bytes": 1226833920,
+      "megatron_raw_live_peak_bytes": 5048893440,
+      "stats": {},
+      "loss_delta_vs_resident": 0.0
+    }
+  ]
+}

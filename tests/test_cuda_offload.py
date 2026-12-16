@@ -1033,6 +1033,16 @@ class TestNativeHostStorePython(unittest.TestCase):
             finally:
                 s1.close()
 
+            # Out-of-order wait_next_encode + empty timeout
+            ej_ooo = store.submit_encode(105, src.data_ptr(), src.numel(), score=2.0)
+            popped = store.wait_next_encode(timeout_s=2.0)
+            self.assertIsNotNone(popped)
+            pop_jid, pop_res = popped  # type: ignore[misc]
+            self.assertEqual(pop_jid, ej_ooo)
+            self.assertEqual(pop_res.status, store.STATUS_COMPLETED)
+            self.assertTrue(store.free_slot(pop_res.slot_id))
+            self.assertIsNone(store.wait_next_encode(timeout_s=0.0))
+
             st = store.stats()
             self.assertGreater(st["arena_peak_payload_bytes"], 0)
             self.assertGreaterEqual(st["arena_free_count"], 3)
@@ -1077,6 +1087,99 @@ class TestPinnedStagingPool(unittest.TestCase):
         pool.release(h3)
         for h in held:
             pool.release(h)
+        self.assertEqual(pool.stats()["live_bytes"], 0)
+        pool.clear()
+
+    def test_coalescing_pinned_arena_dynamic_shapes_and_fragmentation_fallback(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.offload.pinned_staging import PinnedStagingPool
+
+        budget = 256 * 1024
+        backend = _FakeCudaBackend()
+        pool = PinnedStagingPool(backend, pin_memory=False, budget_bytes=budget, raw_quota_bytes=64 * 1024)
+
+        # Dynamic MoE-style sizes all served from a single contiguous arena allocation (misses == 1).
+        handles = [
+            pool.acquire((6 * 1024,), torch.bfloat16, 12 * 1024),
+            pool.acquire((10 * 1024,), torch.bfloat16, 20 * 1024),
+            pool.acquire((14 * 1024,), torch.bfloat16, 28 * 1024),
+            pool.acquire((16 * 1024,), torch.bfloat16, 32 * 1024),
+            pool.acquire((32 * 1024,), torch.bfloat16, 64 * 1024),
+        ]
+        self.assertEqual(pool.stats()["misses"], 1)
+        self.assertLessEqual(pool.stats()["peak_live_bytes"], budget)
+        # Non-LIFO release must coalesce back into a single full 256 KiB span.
+        for idx in (2, 0, 4, 1, 3):
+            pool.release(handles[idx])
+        self.assertEqual(pool.stats()["live_bytes"], 0)
+        full = pool.acquire((128 * 1024,), torch.bfloat16, budget)
+        self.assertEqual(pool.stats()["misses"], 1)
+        pool.release(full)
+
+        # Fragmentation guard: allocate four 64 KiB spans, free #0 and #2 (two non-adjacent 64 KiB holes).
+        blocks = [pool.acquire((32 * 1024,), torch.bfloat16, 64 * 1024) for _ in range(4)]
+        pool.release(blocks[0])
+        pool.release(blocks[2])
+        # Total live is 128 KiB, reserve_fraction=0.25 -> spec_limit=192 KiB, but max contiguous span is 64 KiB!
+        self.assertFalse(pool.can_acquire_speculative(96 * 1024, reserve_fraction=0.25))
+        self.assertIsNone(pool.try_acquire_speculative((48 * 1024,), torch.bfloat16, 96 * 1024, reserve_fraction=0.25))
+        self.assertTrue(pool.can_acquire_speculative(64 * 1024, reserve_fraction=0.25))
+
+        # Blocked demand acquire under fragmentation falls back cleanly to a slab after timeout without deadlock.
+        fb = pool.acquire(
+            (48 * 1024,),
+            torch.bfloat16,
+            96 * 1024,
+            wait_if_full=True,
+            timeout_s=0.01,
+            can_progress=lambda: False,
+        )
+        self.assertEqual(fb.arena_offset, -1)
+        pool.release(fb)
+        pool.release(blocks[1])
+        pool.release(blocks[3])
+        self.assertEqual(pool.stats()["live_bytes"], 0)
+        pool.clear()
+
+    def test_dual_ended_arena_isolates_short_and_long_lived_buffers(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        from act_cpu_offload.offload.pinned_staging import PinnedStagingPool
+
+        budget = 256 * 1024
+        backend = _FakeCudaBackend()
+        pool = PinnedStagingPool(backend, pin_memory=False, budget_bytes=budget, raw_quota_bytes=64 * 1024)
+
+        d1 = pool.acquire((16 * 1024,), torch.bfloat16, 32 * 1024, is_raw_quota=False)
+        d2 = pool.acquire((16 * 1024,), torch.bfloat16, 32 * 1024, is_raw_quota=False)
+        self.assertEqual(d1.arena_offset, 0)
+        self.assertEqual(d2.arena_offset, 32 * 1024)
+
+        s1 = pool.try_acquire_speculative(
+            (16 * 1024,), torch.bfloat16, 32 * 1024, reserve_fraction=0.25
+        )
+        self.assertIsNotNone(s1)
+        assert s1 is not None
+        r1 = pool.acquire((16 * 1024,), torch.bfloat16, 32 * 1024, is_raw_quota=True)
+        self.assertEqual(s1.arena_offset, budget - 32 * 1024)
+        self.assertEqual(r1.arena_offset, budget - 64 * 1024)
+
+        # Releasing short-lived low-end demand buffers while keeping high-end buffers pinned
+        # coalesces the entire low end back into a single contiguous free span at offset 0.
+        pool.release(d1)
+        pool.release(d2)
+        d3 = pool.acquire((96 * 1024,), torch.bfloat16, 192 * 1024, wait_if_full=False)
+        self.assertEqual(d3.arena_offset, 0)
+        self.assertEqual(pool.stats()["misses"], 1)
+
+        pool.release(d3)
+        pool.release(r1)
+        pool.release(s1)
         self.assertEqual(pool.stats()["live_bytes"], 0)
         pool.clear()
 

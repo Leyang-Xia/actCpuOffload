@@ -215,7 +215,7 @@ struct HostStoreConfig {
     uint32_t adjuster_update_interval = 8;
     double outlier_trigger_ratio = 0.15;
     size_t sample_stride = 32;
-    size_t slice_bytes = 2u * 1024u * 1024u;  // 2 MiB slice granularity
+    size_t slice_bytes = size_t{2} * 1024u * 1024u;  // 2 MiB slice granularity
     bool fallback_on_expansion = true;
     NtStorePolicy nt_store_policy = NtStorePolicy::Auto;
     size_t nt_store_llc_bytes = 0;  // 0 = auto-detect host LLC (fallback 64 MiB)
@@ -307,6 +307,7 @@ class CompressedHostStore {
     bool cancel_job(uint64_t job_id);
 
     EncodeJobResult wait_encode(uint64_t job_id);
+    bool wait_next_encode(uint64_t* out_job_id, EncodeJobResult* out_result, double timeout_s = 0.01);
     DecodeJobResult wait_decode(uint64_t job_id);
     void wait_idle();
 
@@ -320,6 +321,11 @@ class CompressedHostStore {
     size_t num_workers() const { return threads_.size(); }
 
    private:
+    struct SliceScratch {
+        std::unique_ptr<uint8_t[]> data;
+        size_t cap = 0;
+    };
+
     struct Job {
         uint64_t id = 0;
         bool is_encode = true;
@@ -362,7 +368,7 @@ class CompressedHostStore {
         const uint8_t* dec_invalid_exp = nullptr;
 
         std::vector<uint32_t> local_block_exc;
-        std::vector<std::unique_ptr<uint8_t[]>> slice_exc_bufs;
+        std::vector<SliceScratch> slice_exc_bufs;
         std::vector<uint32_t> slice_exc_counts;
         std::atomic<size_t> global_exc{0};
 
@@ -386,6 +392,10 @@ class CompressedHostStore {
     void init_decode_job(const std::shared_ptr<Job>& job);
     void finalize_decode_job(const std::shared_ptr<Job>& job);
     void mark_job_done(const std::shared_ptr<Job>& job);
+    SliceScratch acquire_slice_scratch(size_t min_bytes);
+    void release_slice_scratch(std::vector<SliceScratch>& bufs);
+
+    static constexpr size_t kMaxCachedScratchBufs = 64;
 
     const HostStoreConfig config_;
     size_t effective_llc_bytes_ = 0;
@@ -396,13 +406,18 @@ class CompressedHostStore {
     mutable std::mutex jobs_mtx_;
     std::condition_variable jobs_cv_;
     std::condition_variable idle_cv_;
+    std::condition_variable completed_encode_cv_;
     std::vector<std::shared_ptr<Job>> active_jobs_;
     std::unordered_map<uint64_t, std::shared_ptr<Job>> job_map_;
+    std::deque<uint64_t> completed_encode_ids_;
     uint64_t next_job_id_ = 1;
     uint64_t next_seq_ = 1;
     size_t pending_or_running_jobs_ = 0;
     bool stop_ = false;
     std::vector<std::thread> threads_;
+
+    std::mutex scratch_mtx_;
+    std::vector<SliceScratch> scratch_free_;
 
     mutable std::mutex stats_mtx_;
     StoreRuntimeStats stats_;
@@ -512,6 +527,11 @@ uint64_t actr_submit_decode(
 int actr_promote_job(ActrStoreHandle* store, uint64_t job_id, int new_tier, double deadline_ms);
 int actr_cancel_job(ActrStoreHandle* store, uint64_t job_id);
 ActrEncodeResult actr_wait_encode(ActrStoreHandle* store, uint64_t job_id);
+int actr_store_wait_next_encode(
+    ActrStoreHandle* store,
+    double timeout_s,
+    uint64_t* out_job_id,
+    ActrEncodeResult* out_result);
 ActrDecodeResult actr_wait_decode(ActrStoreHandle* store, uint64_t job_id);
 void actr_wait_idle(ActrStoreHandle* store);
 int actr_free_slot(ActrStoreHandle* store, uint64_t slot_id);
