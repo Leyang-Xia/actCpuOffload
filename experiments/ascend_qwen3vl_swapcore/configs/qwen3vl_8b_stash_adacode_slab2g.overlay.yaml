@@ -1,0 +1,35 @@
+# Controlled-variable overlay for Qwen3-VL 8B on MindSpeed MM (FSDP2, NON_MEGATRON=true).
+# Role: Round 2 Default-Pool Retention Measurement — same as adacode_ondemand EXCEPT
+#       cpu_arena_slab_size_mb: 2048 (MindSpeed MM default 2 GiB SlabArena).
+#       Measures how standard 2 GiB slab retention (hole not reused until slab refcount == 0)
+#       masks or delays host-memory savings compared to cpu_arena_slab_size_mb: null.
+#
+# Verify exact MindSpeed MM field names before applying via:
+#   python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py --repo-root /path/to/MindSpeed-MM
+
+features:
+  # Controlled variables: explicitly keep orthogonal offload/recompute/quantization features disabled.
+  fsdp2_cpu_offload_policy: false       # Disable FSDP2 CPUOffloadPolicy (parameter/gradient offload)
+  adamw_swap: false                     # Disable AdamWSwap (optimizer state host offload)
+  op_replay: false                      # Disable OpReplay (selective activation recomputation)
+  device_payload_quantization: false    # Disable device-side payload quantization (lossless CPU AdaCode only)
+
+  activation_offload_plan:
+    impl: stash                         # MindSpeed MM SwapCore activation stash hook
+    capacity_mb: 0                      # 0 MiB device cache budget -> offload all eligible saved activations
+    enable_prefetch: false              # Phase A synchronous path
+    cpu_arena_slab_size_mb: 2048        # Default 2 GiB SlabArena: quantifies slab-level retention vs on-demand
+    cpu_compression:
+      enabled: true                     # Enable lossless CPU-side AdaCode compression
+      codec: adacode                    # ADAC v1 lossless BF16 codec
+      storage_mode: cpu_bytes           # Phase A storage: standalone compressed bytearray after pinned release
+      codec_threads: 1                  # Rank-safe 1 thread/rank on 8-NPU Kunpeng nodes
+      selector: contiguous_opt          # Contiguous exponent-window selector
+      block_shift: 10                   # 1024-element block granularity
+      min_tensor_bytes: 4096            # Bypass tensors < 4 KiB
+      min_net_saving_ratio: 0.05        # Require >= 5% net saving after metadata
+      min_net_saving_bytes: 0
+      sample_stride: 32
+      prior_recalibrate_interval: 16
+      prior_outlier_trigger: 0.15
+      verify_roundtrip: false

@@ -1,0 +1,34 @@
+# Controlled-variable overlay for Qwen3-VL 8B on MindSpeed MM (FSDP2, NON_MEGATRON=true).
+# Role: Round 1 AdaCode A/B — SwapCore activation stash WITH lossless CPU AdaCode compression,
+#       on-demand pinned staging (cpu_arena_slab_size_mb: null), and compressed cpu_bytes storage.
+#
+# Verify exact MindSpeed MM field names before applying via:
+#   python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py --repo-root /path/to/MindSpeed-MM
+
+features:
+  # Controlled variables: explicitly keep orthogonal offload/recompute/quantization features disabled
+  # so AdaCode CPU compression net saving and overhead are isolated cleanly.
+  fsdp2_cpu_offload_policy: false       # Disable FSDP2 CPUOffloadPolicy (parameter/gradient offload)
+  adamw_swap: false                     # Disable AdamWSwap (optimizer state host offload)
+  op_replay: false                      # Disable OpReplay (selective activation recomputation)
+  device_payload_quantization: false    # Disable device-side payload quantization (lossless CPU AdaCode only)
+
+  activation_offload_plan:
+    impl: stash                         # MindSpeed MM SwapCore activation stash hook
+    capacity_mb: 0                      # 0 MiB device cache budget -> offload all eligible saved activations
+    enable_prefetch: false              # Phase A synchronous path (prefetch disabled for clean A/B)
+    cpu_arena_slab_size_mb: null        # On-demand pinned staging slot released immediately after encode
+    cpu_compression:
+      enabled: true                     # Enable lossless CPU-side AdaCode compression
+      codec: adacode                    # ADAC v1 lossless BF16 exponent-window + packed-mantissa codec
+      storage_mode: cpu_bytes           # Phase A storage: standalone compressed bytearray after pinned release
+      codec_threads: 1                  # Rank-safe 1 thread/rank on 8-NPU Kunpeng nodes (avoid 8x oversubscription)
+      selector: contiguous_opt          # Contiguous exponent-window selector (resists outlier spikes)
+      block_shift: 10                   # 1024-element block granularity (2 KiB BF16 per block)
+      min_tensor_bytes: 4096            # Bypass tiny tensors (< 4 KiB) where metadata/call cost outweighs gain
+      min_net_saving_ratio: 0.05        # Require >= 5% net saving after metadata; else fallback to raw
+      min_net_saving_bytes: 0           # Minimum absolute byte saving threshold
+      sample_stride: 32                 # Sample stride for per-site ActcPrior calibration
+      prior_recalibrate_interval: 16    # Recalibrate cached site prior every 16 calls
+      prior_outlier_trigger: 0.15       # Trigger immediate prior recalibration if exception ratio exceeds 15%
+      verify_roundtrip: false           # Set true only during bring-up/debug to assert decode == input

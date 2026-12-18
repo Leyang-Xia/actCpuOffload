@@ -1,0 +1,21 @@
+# Controlled-variable overlay for Qwen3-VL 8B on MindSpeed MM (FSDP2, NON_MEGATRON=true).
+# Role: Round 1 Baseline — SwapCore activation stash WITHOUT CPU compression, on-demand pinned pool.
+#
+# Verify exact MindSpeed MM field names before applying via:
+#   python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py --repo-root /path/to/MindSpeed-MM
+
+features:
+  # Controlled variables: explicitly keep orthogonal offload/recompute/quantization features disabled
+  # so SwapCore activation stash behavior is isolated cleanly.
+  fsdp2_cpu_offload_policy: false       # Disable FSDP2 CPUOffloadPolicy (parameter/gradient offload)
+  adamw_swap: false                     # Disable AdamWSwap (optimizer state host offload)
+  op_replay: false                      # Disable OpReplay (selective activation recomputation)
+  device_payload_quantization: false    # Disable device-side payload quantization
+
+  activation_offload_plan:
+    impl: stash                         # MindSpeed MM SwapCore activation stash hook
+    capacity_mb: 0                      # 0 MiB device cache budget -> offload all eligible saved activations
+    enable_prefetch: false              # Phase A synchronous path (prefetch disabled for clean A/B)
+    cpu_arena_slab_size_mb: null        # On-demand pinned host allocation (freed immediately on release)
+    cpu_compression:
+      enabled: false                    # Baseline: store uncompressed BF16 host buffers
