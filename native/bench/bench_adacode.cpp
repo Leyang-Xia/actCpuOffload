@@ -87,7 +87,7 @@ int main() {
     const double raw_gb = static_cast<double>(kElements * 2ull) / 1e9;
 
     std::vector<Workload> workloads;
-    for (const std::string& name : {"rmsnorm", "swiglu", "relu_sparse", "moe_expert", "random_noise"}) {
+    for (const char* name : {"rmsnorm", "swiglu", "relu_sparse", "moe_expert", "random_noise"}) {
         workloads.push_back(make_workload(name, kElements, 42));
     }
 

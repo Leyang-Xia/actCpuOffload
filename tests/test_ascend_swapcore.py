@@ -6,6 +6,7 @@ import os
 from typing import Any
 import unittest
 from unittest import mock
+import warnings
 
 import torch
 
@@ -128,13 +129,56 @@ class TestAscendLayout(unittest.TestCase):
 class TestSwapCodec(unittest.TestCase):
     def test_rank_safe_threads_and_config_from_dict(self) -> None:
         self.assertEqual(resolve_rank_safe_threads(3), 3)
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "LOCAL_WORLD_SIZE",
+                "ASCEND_LOCAL_WORLD_SIZE",
+                "SLURM_NTASKS_PER_NODE",
+                "OMPI_COMM_WORLD_LOCAL_SIZE",
+                "PMI_LOCAL_SIZE",
+                "WORLD_SIZE",
+            }
+        }
         with (
-            mock.patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "8"}, clear=False),
+            mock.patch.dict(os.environ, {**clean_env, "LOCAL_WORLD_SIZE": "8"}, clear=True),
             mock.patch("os.cpu_count", return_value=128),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            self.assertEqual(resolve_rank_safe_threads(0), 4)
+            self.assertEqual(len(caught), 0)
+
+        for local_var in ("ASCEND_LOCAL_WORLD_SIZE", "SLURM_NTASKS_PER_NODE"):
+            with (
+                mock.patch.dict(os.environ, {**clean_env, local_var: "8"}, clear=True),
+                mock.patch("os.cpu_count", return_value=128),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
+                self.assertEqual(resolve_rank_safe_threads(0), 4)
+                self.assertEqual(len(caught), 0)
+
+        with (
+            mock.patch.dict(os.environ, {**clean_env, "LOCAL_WORLD_SIZE": "8", "WORLD_SIZE": "64"}, clear=True),
+            mock.patch("os.cpu_count", return_value=128),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            self.assertEqual(resolve_rank_safe_threads(0), 4)
+            self.assertEqual(len(caught), 0)
+
+        with (
+            mock.patch.dict(os.environ, {**clean_env, "WORLD_SIZE": "8"}, clear=True),
+            mock.patch("os.cpu_count", return_value=128),
+            self.assertWarns(RuntimeWarning),
         ):
             self.assertEqual(resolve_rank_safe_threads(0), 4)
+
         with (
-            mock.patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "8"}, clear=False),
+            mock.patch.dict(os.environ, {**clean_env, "LOCAL_WORLD_SIZE": "8"}, clear=True),
             mock.patch("os.cpu_count", return_value=16),
         ):
             self.assertEqual(resolve_rank_safe_threads(0), 1)

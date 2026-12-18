@@ -10,6 +10,7 @@ import os
 import threading
 import time
 from typing import Any
+import warnings
 
 from ..codecs.adacode import ADAC_HEADER_SIZE
 from .layout import TensorLayoutDesc
@@ -30,14 +31,38 @@ def resolve_rank_safe_threads(requested: int = 1) -> int:
     if req > 0:
         return req
     local_world = 1
-    for env_key in ("LOCAL_WORLD_SIZE", "WORLD_SIZE"):
+    found_local = False
+    for env_key in (
+        "LOCAL_WORLD_SIZE",
+        "ASCEND_LOCAL_WORLD_SIZE",
+        "SLURM_NTASKS_PER_NODE",
+        "OMPI_COMM_WORLD_LOCAL_SIZE",
+        "PMI_LOCAL_SIZE",
+    ):
         raw = os.environ.get(env_key)
         if raw is not None:
             try:
                 parsed = int(raw)
                 if parsed > 0:
                     local_world = parsed
+                    found_local = True
                     break
+            except ValueError:
+                pass
+    if not found_local:
+        raw_world = os.environ.get("WORLD_SIZE")
+        if raw_world is not None:
+            try:
+                parsed = int(raw_world)
+                if parsed > 0:
+                    warnings.warn(
+                        f"LOCAL_WORLD_SIZE is unset; falling back to global WORLD_SIZE={parsed} "
+                        "for codec_threads sizing. On multi-node runs this may under-allocate threads; "
+                        "export LOCAL_WORLD_SIZE or pass an explicit codec_threads.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    local_world = parsed
             except ValueError:
                 pass
     cpu_count = os.cpu_count() or 1

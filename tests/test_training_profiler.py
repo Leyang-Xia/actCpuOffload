@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import sys
 import unittest
@@ -13,13 +14,19 @@ try:
 except ImportError:
     HAS_TORCH = False
 
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+HAS_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 
-@unittest.skipUnless(HAS_TORCH, "PyTorch is required for training profiler tests")
+@unittest.skipUnless(
+    HAS_TORCH and HAS_NUMPY and HAS_TRANSFORMERS,
+    "PyTorch, NumPy, and transformers are required for training profiler tests",
+)
 class TestTrainingProfiler(unittest.TestCase):
     def test_saved_tensors_weight_exclusion_dedup_and_offload(self) -> None:
         from run_training_activation_adacode import (

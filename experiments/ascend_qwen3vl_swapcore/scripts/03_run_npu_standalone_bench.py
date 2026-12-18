@@ -1195,6 +1195,17 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--layers, --seq-len, --hidden-size, --steps must be >= 1 and --warmup >= 0")
 
     device_type, device, backend, torch_mod = _get_backend_and_device(args.device)
+    pinned_memory_verified: bool | None = None
+    pinned_probe_error: str | None = None
+    if device_type in ("npu", "cuda"):
+        try:
+            probe = backend.empty_pinned((16,), torch_mod.uint8, True)
+            is_pinned_fn = getattr(probe, "is_pinned", None)
+            pinned_memory_verified = bool(is_pinned_fn()) if callable(is_pinned_fn) else None
+        except Exception as exc:
+            pinned_memory_verified = False
+            pinned_probe_error = str(exc)
+
     try:
         from act_cpu_offload.codecs.native_adacode import simd_backend_name
 
@@ -1232,6 +1243,8 @@ def main(argv: list[str] | None = None) -> int:
         "device": str(device),
         "torch_version": str(getattr(torch_mod, "__version__", "unknown")),
         "simd_backend": simd_backend,
+        "pinned_memory_verified": pinned_memory_verified,
+        "pinned_probe_error": pinned_probe_error,
         "cpu_count": os.cpu_count() or 1,
         "config": {
             "layers": args.layers,

@@ -25,6 +25,7 @@ from .device_backend import (
     CpuRuntimeBackend,
     _normalize_device_type_spec,
     is_npu_available,
+    resolve_cuda_preferred_device_type,
     resolve_device_type,
 )
 from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
@@ -352,10 +353,11 @@ class AsyncCudaAdaCodeOffload:
 
     def _runtime(self) -> Any:
         if self._backend is None:
-            if self.device_type == "auto":
-                resolved = "npu" if is_npu_available() else "cuda"
-            else:
-                resolved = resolve_device_type(self.device_type)
+            resolved = resolve_cuda_preferred_device_type(
+                self.device_type,
+                model=self.model,
+                npu_probe=is_npu_available,
+            )
             if resolved == "npu":
                 self._backend = AscendNpuRuntimeBackend()
             elif resolved == "cpu":

@@ -9,7 +9,8 @@ import resource
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
+import warnings
 
 _PROC_STATUS_PATH = Path("/proc/self/status")
 _VALID_BASE_DEVICES = frozenset({"auto", "npu", "cuda", "cpu"})
@@ -89,6 +90,35 @@ def resolve_device_type(device_type: str = "auto", torch_mod: Any = None) -> str
     if _is_cuda_available(torch_mod):
         return "cuda"
     return "cpu"
+
+
+def resolve_cuda_preferred_device_type(
+    device_type: str = "auto",
+    *,
+    model: Any = None,
+    npu_probe: Callable[[], bool] | None = None,
+    torch_mod: Any = None,
+) -> str:
+    """Resolve device type for CUDA-first offload classes, inspecting model params first."""
+    base = _normalize_device_type_spec(device_type)
+    if base != "auto":
+        return base
+    if model is not None:
+        params_fn = getattr(model, "parameters", None)
+        if callable(params_fn):
+            try:
+                for param in params_fn():
+                    dev_type = getattr(getattr(param, "device", None), "type", None)
+                    if dev_type in ("cuda", "npu"):
+                        return str(dev_type)
+            except Exception:
+                pass
+    if _is_cuda_available(torch_mod):
+        return "cuda"
+    probe = is_npu_available if npu_probe is None else npu_probe
+    if probe():
+        return "npu"
+    return "cuda"
 
 
 def _parse_proc_status_rss(text: str) -> tuple[int | None, int | None]:
@@ -197,7 +227,7 @@ class AscendNpuRuntimeBackend:
 
     default_device_type = "npu"
 
-    def __init__(self, torch_mod: Any = None) -> None:
+    def __init__(self, torch_mod: Any = None, *, allow_unpinned_fallback: bool = False) -> None:
         if torch_mod is None:
             import torch
 
@@ -207,6 +237,8 @@ class AscendNpuRuntimeBackend:
             except Exception:
                 pass
         self.torch = torch_mod
+        self.allow_unpinned_fallback = bool(allow_unpinned_fallback)
+        self.pin_fallback_count = 0
 
     def require_device(self) -> None:
         if not is_npu_available(self.torch):
@@ -240,7 +272,26 @@ class AscendNpuRuntimeBackend:
         return self.torch.npu.stream(stream)
 
     def empty_pinned(self, shape: tuple[int, ...], dtype: Any, pin_memory: bool) -> Any:
-        return self.torch.empty(shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
+        if not pin_memory:
+            return self.torch.empty(shape, dtype=dtype, device="cpu", pin_memory=False)
+        try:
+            return self.torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        except RuntimeError as exc:
+            if self.allow_unpinned_fallback:
+                self.pin_fallback_count += 1
+                warnings.warn(
+                    f"Ascend NPU pinned host allocation failed for shape={shape}, dtype={dtype} ({exc}); "
+                    "falling back to unpinned CPU memory (DMA will block and pinned metrics are invalid).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return self.torch.empty(shape, dtype=dtype, device="cpu", pin_memory=False)
+            raise RuntimeError(
+                f"Ascend NPU pinned host allocation failed for shape={shape}, dtype={dtype}: {exc}. "
+                "Verify torch.npu.set_device(...) was called, check 'ulimit -l' (memlock) and CANN host "
+                "pinned limits, or construct AscendNpuRuntimeBackend(allow_unpinned_fallback=True) for "
+                "functional debugging only."
+            ) from exc
 
     def empty_device(self, shape: tuple[int, ...], dtype: Any, device: Any) -> Any:
         return self.torch.empty(shape, dtype=dtype, device=device)

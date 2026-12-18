@@ -9,6 +9,7 @@ import types
 from typing import Any
 import unittest
 from unittest import mock
+import warnings
 
 from act_cpu_offload.offload import (
     AscendNpuRuntimeBackend,
@@ -294,6 +295,7 @@ class TestAscendNpuRuntimeBackendAndIntegration(unittest.TestCase):
             return real_cls(torch_mod=mock_torch if torch_mod is None else torch_mod)
 
         with (
+            mock.patch("act_cpu_offload.offload.device_backend._is_cuda_available", return_value=False),
             mock.patch("act_cpu_offload.offload.cuda_adacode.is_npu_available", return_value=True),
             mock.patch(
                 "act_cpu_offload.offload.cuda_adacode.AscendNpuRuntimeBackend",
@@ -304,6 +306,7 @@ class TestAscendNpuRuntimeBackendAndIntegration(unittest.TestCase):
             self.assertIsInstance(sync_off._runtime(), real_cls)
 
         with (
+            mock.patch("act_cpu_offload.offload.device_backend._is_cuda_available", return_value=False),
             mock.patch("act_cpu_offload.offload.async_cuda_adacode.is_npu_available", return_value=True),
             mock.patch(
                 "act_cpu_offload.offload.async_cuda_adacode.AscendNpuRuntimeBackend",
@@ -316,6 +319,7 @@ class TestAscendNpuRuntimeBackendAndIntegration(unittest.TestCase):
             self.assertEqual(be.default_device_type, "npu")
 
         with (
+            mock.patch("act_cpu_offload.offload.device_backend._is_cuda_available", return_value=False),
             mock.patch("act_cpu_offload.offload.chunk_session.is_npu_available", return_value=True),
             mock.patch(
                 "act_cpu_offload.offload.chunk_session.AscendNpuRuntimeBackend",
@@ -371,6 +375,69 @@ class TestAscendNpuRuntimeBackendAndIntegration(unittest.TestCase):
         with mock.patch.object(npu_backend, "current_stream", wraps=npu_backend.current_stream) as cur_spy:
             adapter._on_backpressure()
             cur_spy.assert_called_once_with("npu")
+
+    def test_ascend_empty_pinned_error_and_explicit_fallback(self) -> None:
+        mock_torch = _make_mock_torch(npu_available=True, cuda_available=False)
+
+        def flaky_empty(shape: Any, dtype: Any = None, device: str = "cpu", pin_memory: bool = False) -> Any:
+            if pin_memory:
+                raise RuntimeError("aclrtMallocHost failed")
+            return (shape, dtype, device, pin_memory)
+
+        mock_torch.empty = flaky_empty
+
+        strict_be = AscendNpuRuntimeBackend(torch_mod=mock_torch)
+        with self.assertRaises(RuntimeError) as ctx:
+            strict_be.empty_pinned((8,), "bfloat16", True)
+        self.assertIn("ulimit -l", str(ctx.exception))
+        self.assertIn("allow_unpinned_fallback=True", str(ctx.exception))
+        self.assertEqual(strict_be.empty_pinned((8,), "bfloat16", False), ((8,), "bfloat16", "cpu", False))
+
+        fallback_be = AscendNpuRuntimeBackend(torch_mod=mock_torch, allow_unpinned_fallback=True)
+        with self.assertWarns(RuntimeWarning):
+            buf = fallback_be.empty_pinned((8,), "bfloat16", True)
+        self.assertEqual(fallback_be.pin_fallback_count, 1)
+        self.assertEqual(buf, ((8,), "bfloat16", "cpu", False))
+
+    def test_cuda_first_auto_ignores_stray_npu_and_honors_model_device(self) -> None:
+        mock_torch = _make_mock_torch(npu_available=True, cuda_available=True)
+        real_npu_cls = AscendNpuRuntimeBackend
+
+        def make_npu_backend(torch_mod: Any = None) -> AscendNpuRuntimeBackend:
+            return real_npu_cls(torch_mod=mock_torch if torch_mod is None else torch_mod)
+
+        fake_npu_model = types.SimpleNamespace(
+            parameters=lambda: [types.SimpleNamespace(device=types.SimpleNamespace(type="npu"))]
+        )
+
+        with (
+            mock.patch("act_cpu_offload.offload.device_backend._is_cuda_available", return_value=True),
+            mock.patch("act_cpu_offload.offload.cuda_adacode.is_npu_available", return_value=True),
+            mock.patch("act_cpu_offload.offload.async_cuda_adacode.is_npu_available", return_value=True),
+            mock.patch("act_cpu_offload.offload.chunk_session.is_npu_available", return_value=True),
+            mock.patch("act_cpu_offload.offload.cuda_adacode.AscendNpuRuntimeBackend", side_effect=make_npu_backend),
+            mock.patch(
+                "act_cpu_offload.offload.async_cuda_adacode.AscendNpuRuntimeBackend", side_effect=make_npu_backend
+            ),
+            mock.patch("act_cpu_offload.offload.chunk_session.AscendNpuRuntimeBackend", side_effect=make_npu_backend),
+        ):
+            sync_cuda = CudaAdaCodeOffload(object(), mode="resident", device_type="auto")
+            self.assertIsInstance(sync_cuda._runtime(), _CudaRuntimeBackend)
+
+            async_cuda = AsyncCudaAdaCodeOffload(object(), mode="async_raw", device_type="auto")
+            self.assertIsInstance(async_cuda._runtime(), _CudaRuntimeBackend)
+
+            sess_cuda = ChunkCodecSession(mode="raw", device_type="auto")
+            self.assertIsInstance(sess_cuda._runtime(), _CudaRuntimeBackend)
+
+            sync_explicit = CudaAdaCodeOffload(object(), mode="resident", device_type="npu")
+            self.assertIsInstance(sync_explicit._runtime(), real_npu_cls)
+
+            sync_model_npu = CudaAdaCodeOffload(fake_npu_model, mode="resident", device_type="auto")
+            self.assertIsInstance(sync_model_npu._runtime(), real_npu_cls)
+
+            async_model_npu = AsyncCudaAdaCodeOffload(fake_npu_model, mode="async_raw", device_type="auto")
+            self.assertIsInstance(async_model_npu._runtime(), real_npu_cls)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # Ascend 910B + Kunpeng ARM64 SwapCore Experiment Kit (Qwen3-VL 8B)
 
+> **Scope Notice (Phase A)**: This kit provides the preflight probe, `ARM64-NEON` native build/bench script, `MindSpeed-MM` AST inspector, standalone NPU/CPU SwapCore reference gate, controlled-variable YAML overlays, and A/B log/JSON parser. It **does not** contain upstream `MindSpeed-MM` 4-file source patches, and **no Ascend 910B real-machine training numbers exist yet** (`288 MiB/rank` / `2.25 GiB` across 8 ranks are design estimates; real integration and metrics are collected in intranet Stage 2–4).
+
 Standalone preflight, native ARM64-NEON build/benchmark, MindSpeed MM AST audit, NPU SwapCore lossless A/B gate, and multi-rank log/JSON parser for validating AdaCode activation compression on MindSpeed MM FSDP2 (`NON_MEGATRON=true`).
 
 ## Directory Layout

@@ -138,6 +138,8 @@ PYTHONPATH=src python3 scripts/run_megatron_fgao_seam_smoke.py
 
 ## 昇腾 910B + 鲲鹏 ARM64 迁移与 MindSpeed MM SwapCore 试验
 
+> **交付范围边界（Phase A）**：本分支提供 **Kunpeng ARM64-NEON 原生可移植层、NPU 设备抽象、可执行 SwapCore 参考运行时（`src/act_cpu_offload/ascend/`）、独立门禁/巡检/解析套件及内网交接手册**；**不包含**上游 `MindSpeed-MM` 四文件接线补丁，且**尚无昇腾 910B 真机训练实测数字**（`288 MiB/rank`、`2.25 GiB / 8 ranks` 等为设计容量估算，真机接线与指标验证将在内网 Stage 2–4 完成）。
+
 面向 **Kunpeng 920 (`ARM64-NEON`) + 8× Ascend 910B CANN (`torch_npu`) + MindSpeed MM FSDP2 (`NON_MEGATRON=true`)** 的激活无损压缩迁移路线已经落地在 `pyproject.toml`（已兼容 `Python >= 3.10`）、`native/CMakeLists.txt`（新增 `ACT_CODEC_ENABLE_MARCH_NATIVE`）、`src/act_cpu_offload/offload/device_backend.py`、`src/act_cpu_offload/ascend/` 与 [experiments/ascend_qwen3vl_swapcore/](experiments/ascend_qwen3vl_swapcore/README.md)。
 
 - **架构与四文件改造蓝图**：[docs/ascend/migration_architecture.md](docs/ascend/migration_architecture.md)
