@@ -19,6 +19,13 @@ import time
 from typing import Any
 
 from ..codecs.adacode import ADAC_HEADER_SIZE
+from .device_backend import (
+    AscendNpuRuntimeBackend,
+    CpuRuntimeBackend,
+    _normalize_device_type_spec,
+    is_npu_available,
+    resolve_device_type,
+)
 from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
 
 MODES = ("resident", "raw", "adacode")
@@ -120,6 +127,8 @@ class CudaAdaCodeOffload:
         use_nt_stores: bool | None = None,
         nt_store_llc_bytes: int = 0,
         codec_threads: int = 0,
+        device_type: str = "auto",
+        _backend: Any = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
@@ -138,6 +147,8 @@ class CudaAdaCodeOffload:
         self.use_nt_stores = self.nt_store_policy == "on"
         self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self.codec_threads = int(codec_threads)
+        self.device_type = _normalize_device_type_spec(device_type)
+        self._backend = _backend
         self.codec: Any = None
         self._store: Any = None
         self._staging_pool: PinnedStagingPool | None = None
@@ -171,13 +182,27 @@ class CudaAdaCodeOffload:
             )
         return self._store
 
+    def _runtime(self) -> Any:
+        if self._backend is None:
+            if self.device_type == "auto":
+                resolved = "npu" if is_npu_available() else "cuda"
+            else:
+                resolved = resolve_device_type(self.device_type)
+            if resolved == "npu":
+                self._backend = AscendNpuRuntimeBackend()
+            elif resolved == "cpu":
+                self._backend = CpuRuntimeBackend()
+            else:
+                from .async_cuda_adacode import _CudaRuntimeBackend
+
+                self._backend = _CudaRuntimeBackend()
+        return self._backend
+
     def _ensure_staging_pool(self) -> PinnedStagingPool:
         if self._staging_pool is None:
-            import torch
-
             # Sync offload does not move raw buffers asynchronously during forward, so keep slab reuse unbounded.
             self._staging_pool = PinnedStagingPool(
-                _SyncPinBackend(torch),
+                self._runtime(),
                 pin_memory=self.pin_memory,
                 budget_bytes=0,
             )
@@ -211,18 +236,19 @@ class CudaAdaCodeOffload:
             self._param_ptrs.add(int(buffer.untyped_storage().data_ptr()))
 
     def _cpu_copy(self, tensor: Any) -> Any:
-        import torch
+        backend = self._runtime()
+        torch = backend.torch
 
         source = tensor.detach().contiguous()
         if self.pin_memory:
-            target = torch.empty_like(source, device="cpu", pin_memory=True)
-            target.copy_(source, non_blocking=True)
-            torch.cuda.current_stream(tensor.device).synchronize()
+            target = backend.empty_pinned(tuple(int(d) for d in source.shape), source.dtype, True)
+            backend.copy_async(target, source)
+            backend.stream_synchronize(backend.current_stream(tensor.device))
             return target
         return source.to(device="cpu")
 
     def _cpu_copy_pooled(self, tensor: Any) -> PinnedBufferHandle:
-        import torch
+        backend = self._runtime()
 
         pool = self._ensure_staging_pool()
         source = tensor.detach().contiguous()
@@ -231,7 +257,7 @@ class CudaAdaCodeOffload:
         handle = pool.acquire(shape, source.dtype, raw_bytes, wait_if_full=True)
         try:
             handle.tensor.copy_(source, non_blocking=bool(self.pin_memory))
-            torch.cuda.current_stream(tensor.device).synchronize()
+            backend.stream_synchronize(backend.current_stream(tensor.device))
         except BaseException:
             pool.release(handle)
             raise
@@ -252,11 +278,12 @@ class CudaAdaCodeOffload:
         )
 
     def _pack(self, tensor: Any) -> tuple[str, Any]:
-        import torch
+        backend = self._runtime()
+        torch = backend.torch
 
         if not isinstance(tensor, torch.Tensor):
             return ("passthrough", tensor)
-        if tensor.device.type != "cuda":
+        if not backend.is_cuda_tensor(tensor):
             self.stats.skipped_non_cuda += 1
             return ("passthrough", tensor)
         ptr = int(tensor.untyped_storage().data_ptr())
@@ -371,7 +398,8 @@ class CudaAdaCodeOffload:
         return ("raw_handle", (cpu_handle, shape, tensor.device, raw_bytes))
 
     def _unpack(self, packed: tuple[str, Any]) -> Any:
-        import torch
+        backend = self._runtime()
+        torch = backend.torch
 
         kind, payload = packed
         if kind == "passthrough":
@@ -381,8 +409,9 @@ class CudaAdaCodeOffload:
             cpu_handle, shape, device, raw_bytes = payload
             pool = self._ensure_staging_pool()
             h2d_start = time.perf_counter()
-            result = cpu_handle.tensor.to(device=device, non_blocking=True).reshape(shape)
-            torch.cuda.current_stream(device).synchronize()
+            result = backend.empty_device(shape, cpu_handle.tensor.dtype, device)
+            backend.copy_async(result, cpu_handle.tensor.reshape(shape))
+            backend.stream_synchronize(backend.current_stream(device))
             self.stats.h2d_time_s += time.perf_counter() - h2d_start
             self.stats.cpu_to_gpu_bytes += raw_bytes
             self._live_raw_handles.pop(id(cpu_handle), None)
@@ -393,8 +422,9 @@ class CudaAdaCodeOffload:
         if kind == "raw":
             cpu, shape, device, raw_bytes = payload
             h2d_start = time.perf_counter()
-            result = cpu.to(device=device, non_blocking=True).reshape(shape)
-            torch.cuda.current_stream(device).synchronize()
+            result = backend.empty_device(shape, cpu.dtype, device)
+            backend.copy_async(result, cpu.reshape(shape))
+            backend.stream_synchronize(backend.current_stream(device))
             self.stats.h2d_time_s += time.perf_counter() - h2d_start
             self.stats.cpu_to_gpu_bytes += raw_bytes
             self._live_pinned -= raw_bytes
@@ -410,8 +440,9 @@ class CudaAdaCodeOffload:
                 self._live_slots.pop(slot_id, None)
                 self.stats.decode_time_s += dec.decode_time_s
                 h2d_start = time.perf_counter()
-                result = dst_handle.tensor.to(device=device, non_blocking=True).reshape(shape)
-                torch.cuda.current_stream(device).synchronize()
+                result = backend.empty_device(shape, torch.bfloat16, device)
+                backend.copy_async(result, dst_handle.tensor.reshape(shape))
+                backend.stream_synchronize(backend.current_stream(device))
                 self.stats.h2d_time_s += time.perf_counter() - h2d_start
             finally:
                 pool.release(dst_handle)
@@ -424,8 +455,10 @@ class CudaAdaCodeOffload:
         values = self._codec().decode(block)
         self.stats.decode_time_s += time.perf_counter() - decode_start
         h2d_start = time.perf_counter()
-        result = _u16_to_bf16(values, shape, device=device)
-        torch.cuda.current_stream(device).synchronize()
+        cpu_t = torch.frombuffer(bytearray(values.tobytes()), dtype=torch.uint16).clone().view(torch.bfloat16).reshape(shape)
+        result = backend.empty_device(shape, torch.bfloat16, device)
+        backend.copy_async(result, cpu_t)
+        backend.stream_synchronize(backend.current_stream(device))
         self.stats.h2d_time_s += time.perf_counter() - h2d_start
         self.stats.cpu_to_gpu_bytes += int(len(values) * 2)
         self._live_compressed -= stored
@@ -435,15 +468,14 @@ class CudaAdaCodeOffload:
     def __enter__(self) -> "CudaAdaCodeOffload":
         self._refresh_parameter_ptrs()
         try:
-            import torch
+            backend = self._runtime()
         except ImportError as exc:  # pragma: no cover - exercised by CLI guard
             raise RuntimeError("PyTorch is required for CUDA AdaCode offload") from exc
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is required for CudaAdaCodeOffload")
+        backend.require_cuda()
         self._ensure_staging_pool()
         if self.use_native_store and self.mode == "adacode" and self.codec is None:
             self._native_store()
-        self._ctx = torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
+        self._ctx = backend.saved_tensors_hooks(self._pack, self._unpack)
         self._ctx.__enter__()
         return self
 

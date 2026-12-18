@@ -19,6 +19,14 @@ from .chunk_session import (
     WarmupCalibrationTable,
 )
 from .cuda_adacode import CudaAdaCodeOffload, OffloadStats
+from .device_backend import (
+    AscendNpuRuntimeBackend,
+    device_memory_stats,
+    get_process_rss_bytes,
+    is_npu_available,
+    resolve_device_backend,
+    resolve_device_type,
+)
 from .megatron_fgao import (
     FGAO_MODES,
     MegatronFGAOAdaCodeAdapter,
@@ -32,6 +40,7 @@ from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
 
 __all__ = [
     "ASYNC_MODES",
+    "AscendNpuRuntimeBackend",
     "AsyncCudaAdaCodeOffload",
     "AsyncHandle",
     "AsyncOffloadStats",
@@ -53,9 +62,14 @@ __all__ = [
     "PrefetchScheduler",
     "PriorityWorkerPool",
     "WarmupCalibrationTable",
+    "device_memory_stats",
     "ensure_nvte_cpu_offload_v1",
+    "get_process_rss_bytes",
     "install_te_cpu_offload_stub",
+    "is_npu_available",
     "patch_megatron_fgao",
+    "resolve_device_backend",
+    "resolve_device_type",
     "resolve_megatron_fgao_module",
     "validate_fgao_compatibility",
 ]

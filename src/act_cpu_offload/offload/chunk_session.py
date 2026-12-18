@@ -14,6 +14,13 @@ from typing import Any
 from ..codecs.adacode import ADAC_HEADER_SIZE
 from .async_cuda_adacode import _CudaRuntimeBackend, _make_storage_weakref
 from .async_pipeline import PriorityWorkerPool
+from .device_backend import (
+    AscendNpuRuntimeBackend,
+    CpuRuntimeBackend,
+    _normalize_device_type_spec,
+    is_npu_available,
+    resolve_device_type,
+)
 from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
 
 CHUNK_MODES = ("resident", "raw", "adacode_strict", "adacode_deadline")
@@ -395,6 +402,7 @@ class ChunkCodecSession:
         nt_store_policy: str | None = None,
         use_nt_stores: bool | None = None,
         nt_store_llc_bytes: int = 0,
+        device_type: str = "auto",
         _backend: Any = None,
     ) -> None:
         if mode not in CHUNK_MODES:
@@ -414,6 +422,7 @@ class ChunkCodecSession:
         self.nt_store_policy = normalize_nt_store_policy(nt_store_policy, use_nt_stores)
         self.use_nt_stores = self.nt_store_policy == "on"
         self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
+        self.device_type = _normalize_device_type_spec(device_type)
         self._backend = _backend
 
         self.calibration = WarmupCalibrationTable(
@@ -489,11 +498,20 @@ class ChunkCodecSession:
 
     def _runtime(self) -> Any:
         if self._backend is None:
-            self._backend = _CudaRuntimeBackend()
+            if self.device_type == "auto":
+                resolved = "npu" if is_npu_available() else "cuda"
+            else:
+                resolved = resolve_device_type(self.device_type)
+            if resolved == "npu":
+                self._backend = AscendNpuRuntimeBackend()
+            elif resolved == "cpu":
+                self._backend = CpuRuntimeBackend()
+            else:
+                self._backend = _CudaRuntimeBackend()
         return self._backend
 
     def _is_real_cuda_backend(self) -> bool:
-        return isinstance(self._runtime(), _CudaRuntimeBackend)
+        return isinstance(self._runtime(), (_CudaRuntimeBackend, AscendNpuRuntimeBackend))
 
     def _timing_enabled(self) -> bool:
         return self.enable_event_timing or not self._is_real_cuda_backend()

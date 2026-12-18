@@ -20,6 +20,13 @@ from .async_pipeline import (
     PriorityWorkerPool,
 )
 from .cuda_adacode import OffloadStats, _bf16_to_u16
+from .device_backend import (
+    AscendNpuRuntimeBackend,
+    CpuRuntimeBackend,
+    _normalize_device_type_spec,
+    is_npu_available,
+    resolve_device_type,
+)
 from .pinned_staging import PinnedBufferHandle, PinnedStagingPool
 
 ASYNC_MODES = ("async_raw", "async_adacode")
@@ -77,14 +84,24 @@ class AsyncOffloadStats(OffloadStats):
 class _CudaRuntimeBackend:
     """Thin wrapper around PyTorch CUDA primitives so logic can also be tested without CUDA."""
 
-    def __init__(self) -> None:
-        import torch
+    default_device_type = "cuda"
 
-        self.torch = torch
+    def __init__(self, torch_mod: Any = None) -> None:
+        if torch_mod is None:
+            import torch
+
+            torch_mod = torch
+        self.torch = torch_mod
+
+    def require_device(self) -> None:
+        self.require_cuda()
 
     def require_cuda(self) -> None:
         if not self.torch.cuda.is_available():
             raise RuntimeError("CUDA is required for AsyncCudaAdaCodeOffload")
+
+    def is_device_tensor(self, tensor: Any) -> bool:
+        return self.is_cuda_tensor(tensor)
 
     def is_cuda_tensor(self, tensor: Any) -> bool:
         return isinstance(tensor, self.torch.Tensor) and tensor.device.type == "cuda"
@@ -98,7 +115,7 @@ class _CudaRuntimeBackend:
     def create_stream(self, device: Any) -> Any:
         return self.torch.cuda.Stream(device=device)
 
-    def create_event(self, *, enable_timing: bool = False) -> Any:
+    def create_event(self, enable_timing: bool = False) -> Any:
         return self.torch.cuda.Event(enable_timing=bool(enable_timing))
 
     def device_context(self, device: Any) -> Any:
@@ -138,11 +155,15 @@ class _CudaRuntimeBackend:
         if event is not None:
             event.synchronize()
 
+    def host_synchronize_event(self, event: Any) -> None:
+        self.event_synchronize(event)
+
     def event_elapsed_s(self, start_event: Any, end_event: Any) -> float:
         return max(0.0, float(start_event.elapsed_time(end_event)) / 1000.0)
 
     def stream_synchronize(self, stream: Any) -> None:
-        stream.synchronize()
+        if stream is not None:
+            stream.synchronize()
 
     def saved_tensors_hooks(self, pack: Any, unpack: Any) -> Any:
         return self.torch.autograd.graph.saved_tensors_hooks(pack, unpack)
@@ -249,6 +270,7 @@ class AsyncCudaAdaCodeOffload:
         use_nt_stores: bool | None = None,
         nt_store_llc_bytes: int = 0,
         use_native_store: bool = True,
+        device_type: str = "auto",
         _backend: Any = None,
         _codec: Any = None,
     ) -> None:
@@ -282,6 +304,7 @@ class AsyncCudaAdaCodeOffload:
         self.use_nt_stores = self.nt_store_policy == "on"
         self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self.use_native_store = bool(use_native_store)
+        self.device_type = _normalize_device_type_spec(device_type)
         self._backend = _backend
         self.codec: Any = _codec
         self.stats = AsyncOffloadStats(prefetch_depth=self.prefetch_depth)
@@ -329,11 +352,20 @@ class AsyncCudaAdaCodeOffload:
 
     def _runtime(self) -> Any:
         if self._backend is None:
-            self._backend = _CudaRuntimeBackend()
+            if self.device_type == "auto":
+                resolved = "npu" if is_npu_available() else "cuda"
+            else:
+                resolved = resolve_device_type(self.device_type)
+            if resolved == "npu":
+                self._backend = AscendNpuRuntimeBackend()
+            elif resolved == "cpu":
+                self._backend = CpuRuntimeBackend()
+            else:
+                self._backend = _CudaRuntimeBackend()
         return self._backend
 
     def _is_real_cuda_backend(self) -> bool:
-        return isinstance(self._runtime(), _CudaRuntimeBackend)
+        return isinstance(self._runtime(), (_CudaRuntimeBackend, AscendNpuRuntimeBackend))
 
     def _timing_enabled(self) -> bool:
         return self.enable_event_timing or not self._is_real_cuda_backend()

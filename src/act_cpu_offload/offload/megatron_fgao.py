@@ -30,6 +30,13 @@ from .chunk_session import (
     WarmupCalibrationTable,
     normalize_group_key,
 )
+from .device_backend import (
+    AscendNpuRuntimeBackend,
+    CpuRuntimeBackend,
+    _normalize_device_type_spec,
+    is_npu_available,
+    resolve_device_type,
+)
 from .pinned_staging import PinnedBufferHandle
 
 FGAO_MODES = ("raw", "adacode_strict", "adacode_deadline")
@@ -277,6 +284,7 @@ class MegatronFGAOAdaCodeAdapter:
         nt_store_policy: str | None = None,
         nt_store_llc_bytes: int = 0,
         fgao_module: Any = None,
+        device_type: str = "auto",
         _backend: Any = None,
     ) -> None:
         if mode not in FGAO_MODES:
@@ -299,6 +307,7 @@ class MegatronFGAOAdaCodeAdapter:
         self.use_nt_stores = self.nt_store_policy == "on"
         self.nt_store_llc_bytes = max(0, int(nt_store_llc_bytes))
         self._fgao_module = fgao_module
+        self.device_type = _normalize_device_type_spec(device_type)
         self._backend = _backend
 
         self.calibration = WarmupCalibrationTable(
@@ -379,11 +388,20 @@ class MegatronFGAOAdaCodeAdapter:
 
     def _runtime(self) -> Any:
         if self._backend is None:
-            self._backend = _CudaRuntimeBackend()
+            if self.device_type == "auto":
+                resolved = "npu" if is_npu_available() else "cuda"
+            else:
+                resolved = resolve_device_type(self.device_type)
+            if resolved == "npu":
+                self._backend = AscendNpuRuntimeBackend()
+            elif resolved == "cpu":
+                self._backend = CpuRuntimeBackend()
+            else:
+                self._backend = _CudaRuntimeBackend()
         return self._backend
 
     def _is_real_cuda_backend(self) -> bool:
-        return isinstance(self._runtime(), _CudaRuntimeBackend)
+        return isinstance(self._runtime(), (_CudaRuntimeBackend, AscendNpuRuntimeBackend))
 
     def _create_event(self) -> Any:
         backend = self._runtime()
@@ -601,7 +619,10 @@ class MegatronFGAOAdaCodeAdapter:
             if stream is not None:
                 backend.record_event(d2h_ev, stream)
             else:
-                backend.record_event(d2h_ev, backend.current_stream("cuda"))
+                backend.record_event(
+                    d2h_ev,
+                    backend.current_stream(getattr(backend, "default_device_type", "cuda")),
+                )
             self._enqueue_staging_entries(flush_list, d2h_ev)
 
     def _has_pending_staging_release(self) -> bool:
