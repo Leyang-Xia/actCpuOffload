@@ -229,7 +229,7 @@ stateDiagram-v2
 
 $$\neg \text{raw\_fallback} \;\land\; (\text{allocated\_bytes} + \text{metadata\_bytes}) \le \text{raw\_window\_bytes} \times (1 - \text{min\_net\_saving\_ratio}) \;\land\; (\text{raw\_window\_bytes} - \text{allocated\_bytes} - \text{metadata\_bytes}) \ge \text{min\_net\_saving\_bytes}$$
 
-其中默认 `min_net_saving_ratio = 0.05`（至少净省 5%）、`min_net_saving_bytes = 0`；未达标时立刻调用底层释放（`free_slot` / 丢弃 `payload`）并返回 `(CompressionOutcome.FALLBACK_INSUFFICIENT_SAVING, None)`。在整网有效压缩比汇报（`04_parse_ab_results.py`）中，**分母为原始卸载窗口字节之和，分子同样必须计入 `allocated_bytes + metadata_bytes` 与回退未压缩字节之和**。
+其中默认 `min_net_saving_ratio = 0.05`（至少净省 5%）、`min_net_saving_bytes = 0`；未达标时立刻调用底层释放（`free_slot` / 丢弃 `payload`）并返回 `(CompressionOutcome.FALLBACK_INSUFFICIENT_SAVING, None)`。在整网有效压缩比汇报（[04_parse_ab_results.py](../../experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py)）中，有效压缩比定义为 $\text{CR}_{\text{eff}} = \text{raw\_bytes} / (\text{allocated\_bytes} + \text{metadata\_bytes} + \text{raw\_fallback\_bytes})$，即**分子为原始卸载窗口字节之和，分母必须计入 `allocated_bytes + metadata_bytes` 与回退未压缩字节之和**。
 
 ---
 
