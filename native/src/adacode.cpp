@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -1063,21 +1064,21 @@ bool encode_block_range_impl(
     const uint8x16_t v_base = vdupq_n_u8(base_exp);
     const uint8x16_t v_eff_width = vdupq_n_u8(eff_width);
     const uint8x16_t v_one = vdupq_n_u8(1u);
-    const uint8x16_t v_two = vdupq_n_u8(2u);
+    [[maybe_unused]] const uint8x16_t v_two = vdupq_n_u8(2u);
     const uint8x16_t v_bit_w = vld1q_u8(kLsbBitWeights);
 #elif ACT_CODEC_USE_AVX2
     const __m256i v_base = _mm256_set1_epi8(static_cast<char>(base_exp));
     const __m256i v_eff_m1 = _mm256_set1_epi8(static_cast<char>(eff_width - 1u));
     const __m256i v_zero = _mm256_setzero_si256();
     const __m256i v_one = _mm256_set1_epi8(1);
-    const __m256i v_two = _mm256_set1_epi8(2);
+    [[maybe_unused]] const __m256i v_two = _mm256_set1_epi8(2);
     const __m128i v_eight128 = _mm_set1_epi8(8);
 #elif ACT_CODEC_USE_SSSE3
     const __m128i v_base = _mm_set1_epi8(static_cast<char>(base_exp));
     const __m128i v_eff_m1 = _mm_set1_epi8(static_cast<char>(eff_width - 1u));
     const __m128i v_zero = _mm_setzero_si128();
     const __m128i v_one = _mm_set1_epi8(1);
-    const __m128i v_two = _mm_set1_epi8(2);
+    [[maybe_unused]] const __m128i v_two = _mm_set1_epi8(2);
 #endif
 
     for (size_t b = b_start; b < b_end; ++b) {
@@ -1368,7 +1369,7 @@ bool dispatch_encode_block_range(
 #if ACT_CODEC_USE_AVX2
     const bool can_nt = use_nt_stores &&
                         (n >= (size_t{2} << 20)) &&
-                        ((reinterpret_cast<uintptr_t>(sign_mass) & 31u) == 0) &&
+                        ((reinterpret_cast<std::uintptr_t>(sign_mass) & 31u) == 0) &&
                         ((block_size & 31u) == 0);
     if (can_nt) {
         return dispatch_encode_block_range_nt<true>(
@@ -1646,7 +1647,7 @@ bool dispatch_decode_block_range(
 #if ACT_CODEC_USE_AVX2
     const bool can_nt = use_nt_stores &&
                         (n >= (size_t{2} << 20)) &&
-                        ((reinterpret_cast<uintptr_t>(out) & 31u) == 0) &&
+                        ((reinterpret_cast<std::uintptr_t>(out) & 31u) == 0) &&
                         ((block_size & 15u) == 0);
     if (can_nt) {
         return dispatch_decode_block_range_nt<true>(
@@ -1985,9 +1986,10 @@ EncodeResult encode_into(
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
 
     Prior active;
-    uint32_t hist[256];
+    size_t expected_exc = 0;
     const bool has_hist = (prior == nullptr);
     if (has_hist) {
+        uint32_t hist[256];
         if (workers <= 1 || n < 4096) {
             compute_exponent_histogram(data, n, hist);
         } else {
@@ -2005,6 +2007,10 @@ EncodeResult encode_into(
             }
         }
         active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
+        if (active.nbits >= 1 && active.nbits <= 4) {
+            const bool za = active.zero_aware && (active.nbits >= 2);
+            expected_exc = estimate_exceptions_from_hist(hist, n, active.nbits, active.base_exp, za);
+        }
     } else {
         active = *prior;
     }
@@ -2027,9 +2033,7 @@ EncodeResult encode_into(
         return finish_raw(cb_ver);
     }
 
-    size_t expected_exc = 0;
     if (has_hist) {
-        expected_exc = estimate_exceptions_from_hist(hist, n, nbits, base_exp, zero_aware);
         if (opts.fallback_on_expansion && (fixed_size + expected_exc >= n * 2)) {
             return finish_raw(cb_ver);
         }
@@ -2279,9 +2283,10 @@ void encode_parallel(
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
 
     Prior active;
-    uint32_t hist[256];
+    size_t hist_exc = 0;
     const bool has_hist = (prior == nullptr);
     if (has_hist) {
+        uint32_t hist[256];
         if (workers <= 1 || n < 4096) {
             compute_exponent_histogram(data, n, hist);
         } else {
@@ -2299,6 +2304,10 @@ void encode_parallel(
             }
         }
         active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
+        if (active.nbits >= 1 && active.nbits <= 4) {
+            const bool za = active.zero_aware && (active.nbits >= 2);
+            hist_exc = estimate_exceptions_from_hist(hist, n, active.nbits, active.base_exp, za);
+        }
     } else {
         active = *prior;
     }
@@ -2316,13 +2325,11 @@ void encode_parallel(
 
     size_t target_size = 0;
     if (has_hist) {
-        const bool za = active.zero_aware && (active.nbits >= 2);
-        const size_t exc = estimate_exceptions_from_hist(hist, n, active.nbits, active.base_exp, za);
-        if (opts.fallback_on_expansion && fixed_size + exc >= n * 2) {
+        if (opts.fallback_on_expansion && fixed_size + hist_exc >= n * 2) {
             encode_raw_payload(data, n, active.codebook_version, bshift, out);
             return;
         }
-        target_size = fixed_size + exc;
+        target_size = fixed_size + hist_exc;
     } else {
         target_size = std::min(encoded_max_size(n), fixed_size + std::max<size_t>(4096, n / 4));
     }

@@ -7,7 +7,7 @@ name = "act-cpu-offload"
 version = "0.1.0"
 description = "CPU-side lossless compression, AdaCode analysis, and lifecycle-aware memory management simulation for LLM training activation offload."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]

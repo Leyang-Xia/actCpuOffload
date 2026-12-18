@@ -1,0 +1,13 @@
+{
+  "name": "kunpeng920_ascend910b_8npu",
+  "num_gpus": 8,
+  "pcie_d2h_gbps": 24.0,
+  "pcie_h2d_gbps": 24.0,
+  "cpu_cores": 128,
+  "enc_gbps_per_core": 1.8,
+  "dec_gbps_per_core": 2.5,
+  "dram_capacity_gb": 1024.0,
+  "dram_bw_gbps": 300.0,
+  "staging_budget_gb": 4.0,
+  "pool_metadata_ratio": 0.05
+}

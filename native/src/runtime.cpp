@@ -5,11 +5,15 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <string>
+#include <utility>
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -84,7 +88,7 @@ size_t detect_host_llc_bytes() {
         char* endp = nullptr;
         const unsigned long long raw_num = std::strtoull(size_str.c_str(), &endp, 10);
         if (endp == size_str.c_str() || *endp != '\0') continue;
-        const uint64_t bytes = raw_num * mult;
+        const uint64_t bytes = static_cast<uint64_t>(raw_num) * mult;
         if (level > highest_level) {
             highest_level = level;
             best = bytes;
@@ -492,7 +496,7 @@ Prior NativeAdjusterTable::get_or_fit(
     const Prior fitted = fit_prior_sampled(data, n, selector_, 0, 1, sample_stride_, &sampled_exc);
 
     std::lock_guard<std::mutex> lk(mtx_);
-    auto [it, inserted] = entries_.emplace(key_hash, Entry{fitted, 0, 1, 1, sampled_exc});
+    auto it = entries_.emplace(key_hash, Entry{fitted, 0, 1, 1, sampled_exc}).first;
     if (out_sampled_exc_ratio) *out_sampled_exc_ratio = it->second.sampled_exc_ratio;
     return it->second.prior;
 }

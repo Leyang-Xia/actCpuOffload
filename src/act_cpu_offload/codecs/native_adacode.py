@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 import ctypes
+import os
 from pathlib import Path
 import struct
 import sys
@@ -14,6 +15,7 @@ from .base import EncodedBlock
 
 _SELECTORS = {"adacode_topk": 0, "contiguous_opt": 1, "zero_aware": 2}
 _LIB: ctypes.CDLL | None = None
+_LIB_NAMES = ("libact_codec.so", "libact_codec.dylib")
 
 
 class ActcPrior(ctypes.Structure):
@@ -43,13 +45,43 @@ class ActcEncodeMeta(ctypes.Structure):
 
 
 def _candidate_libraries() -> list[Path]:
-    root = Path(__file__).resolve().parents[3]
-    build = root / "native" / "build"
-    return [
-        build / "libact_codec.so",
-        build / "libact_codec.dylib",
-        build / "Release" / "libact_codec.so",
-    ]
+    candidates: list[Path] = []
+    env_val = os.environ.get("ACT_CODEC_LIB_PATH", "").strip()
+    if env_val:
+        env_path = Path(env_val).expanduser()
+        if env_path.is_dir():
+            for name in _LIB_NAMES:
+                candidates.append(env_path / name)
+        else:
+            candidates.append(env_path)
+
+    here = Path(__file__).resolve()
+    for base in (here.parent, here.parents[1]):
+        for name in _LIB_NAMES:
+            candidates.append(base / name)
+
+    if len(here.parents) > 3:
+        build = here.parents[3] / "native" / "build"
+        for subdir in (build, build / "Release"):
+            for name in _LIB_NAMES:
+                candidates.append(subdir / name)
+
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            deduped.append(path)
+    return deduped
+
+
+def reset_library_cache() -> None:
+    """Clear the cached shared-library handle and runtime C-ABI binding flag."""
+    global _LIB
+    _LIB = None
+    runtime_mod = sys.modules.get("act_cpu_offload.codecs.native_runtime")
+    if runtime_mod is not None and hasattr(runtime_mod, "_RUNTIME_BOUND"):
+        runtime_mod._RUNTIME_BOUND = False
 
 
 def load_library() -> ctypes.CDLL:
@@ -57,16 +89,18 @@ def load_library() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
         return _LIB
-    for path in _candidate_libraries():
+    candidates = _candidate_libraries()
+    for path in candidates:
         if path.is_file():
             lib = ctypes.CDLL(str(path))
             break
     else:
-        searched = ", ".join(str(path) for path in _candidate_libraries())
+        searched = ", ".join(str(path) for path in candidates)
         raise OSError(
             "C++ AdaCode library was not found. Build it with: "
             "cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && "
-            "cmake --build native/build -j --target act_codec_shared. "
+            "cmake --build native/build -j --target act_codec_shared "
+            "(or set ACT_CODEC_LIB_PATH). "
             f"Looked in {searched}"
         )
     lib.actc_simd_backend.argtypes = []
