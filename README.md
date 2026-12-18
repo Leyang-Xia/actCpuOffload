@@ -26,6 +26,10 @@
 | **综合实验报告** | [docs/reports/activation_adacode_report.md](docs/reports/activation_adacode_report.md) | 4 架构（Qwen3 / OPT / Granite-MoE / Mamba）真机 BF16 训练激活特征与压缩率分析（含 12 张 SVG） |
 | **综合实验报告** | [docs/reports/cpp_simd_optimization_report.md](docs/reports/cpp_simd_optimization_report.md) | C++17 `ARM64-NEON` / `x86-AVX2` / `SSSE3` 优化历程、与 LZ4 / Zstd / zlib 公平对比及硬件化分析 |
 | **实验原始归档** | [docs/benchmarks/](docs/benchmarks/) | Colab T4 与 RTX 5070 Ti 的 `bench_phase0` 文本、5 模式 JSON/HTML（[T4 页面](docs/benchmarks/phase0_colab_t4_cuda_offload.html) / [5070 Ti 页面](docs/benchmarks/phase0_wsl_5070ti_cuda_offload.html)）、S2 与 1F1B JSON |
+| **昇腾迁移与架构** | [docs/ascend/migration_architecture.md](docs/ascend/migration_architecture.md) | Kunpeng ARM64 + 8× Ascend 910B MindSpeed MM SwapCore 迁移架构、六态机不变量与四文件改造蓝图 |
+| **昇腾实验手册** | [docs/ascend/qwen3vl_8b_experiment_handbook.md](docs/ascend/qwen3vl_8b_experiment_handbook.md) | Qwen3-VL 8B Stage 0–4 全流程实操手册、A/B 控制变量矩阵、Go/No-Go 门禁与 7 条排障指南 |
+| **内网协作协议** | [docs/ascend/deepseek_handoff_and_feedback_protocol.md](docs/ascend/deepseek_handoff_and_feedback_protocol.md) | 可直接复制发给内网 DeepSeek 的《任务指令与操作红线》及《运行阶段与异常反馈报告模板》 |
+| **昇腾试验套件** | [experiments/ascend_qwen3vl_swapcore/README.md](experiments/ascend_qwen3vl_swapcore/README.md) | 昇腾 Qwen3-VL 8B SwapCore 独立门禁脚本（`00`–`04`）与 4 份 A/B overlay 配置集 |
 
 ---
 
@@ -34,6 +38,10 @@
 ```text
 actCpuOffload/
 ├── docs/
+│   ├── ascend/
+│   │   ├── migration_architecture.md               # Kunpeng ARM64 + 910B MindSpeed MM SwapCore 迁移架构与蓝图
+│   │   ├── qwen3vl_8b_experiment_handbook.md       # Qwen3-VL 8B Stage 0–4 实验手册、Go/No-Go 与排障指南
+│   │   └── deepseek_handoff_and_feedback_protocol.md # 内网 DeepSeek 操作红线与标准化反馈报告模板
 │   ├── design/
 │   │   ├── background_and_algorithm.md       # 研究主线、DRAM 模型、Trace 规范、AdaCode 拆解与文献笔记
 │   │   └── megatron_adacode_integration.md   # Megatron-Core FGAO 融合设计、瓶颈定位与 Phase 0–2 路线图
@@ -53,7 +61,8 @@ actCpuOffload/
 │   ├── analysis/                             # WP0 & WP1: BF16 位级工具、熵/KL、短码与系统吞吐模型
 │   ├── codecs/                               # WP2: AdaCode (ADAC v1)、ExpHuffman、BitPlane、Raw 及 C++ ctypes 桥接
 │   ├── memory/                               # WP3: Fixed/Independent/SharedArena/LIFO 内存池与 Q0.99 预测器
-│   ├── offload/                              # CUDA 同步/异步卸载、PinnedStagingPool、1F1B ChunkCodecSession
+│   ├── offload/                              # 设备抽象 (device_backend)、CUDA/NPU 卸载、PinnedStagingPool 与 FGAO 适配器
+│   ├── ascend/                               # MindSpeed MM SwapCore 参考运行时 (layout / swap_codec / swap_core_sim)
 │   ├── simulator/                            # WP4/WP5: LIFO / 1F1B 离散事件调度仿真器
 │   ├── traces/                               # JSONL Trace Schema、合成分布与 saved_tensors_hooks 采集器
 │   └── cli.py                                # 统一命令行入口（adacode / wp0 / wp1 / wp2 / wp4）
@@ -64,10 +73,12 @@ actCpuOffload/
 │   ├── run_training_activation_adacode.py    # 真实 HuggingFace 模型全参 BF16 训练激活剖析脚本
 │   ├── render_cuda_adacode_report.py         # CUDA 卸载 JSON → 独立交互 HTML 渲染器
 │   └── generate_adacode_report_assets.py     # 生成 docs/assets/*.svg 与 activation_adacode_report.md
+├── experiments/
+│   └── ascend_qwen3vl_swapcore/              # 昇腾 910B Qwen3-VL 8B SwapCore overlay 配置与 00–04 验证脚本
 ├── notebooks/
 │   └── phase0_adacode_colab.ipynb            # Google Colab (T4/L4/A100) 一键编译、测试与 Phase 0/1 复现 Notebook
 ├── tests/                                    # stdlib unittest 单元测试与回归套件
-├── configs/                                  # 平台与实验参数 JSON（adacode_verify / wp0 / wp4 / h100_8gpu_host）
+├── configs/                                  # 平台与实验参数 JSON（adacode_verify / wp0 / wp4 / h100_8gpu_host / kunpeng_910b_8npu_host）
 ├── data/                                     # 轻量汇总 JSON（data/raw/ 已 gitignore）
 └── results/                                  # 本地运行输出目录（已 gitignore，仅保留 .gitkeep）
 ```
@@ -122,3 +133,40 @@ PYTHONPATH=src python3 scripts/run_megatron_fgao_seam_smoke.py
 ```
 
 可选依赖（用于真实模型 Trace 采集或画图）：`uv sync --extra trace --extra scientific`。
+
+---
+
+## 昇腾 910B + 鲲鹏 ARM64 迁移与 MindSpeed MM SwapCore 试验
+
+面向 **Kunpeng 920 (`ARM64-NEON`) + 8× Ascend 910B CANN (`torch_npu`) + MindSpeed MM FSDP2 (`NON_MEGATRON=true`)** 的激活无损压缩迁移路线已经落地在 `pyproject.toml`（已兼容 `Python >= 3.10`）、`native/CMakeLists.txt`（新增 `ACT_CODEC_ENABLE_MARCH_NATIVE`）、`src/act_cpu_offload/offload/device_backend.py`、`src/act_cpu_offload/ascend/` 与 [experiments/ascend_qwen3vl_swapcore/](experiments/ascend_qwen3vl_swapcore/README.md)。
+
+- **架构与四文件改造蓝图**：[docs/ascend/migration_architecture.md](docs/ascend/migration_architecture.md)
+- **Stage 0–4 全流程实验手册**：[docs/ascend/qwen3vl_8b_experiment_handbook.md](docs/ascend/qwen3vl_8b_experiment_handbook.md)
+- **内网 DeepSeek 协作与反馈模板**：[docs/ascend/deepseek_handoff_and_feedback_protocol.md](docs/ascend/deepseek_handoff_and_feedback_protocol.md)
+- **平台建模配置（设计参数，非真机实测）**：[configs/platforms/kunpeng_910b_8npu_host.json](configs/platforms/kunpeng_910b_8npu_host.json)
+
+### 昇腾独立门禁与工具链速查
+
+```bash
+# 1. 容器内环境指纹探测（Stage 1）
+bash experiments/ascend_qwen3vl_swapcore/scripts/00_preflight_env.sh --output-dir results/ascend_preflight
+
+# 2. 原生 C++17 ARM64-NEON 编译与测试（支持 ACT_CODEC_LIB_PATH 显式指定 .so）
+bash experiments/ascend_qwen3vl_swapcore/scripts/01_build_and_bench_native.sh \
+  --output-dir results/ascend_native --march-native
+
+# 3. 昇腾 NPU SwapCore 6 项边界门禁 + 36 层合成穿刺（设计容量估算截面：8 MiB/层 = 288 MiB/rank）
+PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/03_run_npu_standalone_bench.py \
+  --device npu --layers 36 --seq-len 1024 --hidden-size 4096 \
+  --steps 3 --warmup 1 --storage-mode both --codec-threads 1 \
+  --run-offload-modes --output results/npu_standalone_bench.json
+
+# 4. MindSpeed MM AST 源码巡检（对齐四文件真实类/方法/行号）
+python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py \
+  --repo-root /path/to/MindSpeed-MM --output results/mindspeed_mm_audit.json
+
+# 5. A/B 控制变量结果解析与 Phase B Go/No-Go 汇总
+PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py \
+  --baseline results/baseline_ondemand --compressed results/adacode_ondemand \
+  --output-md results/ab_summary.md --output-json results/ab_summary.json
+```
