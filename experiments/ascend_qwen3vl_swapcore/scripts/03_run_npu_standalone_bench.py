@@ -354,11 +354,15 @@ def _tensors_bit_equal(torch_mod: Any, a: Any, b: Any) -> tuple[bool, float]:
     a_u16 = a_cpu.contiguous().view(torch_mod.uint16)
     b_u16 = b_cpu.contiguous().view(torch_mod.uint16)
     bits_ok = bool(torch_mod.equal(a_u16, b_u16))
-    if a_cpu.numel() == 0:
+    if not shape_ok:
+        max_abs_diff = float("inf")
+    elif a_cpu.numel() == 0 or bits_ok:
         max_abs_diff = 0.0
     else:
-        max_abs_diff = float((a_cpu.float() - b_cpu.float()).abs().max().item())
-    return (shape_ok and stride_ok and bits_ok and max_abs_diff == 0.0), max_abs_diff
+        diff_t = (a_cpu.contiguous().float() - b_cpu.contiguous().float()).abs()
+        diff_t = diff_t.masked_fill(a_u16 == b_u16, 0.0)
+        max_abs_diff = float(diff_t.max().item())
+    return (shape_ok and stride_ok and bits_ok), max_abs_diff
 
 
 def _extract_metric(mapping: dict[str, Any], *paths: tuple[str, ...], default: Any = 0) -> Any:
@@ -387,7 +391,24 @@ def _build_codec_metrics_summary(codec_stats: dict[str, Any]) -> dict[str, Any]:
         )
     )
     fb_err = int(_extract_metric(codec_stats, ("outcomes", "fallback_error"), ("fallback_error",), default=0))
-    raw_bytes = int(_extract_metric(codec_stats, ("bytes", "raw_window_bytes"), ("bytes", "raw_bytes"), ("raw_bytes",), default=0))
+    raw_bytes = int(
+        _extract_metric(
+            codec_stats,
+            ("bytes", "compressed_raw_bytes"),
+            ("bytes", "raw_window_bytes"),
+            ("bytes", "raw_bytes"),
+            ("raw_bytes",),
+            default=0,
+        )
+    )
+    attempted_raw_bytes = int(
+        _extract_metric(
+            codec_stats,
+            ("bytes", "attempted_raw_bytes"),
+            ("raw_bytes",),
+            default=raw_bytes,
+        )
+    )
     alloc_bytes = int(
         _extract_metric(codec_stats, ("bytes", "allocated_bytes"), ("allocated_bytes",), default=0)
     )
@@ -395,7 +416,7 @@ def _build_codec_metrics_summary(codec_stats: dict[str, Any]) -> dict[str, Any]:
         _extract_metric(codec_stats, ("bytes", "metadata_bytes"), ("metadata_bytes",), default=0)
     )
     stored_total = alloc_bytes + meta_bytes
-    eff_cr = (raw_bytes / stored_total) if stored_total > 0 else 1.0
+    eff_cr = (raw_bytes / stored_total) if (raw_bytes > 0 and stored_total > 0) else 1.0
     return {
         "outcomes": {
             "compressed": compressed,
@@ -404,6 +425,7 @@ def _build_codec_metrics_summary(codec_stats: dict[str, Any]) -> dict[str, Any]:
             "fallback_error": fb_err,
         },
         "raw_bytes": raw_bytes,
+        "attempted_raw_bytes": attempted_raw_bytes,
         "allocated_bytes": alloc_bytes,
         "metadata_bytes": meta_bytes,
         "effective_stored_bytes": stored_total,
@@ -603,9 +625,9 @@ def run_suite_a(
         if handle.state == SwapState.D2H_IN_PROGRESS:
             handle.complete_d2h()
         assert handle.state == SwapState.DDR_ONLY
-        restored1 = handle.consume()
+        restored1 = handle.swap_in(wait=True)
         ok1, max_diff1 = _tensors_bit_equal(torch_mod, orig, restored1)
-        state_after_consume = handle.state
+        state_after_swap_in = handle.state
         comp_before = _build_codec_metrics_summary(codec.stats())["outcomes"]["compressed"]
         re_evict_before = int(cache.metrics().get("re_evict_zero_copy_count", 0))
 
@@ -620,7 +642,7 @@ def run_suite_a(
         passed = (
             ok1
             and ok2
-            and state_after_consume == SwapState.REPLICATED
+            and state_after_swap_in == SwapState.REPLICATED
             and state_after_evict == SwapState.DDR_ONLY
             and comp_after == comp_before
             and re_evict_after >= re_evict_before + 1
@@ -644,7 +666,7 @@ def run_suite_a(
     try:
         u16 = generate_synthetic_bf16_tensor("residual_add", 64 * 1024, seed=106)
         orig = _make_bf16_tensor_from_u16(torch_mod, u16, (64, 1024), device)
-        handle = cache.put(orig, site_key="suite_a_inflight")
+        handle = cache.put(orig, site_key="suite_a_inflight", defer_complete_d2h=True)
         initial_state = handle.state
         shortcut_before = int(cache.metrics().get("inflight_consume_shortcut_count", 0))
         comp_before = _build_codec_metrics_summary(codec.stats())["outcomes"]["compressed"]
@@ -803,18 +825,29 @@ def _run_suite_b_case(
             cur_metrics = cache.metrics()
             rss_now = get_process_rss_bytes()
             rss_peak_bytes = max(rss_peak_bytes, int(rss_now["rss_bytes"]))
-            host_mid = int(_extract_metric(cur_metrics, ("host_total", "current_bytes"), ("host_total", "peak_bytes"), default=0))
+            host_mid = int(
+                _extract_metric(
+                    cur_metrics,
+                    ("host_total", "current_committed_bytes"),
+                    ("host_total", "current_active_bytes"),
+                    ("host_total", "current_bytes"),
+                    ("host_total", "peak_bytes"),
+                    default=0,
+                )
+            )
 
             # Backward pop order: layer N-1 -> 0
             for h, ref_u16 in reversed(handles):
                 restored = cache.pop(h)
                 r_cpu = restored.detach().to("cpu")
-                if not bool(torch_mod.equal(r_cpu.contiguous().view(torch_mod.uint16), ref_u16)):
+                r_u16 = r_cpu.contiguous().view(torch_mod.uint16)
+                if not bool(torch_mod.equal(r_u16, ref_u16)):
                     bit_exact = False
-                ref_bf16 = ref_u16.view(torch_mod.bfloat16)
-                diff = float((r_cpu.float() - ref_bf16.float()).abs().max().item())
-                if diff > max_abs_diff:
-                    max_abs_diff = diff
+                    ref_bf16 = ref_u16.view(torch_mod.bfloat16)
+                    diff_t = (r_cpu.contiguous().float() - ref_bf16.float()).abs().masked_fill(r_u16 == ref_u16, 0.0)
+                    diff = float(diff_t.max().item())
+                    if diff > max_abs_diff:
+                        max_abs_diff = diff
                 h.clear()
 
             cache.step_end(step_idx)
@@ -848,9 +881,7 @@ def _run_suite_b_case(
         rss_end = get_process_rss_bytes()
         dev_mem = device_memory_stats(device, torch_mod)
     finally:
-        cache.clear()
-        if codec is not None:
-            codec.close()
+        cache.close()
         gc.collect()
 
     timing = summarize_step_timings(all_step_times_s, warmup)

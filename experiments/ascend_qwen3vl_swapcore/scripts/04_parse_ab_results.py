@@ -321,16 +321,29 @@ def _populate_record_from_dict(rec: RankRecord, data: dict[str, Any]) -> None:
     if fb_err is not None:
         rec.fallback_error = _safe_int(fb_err)
 
-    raw_b = _extract_nested(
-        data,
+    raw_candidates = (
         ("compression", "raw_bytes"),
+        ("compression", "bytes", "compressed_raw_bytes"),
+        ("compression", "bytes", "attempted_raw_bytes"),
         ("compression", "bytes", "raw_window_bytes"),
         ("compression", "bytes", "raw_bytes"),
+        ("raw_window_bytes_total",),
+        ("raw_tensor_bytes_total",),
         ("raw_bytes",),
         ("offload", "raw_bytes"),
     )
+    raw_b = None
+    for path in raw_candidates:
+        val = _extract_nested(data, path)
+        if val is not None:
+            iv = _safe_int(val)
+            if iv > 0:
+                raw_b = iv
+                break
+            if raw_b is None:
+                raw_b = iv
     if raw_b is not None:
-        rec.raw_bytes = _safe_int(raw_b)
+        rec.raw_bytes = raw_b
 
     alloc_b = _extract_nested(
         data,
@@ -377,6 +390,8 @@ def _populate_record_from_dict(rec: RankRecord, data: dict[str, Any]) -> None:
         data,
         ("pinned_step_end_bytes",),
         ("pinned_step_end_retained_bytes",),
+        ("host_total", "step_end_retained_pinned_bytes"),
+        ("raw_metrics", "host_total", "step_end_retained_pinned_bytes"),
         ("pinned_arena", "total_capacity_bytes"),
         ("raw_metrics", "pinned_arena", "total_capacity_bytes"),
     )

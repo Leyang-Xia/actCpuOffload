@@ -402,11 +402,34 @@ class TestStandaloneBenchCliAndHelpers(unittest.TestCase):
             self.assertIn(flag, proc.stdout)
 
     def test_pure_helpers_and_lazy_import(self) -> None:
+        script_path = SCRIPT_DIR / "03_run_npu_standalone_bench.py"
+        probe_code = f"""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bench_03_isolated", {str(script_path)!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for forbidden in ("torch", "act_cpu_offload.ascend", "act_cpu_offload.offload.device_backend"):
+    assert forbidden not in sys.modules, f"{{forbidden}} eagerly imported!"
+args = mod.parse_args(["--device", "cpu", "--layers", "4"])
+assert args.device == "cpu" and args.layers == 4
+for forbidden in ("torch", "act_cpu_offload.ascend", "act_cpu_offload.offload.device_backend"):
+    assert forbidden not in sys.modules, f"{{forbidden}} imported during parse_args!"
+"""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src") + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Isolated lazy-import check failed:\n{proc.stdout}\n{proc.stderr}")
+
         mod = _load_module_from_path(
             "bench_03_helper_test",
-            SCRIPT_DIR / "03_run_npu_standalone_bench.py",
+            script_path,
         )
-        self.assertNotIn("act_cpu_offload.ascend", sys.modules)
 
         args = mod.parse_args(
             [
@@ -482,6 +505,91 @@ class TestStandaloneBenchCliAndHelpers(unittest.TestCase):
         self.assertEqual(cmp["ondemand_ab"]["host_total_saved_bytes"], 400)
         self.assertAlmostEqual(cmp["ondemand_ab"]["host_total_saved_pct"], 40.0)
         self.assertAlmostEqual(cmp["ondemand_ab"]["steady_step_overhead_pct"], 10.0)
+
+    def test_standalone_bench_cpu_end_to_end_and_parse_ab(self) -> None:
+        bench_script = SCRIPT_DIR / "03_run_npu_standalone_bench.py"
+        parse_script = SCRIPT_DIR / "04_parse_ab_results.py"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src") + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            bench_json = tmp_dir / "bench_cpu.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(bench_script),
+                    "--device",
+                    "cpu",
+                    "--layers",
+                    "8",
+                    "--seq-len",
+                    "128",
+                    "--hidden-size",
+                    "512",
+                    "--steps",
+                    "2",
+                    "--warmup",
+                    "1",
+                    "--storage-mode",
+                    "both",
+                    "--codec-threads",
+                    "1",
+                    "--output",
+                    str(bench_json),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"03_run_npu_standalone_bench.py failed:\n{proc.stdout}\n{proc.stderr}")
+            data = json.loads(bench_json.read_text(encoding="utf-8"))
+            self.assertTrue(data["suite_a"]["all_passed"])
+            self.assertEqual(data["suite_a"]["passed_count"], 6)
+            self.assertTrue(data["suite_b"]["all_bit_exact"])
+
+            by_name = {c["name"]: c for c in data["suite_b"]["cases"]}
+            self.assertLess(
+                by_name["adacode_ondemand"]["pinned_peak_bytes"],
+                by_name["baseline_ondemand"]["pinned_peak_bytes"],
+            )
+            self.assertGreater(by_name["adacode_ondemand"]["effective_compression_ratio"], 1.2)
+            self.assertEqual(by_name["adacode_slab2g"]["pinned_step_end_bytes"], 2048 * 1024 * 1024)
+            self.assertEqual(by_name["adacode_ondemand"]["pinned_step_end_bytes"], 0)
+            self.assertGreater(by_name["adacode_native_arena"]["effective_compression_ratio"], 1.2)
+
+            # Verify 04_parse_ab_results.py parses the real bench_cpu.json bundle cleanly
+            rep_json = tmp_dir / "slab2g_ab.json"
+            rep_md = tmp_dir / "slab2g_ab.md"
+            p_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(parse_script),
+                    "--baseline",
+                    str(bench_json),
+                    "--compressed",
+                    str(bench_json),
+                    "--baseline-case",
+                    "baseline_slab2g",
+                    "--compressed-case",
+                    "adacode_slab2g",
+                    "--output-md",
+                    str(rep_md),
+                    "--output-json",
+                    str(rep_json),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_proc.returncode, 0, p_proc.stderr)
+            parsed = json.loads(rep_json.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["gates"]["correctness"], "PASS")
+            self.assertEqual(parsed["gates"]["compression"], "PASS")
+            self.assertEqual(parsed["gates"]["memory"], "WARN")
+            self.assertGreater(parsed["comparison"]["compression"]["effective_compression_ratio"], 1.2)
 
 
 class TestParseAbResults(unittest.TestCase):
