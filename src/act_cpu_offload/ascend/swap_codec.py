@@ -193,6 +193,19 @@ def _align_arena_span(payload_bytes: int) -> int:
     return ((safe + 12 + 63) // 64) * 64
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    """Linear-interpolated percentile over a pre-sorted list of floats."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(rank)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = rank - lo
+    return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
+
+
 class SwapCoreAdaCodeCodec:
     """Synchronous AdaCode compressor/decompressor tailored for MindSpeed MM SwapCore."""
 
@@ -217,6 +230,7 @@ class SwapCoreAdaCodeCodec:
         # Byte counters (residency + cumulative)
         self._attempted_raw_bytes = 0
         self._compressed_raw_bytes = 0
+        self._raw_fallback_bytes = 0
         self._compressed_payload_bytes = 0
         self._allocated_bytes = 0
         self._metadata_bytes = 0
@@ -380,6 +394,13 @@ class SwapCoreAdaCodeCodec:
         finally:
             del v_arr
 
+    def live_memory_bytes(self) -> int:
+        """Return live host memory bytes (allocated + metadata + workspace) in O(1)."""
+        with self._lock:
+            return int(
+                self._live_allocated_bytes + self._live_metadata_bytes + self._workspace_bytes
+            )
+
     def compress_window(
         self,
         pinned_window: Any,
@@ -394,11 +415,14 @@ class SwapCoreAdaCodeCodec:
                 self._fallback_unsupported_count += 1
             return CompressionOutcome.FALLBACK_UNSUPPORTED, None
 
+        raw_window_bytes = 0
         try:
             raw_window_bytes = int(pinned_window.numel() * pinned_window.element_size())
         except Exception as exc:
             with self._lock:
                 self._fallback_error_count += 1
+                if raw_window_bytes > 0:
+                    self._raw_fallback_bytes += raw_window_bytes
                 self._last_error = f"{type(exc).__name__}: {exc}"
             return CompressionOutcome.FALLBACK_ERROR, None
 
@@ -410,6 +434,8 @@ class SwapCoreAdaCodeCodec:
         ):
             with self._lock:
                 self._fallback_unsupported_count += 1
+                if raw_window_bytes > 0:
+                    self._raw_fallback_bytes += raw_window_bytes
             return CompressionOutcome.FALLBACK_UNSUPPORTED, None
 
         num_elements = raw_window_bytes // 2
@@ -524,6 +550,8 @@ class SwapCoreAdaCodeCodec:
                         self._store.free_slot(slot_id)
                         slot_id = 0
                     self._fallback_insufficient_saving_count += 1
+                    if raw_window_bytes > 0:
+                        self._raw_fallback_bytes += raw_window_bytes
                     return CompressionOutcome.FALLBACK_INSUFFICIENT_SAVING, None
 
                 if self.config.verify_roundtrip:
@@ -539,6 +567,8 @@ class SwapCoreAdaCodeCodec:
                             self._store.free_slot(slot_id)
                             slot_id = 0
                         self._fallback_error_count += 1
+                        if raw_window_bytes > 0:
+                            self._raw_fallback_bytes += raw_window_bytes
                         self._last_error = "verify_roundtrip failed: decoded bytes differ from source"
                         return CompressionOutcome.FALLBACK_ERROR, None
 
@@ -574,6 +604,8 @@ class SwapCoreAdaCodeCodec:
                     except Exception:
                         pass
                 self._fallback_error_count += 1
+                if raw_window_bytes > 0:
+                    self._raw_fallback_bytes += raw_window_bytes
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 return CompressionOutcome.FALLBACK_ERROR, None
 
@@ -653,6 +685,7 @@ class SwapCoreAdaCodeCodec:
             "encode_time_s": self._encode_time_s,
             "decode_time_s": self._decode_time_s,
             "compressed_raw_bytes": self._compressed_raw_bytes,
+            "raw_fallback_bytes": self._raw_fallback_bytes,
             "allocated_bytes": self._allocated_bytes,
             "metadata_bytes": self._metadata_bytes,
         }
@@ -664,6 +697,22 @@ class SwapCoreAdaCodeCodec:
             self._step_idx_auto = effective_step + 1
             now = self._current_step_snapshot()
             prev = self._prev_step_snapshot
+            step_comp_raw = int(now["compressed_raw_bytes"] - prev["compressed_raw_bytes"])
+            step_fb_raw = int(now["raw_fallback_bytes"] - prev["raw_fallback_bytes"])
+            step_alloc = int(now["allocated_bytes"] - prev["allocated_bytes"])
+            step_meta = int(now["metadata_bytes"] - prev["metadata_bytes"])
+            step_total_raw = step_comp_raw + step_fb_raw
+            step_stored = step_alloc + step_meta + step_fb_raw
+            step_eff_cr = (
+                (step_total_raw / step_stored)
+                if (step_total_raw > 0 and step_stored > 0)
+                else 1.0
+            )
+            step_eff_rate_pct = (
+                (1.0 - step_stored / step_total_raw) * 100.0
+                if step_total_raw > 0
+                else 0.0
+            )
             delta = {
                 "compressed": int(now["compressed"] - prev["compressed"]),
                 "fallback_unsupported": int(now["fallback_unsupported"] - prev["fallback_unsupported"]),
@@ -675,11 +724,13 @@ class SwapCoreAdaCodeCodec:
                 "decode_calls": int(now["decode_calls"] - prev["decode_calls"]),
                 "encode_time_s": float(now["encode_time_s"] - prev["encode_time_s"]),
                 "decode_time_s": float(now["decode_time_s"] - prev["decode_time_s"]),
-                "compressed_raw_bytes": int(
-                    now["compressed_raw_bytes"] - prev["compressed_raw_bytes"]
-                ),
-                "allocated_bytes": int(now["allocated_bytes"] - prev["allocated_bytes"]),
-                "metadata_bytes": int(now["metadata_bytes"] - prev["metadata_bytes"]),
+                "compressed_raw_bytes": step_comp_raw,
+                "raw_fallback_bytes": step_fb_raw,
+                "total_raw_bytes": step_total_raw,
+                "allocated_bytes": step_alloc,
+                "metadata_bytes": step_meta,
+                "effective_compression_ratio": step_eff_cr,
+                "effective_compression_rate_pct": step_eff_rate_pct,
             }
             self._prev_step_snapshot = now
             is_first = effective_step == 0
@@ -707,10 +758,18 @@ class SwapCoreAdaCodeCodec:
                 "decode_time_s": 0.0,
                 "mean_encode_time_s": 0.0,
                 "mean_decode_time_s": 0.0,
+                "median_encode_time_s": 0.0,
+                "median_decode_time_s": 0.0,
+                "p95_encode_time_s": 0.0,
+                "p95_decode_time_s": 0.0,
+                "max_encode_time_s": 0.0,
+                "max_decode_time_s": 0.0,
                 "compressed": 0,
             }
-        tot_enc = sum(float(s["encode_time_s"]) for s in self._steady_steps)
-        tot_dec = sum(float(s["decode_time_s"]) for s in self._steady_steps)
+        enc_vals = sorted(float(s["encode_time_s"]) for s in self._steady_steps)
+        dec_vals = sorted(float(s["decode_time_s"]) for s in self._steady_steps)
+        tot_enc = sum(enc_vals)
+        tot_dec = sum(dec_vals)
         tot_cmp = sum(int(s["compressed"]) for s in self._steady_steps)
         return {
             "steps": count,
@@ -718,19 +777,26 @@ class SwapCoreAdaCodeCodec:
             "decode_time_s": tot_dec,
             "mean_encode_time_s": tot_enc / count,
             "mean_decode_time_s": tot_dec / count,
+            "median_encode_time_s": _percentile(enc_vals, 50.0),
+            "median_decode_time_s": _percentile(dec_vals, 50.0),
+            "p95_encode_time_s": _percentile(enc_vals, 95.0),
+            "p95_decode_time_s": _percentile(dec_vals, 95.0),
+            "max_encode_time_s": enc_vals[-1],
+            "max_decode_time_s": dec_vals[-1],
             "compressed": tot_cmp,
         }
 
     def stats(self) -> dict[str, Any]:
         """Return structured outcome, byte, timing, thread, SIMD, and native arena telemetry."""
         with self._lock:
-            total_stored = self._allocated_bytes + self._metadata_bytes
+            total_raw = self._compressed_raw_bytes + self._raw_fallback_bytes
+            total_stored = self._allocated_bytes + self._metadata_bytes + self._raw_fallback_bytes
             eff_cr = (
-                self._compressed_raw_bytes / total_stored if total_stored > 0 else 1.0
+                total_raw / total_stored if (total_raw > 0 and total_stored > 0) else 1.0
             )
             eff_rate_pct = (
-                (1.0 - total_stored / self._compressed_raw_bytes) * 100.0
-                if self._compressed_raw_bytes > 0
+                (1.0 - total_stored / total_raw) * 100.0
+                if total_raw > 0
                 else 0.0
             )
             native_stats = self._store.stats() if self._store is not None else None
@@ -750,6 +816,8 @@ class SwapCoreAdaCodeCodec:
                 "bytes": {
                     "attempted_raw_bytes": self._attempted_raw_bytes,
                     "compressed_raw_bytes": self._compressed_raw_bytes,
+                    "raw_fallback_bytes": self._raw_fallback_bytes,
+                    "total_raw_bytes": total_raw,
                     "compressed_payload_bytes": self._compressed_payload_bytes,
                     "allocated_bytes": self._allocated_bytes,
                     "metadata_bytes": self._metadata_bytes,
@@ -760,7 +828,7 @@ class SwapCoreAdaCodeCodec:
                     "peak_total_bytes": self._peak_total_bytes,
                     "workspace_bytes": self._workspace_bytes,
                     "peak_workspace_bytes": self._peak_workspace_bytes,
-                    "net_saved_bytes": self._compressed_raw_bytes - total_stored,
+                    "net_saved_bytes": total_raw - total_stored,
                     "effective_compression_ratio": eff_cr,
                     "effective_compression_rate_pct": eff_rate_pct,
                 },

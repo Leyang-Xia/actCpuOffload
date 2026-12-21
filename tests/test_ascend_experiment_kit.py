@@ -743,6 +743,41 @@ class TestParseAbResults(unittest.TestCase):
             self.assertIn("Effective compression rate", md_pass)
             self.assertIn("33.33%", md_pass)
             self.assertNotIn("Effective CR", md_pass)
+            self.assertIn("Metric Contract", md_pass)
+            self.assertIn("host_total_peak_bytes", md_pass)
+            self.assertNotIn("Native arena committed peak", md_pass)
+
+            # 1b. Native arena committed + raw_fallback_bytes + steady p50/p95 overhead
+            na_payload = self._make_rank_json(
+                raw_bytes=400_000_000,
+                allocated_bytes=195_000_000,
+                metadata_bytes=5_000_000,
+                pinned_peak_bytes=16_000_000,
+                host_total_peak_bytes=210_000_000,
+                rss_peak_bytes=720_000_000,
+                first_step_time_s=1.5,
+                steady_step_times_s=[1.05, 1.07, 1.25],
+            )
+            na_payload["compression"]["raw_fallback_bytes"] = 100_000_000
+            na_payload["compression"]["native_arena"] = {"arena_peak_committed_bytes": 64 * 1024 * 1024}
+            na_json = tmp_dir / "comp_na.json"
+            na_json.write_text(json.dumps(na_payload), encoding="utf-8")
+            rep_na, md_na = self._run_parser(str(base_json), str(na_json), tmp_dir / "out_na")
+            self.assertEqual(rep_na["comparison"]["compression"]["raw_fallback_bytes"], 100_000_000)
+            self.assertAlmostEqual(
+                rep_na["comparison"]["compression"]["effective_compression_rate_pct"],
+                (1.0 - 300_000_000 / 400_000_000) * 100.0,
+                places=5,
+            )
+            self.assertEqual(
+                rep_na["comparison"]["memory"]["compressed_native_arena_committed_peak_bytes"],
+                64 * 1024 * 1024,
+            )
+            self.assertAlmostEqual(rep_na["comparison"]["timing"]["baseline_steady_p95_s"], 1.0, places=5)
+            self.assertAlmostEqual(rep_na["comparison"]["timing"]["steady_step_p50_overhead_pct"], 7.0, places=5)
+            self.assertIn("Native arena committed peak", md_na)
+            self.assertIn("64.00 MiB", md_na)
+            self.assertIn("+7.00%", md_na)
 
             # 2. WARN (slab2g idle retention + 25% steady overhead)
             warn_json = tmp_dir / "comp_warn.json"

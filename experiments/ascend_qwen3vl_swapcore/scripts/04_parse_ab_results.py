@@ -166,11 +166,13 @@ class RankRecord:
     raw_bytes: int = 0
     allocated_bytes: int = 0
     metadata_bytes: int = 0
+    raw_fallback_bytes: int = 0
     pinned_peak_bytes: int = 0
     pinned_active_peak_bytes: int = 0
     pinned_step_end_bytes: int = 0
     pinned_active_step_end_bytes: int = 0
     host_total_peak_bytes: int = 0
+    native_arena_committed_peak_bytes: int = 0
     rss_start_bytes: int | None = None
     rss_peak_bytes: int | None = None
     rss_end_bytes: int | None = None
@@ -182,7 +184,7 @@ class RankRecord:
 
     @property
     def effective_stored_bytes(self) -> int:
-        return int(self.allocated_bytes + self.metadata_bytes)
+        return int(self.allocated_bytes + self.metadata_bytes + self.raw_fallback_bytes)
 
     @property
     def effective_cr(self) -> float:
@@ -329,6 +331,7 @@ def _populate_record_from_dict(rec: RankRecord, data: dict[str, Any]) -> None:
 
     raw_candidates = (
         ("compression", "raw_bytes"),
+        ("compression", "bytes", "total_raw_bytes"),
         ("compression", "bytes", "compressed_raw_bytes"),
         ("compression", "bytes", "attempted_raw_bytes"),
         ("compression", "bytes", "raw_window_bytes"),
@@ -371,6 +374,25 @@ def _populate_record_from_dict(rec: RankRecord, data: dict[str, Any]) -> None:
     )
     if meta_b is not None:
         rec.metadata_bytes = _safe_int(meta_b)
+
+    fb_b = _extract_nested(
+        data,
+        ("compression", "raw_fallback_bytes"),
+        ("compression", "bytes", "raw_fallback_bytes"),
+        ("raw_fallback_bytes",),
+    )
+    if fb_b is not None:
+        rec.raw_fallback_bytes = _safe_int(fb_b)
+
+    na_committed = _extract_nested(
+        data,
+        ("native_arena_committed_peak_bytes",),
+        ("compression", "native_arena", "arena_peak_committed_bytes"),
+    )
+    if na_committed is not None:
+        rec.native_arena_committed_peak_bytes = max(
+            rec.native_arena_committed_peak_bytes, _safe_int(na_committed)
+        )
 
     # Pinned pool metrics
     p_peak = _extract_nested(
@@ -678,7 +700,8 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
     raw_total = sum(r.raw_bytes for r in ranks)
     alloc_total = sum(r.allocated_bytes for r in ranks)
     meta_total = sum(r.metadata_bytes for r in ranks)
-    stored_total = alloc_total + meta_total
+    raw_fallback_total = sum(r.raw_fallback_bytes for r in ranks)
+    stored_total = alloc_total + meta_total + raw_fallback_total
     eff_cr = (raw_total / stored_total) if (raw_total > 0 and stored_total > 0) else 1.0
     eff_rate_pct = (1.0 - stored_total / raw_total) * 100.0 if raw_total > 0 else 0.0
 
@@ -713,6 +736,7 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
             "raw_bytes": raw_total,
             "allocated_bytes": alloc_total,
             "metadata_bytes": meta_total,
+            "raw_fallback_bytes": raw_fallback_total,
             "effective_stored_bytes": stored_total,
             "effective_compression_ratio": eff_cr,
             "effective_compression_rate_pct": eff_rate_pct,
@@ -734,6 +758,9 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
             "per_rank_peak_max_bytes": max(per_rank_host_peaks, default=0),
             "same_timestamp_sum_peak_bytes": same_ts_sum,
             "sum_of_peaks_upper_bound_bytes": upper_bound,
+            "native_arena_committed_peak_sum_bytes": sum(
+                r.native_arena_committed_peak_bytes for r in ranks
+            ),
             "timeseries_available": ts_available,
         },
         "process_rss": {
@@ -920,6 +947,14 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
         else None
     )
 
+    base_p50 = base["timing"]["steady_step_p50_s"]
+    comp_p50 = comp["timing"]["steady_step_p50_s"]
+    steady_p50_overhead_pct = (
+        ((comp_p50 / base_p50) - 1.0) * 100.0
+        if (base_p50 is not None and comp_p50 is not None and base_p50 > 0)
+        else None
+    )
+
     timing_status = "PASS"
     if steady_overhead_pct is not None:
         if steady_overhead_pct > 50.0:
@@ -968,6 +1003,7 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
                 "raw_bytes": c_comp["raw_bytes"],
                 "allocated_bytes": c_comp["allocated_bytes"],
                 "metadata_bytes": c_comp["metadata_bytes"],
+                "raw_fallback_bytes": c_comp["raw_fallback_bytes"],
                 "effective_stored_bytes": c_comp["effective_stored_bytes"],
                 "effective_compression_ratio": eff_cr,
                 "effective_compression_rate_pct": eff_rate_pct,
@@ -986,6 +1022,7 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
                 "baseline_host_same_timestamp_sum_bytes": base_same_ts,
                 "compressed_host_same_timestamp_sum_bytes": comp_same_ts,
                 "host_same_timestamp_saved_bytes": same_ts_saved_bytes,
+                "compressed_native_arena_committed_peak_bytes": comp["host_total"]["native_arena_committed_peak_sum_bytes"],
                 "baseline_rss_delta_sum_bytes": base["process_rss"]["delta_peak_sum_bytes"],
                 "compressed_rss_delta_sum_bytes": comp["process_rss"]["delta_peak_sum_bytes"],
             },
@@ -997,8 +1034,10 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
                 "compressed_steady_step_mean_s": comp_steady,
                 "steady_step_overhead_pct": steady_overhead_pct,
                 "baseline_steady_p50_s": base["timing"]["steady_step_p50_s"],
+                "baseline_steady_p95_s": base["timing"]["steady_step_p95_s"],
                 "compressed_steady_p50_s": comp["timing"]["steady_step_p50_s"],
                 "compressed_steady_p95_s": comp["timing"]["steady_step_p95_s"],
+                "steady_step_p50_overhead_pct": steady_p50_overhead_pct,
             },
         },
     }
@@ -1071,6 +1110,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             "## 3. Host Total, Pinned Pool & Process RSS Memory",
             "",
+            "> **Metric Contract**: Cross-group memory comparison MUST use **Host peak** (`host_total_peak_bytes`). `pinned_peak_bytes` only reflects DMA staging slab capacity (not compressed DDR storage).",
+            "",
             "| Metric | Baseline | AdaCode | Delta / Saving |",
             "|---|---:|---:|---:|",
             f"| Pinned pool peak (sum across ranks) | {_fmt_mib(mem['baseline_pinned_peak_bytes'])} | {_fmt_mib(mem['compressed_pinned_peak_bytes'])} | {_fmt_mib(mem['pinned_peak_saved_bytes'])} |",
@@ -1078,6 +1119,13 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| Host peak (sum-of-peaks upper bound) | {_fmt_mib(mem['baseline_host_sum_of_peaks_bytes'])} | {_fmt_mib(mem['compressed_host_sum_of_peaks_bytes'])} | {_fmt_mib(mem['host_sum_of_peaks_saved_bytes'])} ({mem['host_sum_of_peaks_saved_pct']:.2f}% saved) |",
             f"| Host peak (same-timestamp sum) | {_fmt_mib(mem['baseline_host_same_timestamp_sum_bytes'])} | {_fmt_mib(mem['compressed_host_same_timestamp_sum_bytes'])} | {_fmt_mib(mem['host_same_timestamp_saved_bytes'])} |",
             f"| Host per-rank peak (min / median / max) | {_fmt_mib(base['host_total']['per_rank_peak_min_bytes'])} / {_fmt_mib(base['host_total']['per_rank_peak_median_bytes'])} / {_fmt_mib(base['host_total']['per_rank_peak_max_bytes'])} | {_fmt_mib(comp['host_total']['per_rank_peak_min_bytes'])} / {_fmt_mib(comp['host_total']['per_rank_peak_median_bytes'])} / {_fmt_mib(comp['host_total']['per_rank_peak_max_bytes'])} | - |",
+            *(
+                [
+                    f"| Native arena committed peak (sum across ranks, lazy-paged) | - | {_fmt_mib(mem['compressed_native_arena_committed_peak_bytes'])} | - |"
+                ]
+                if mem.get("compressed_native_arena_committed_peak_bytes", 0) > 0
+                else []
+            ),
             f"| Process RSS delta sum | {_fmt_mib(mem['baseline_rss_delta_sum_bytes'])} | {_fmt_mib(mem['compressed_rss_delta_sum_bytes'])} | - |",
             "",
             "## 4. First-Step vs Steady-State Step Time",
@@ -1086,7 +1134,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "|---|---:|---:|---:|",
             f"| First step (cold prior/slab) | {_fmt_ms(tim['baseline_first_step_mean_s'])} | {_fmt_ms(tim['compressed_first_step_mean_s'])} | {_fmt_pct(tim['first_step_overhead_pct'])} |",
             f"| Steady-state step mean | {_fmt_ms(tim['baseline_steady_step_mean_s'])} | {_fmt_ms(tim['compressed_steady_step_mean_s'])} | {_fmt_pct(tim['steady_step_overhead_pct'])} |",
-            f"| Steady-state p50 / p95 | {_fmt_ms(tim['baseline_steady_p50_s'])} / - | {_fmt_ms(tim['compressed_steady_p50_s'])} / {_fmt_ms(tim['compressed_steady_p95_s'])} | - |",
+            f"| Steady-state p50 / p95 | {_fmt_ms(tim['baseline_steady_p50_s'])} / {_fmt_ms(tim['baseline_steady_p95_s'])} | {_fmt_ms(tim['compressed_steady_p50_s'])} / {_fmt_ms(tim['compressed_steady_p95_s'])} | {_fmt_pct(tim['steady_step_p50_overhead_pct'])} |",
             "",
         ]
     )

@@ -147,7 +147,7 @@ index 496fd8d..d71f2c7 100644
              'free_slabs': len(self._free),
              'total_slabs': len(owned),
 diff --git a/mindspeed_mm/fsdp/features/memory/swap_core.py b/mindspeed_mm/fsdp/features/memory/swap_core.py
-index b25a837..c5b6063 100644
+index b25a837..caddaa9 100644
 --- a/mindspeed_mm/fsdp/features/memory/swap_core.py
 +++ b/mindspeed_mm/fsdp/features/memory/swap_core.py
 @@ -46,7 +46,7 @@ from dataclasses import dataclass
@@ -175,29 +175,31 @@ index b25a837..c5b6063 100644
  @dataclass(frozen=True)
  class MemDelta:
      """Memory state delta (bytes). >0 means increase, <0 means decrease"""
-@@ -98,7 +107,8 @@ class SwapHandle:
+@@ -98,7 +107,9 @@ class SwapHandle:
      _id_counter = itertools.count()  # process-wide monotonic id, for logging/debugging only
  
      def __init__(self, tensor, h2d_stream=None, d2h_stream=None, *,
 -                 cpu_arena: SlabArena, quantizer=None, meta=None):
 +                 cpu_arena: SlabArena, quantizer=None, meta=None,
-+                 codec=None, site_key: Optional[str] = None):
++                 codec=None, site_key: Optional[str] = None,
++                 on_host_mem_change=None):
          self.tensor: Optional[torch.Tensor] = tensor
          self.id = next(SwapHandle._id_counter)
          self._cpu_arena = cpu_arena
-@@ -111,6 +121,11 @@ class SwapHandle:
+@@ -111,6 +122,12 @@ class SwapHandle:
          # clear() (releasing whatever the meta holds, e.g. scales).
          self.quantizer = quantizer
          self.meta = meta
 +        self._codec = codec
 +        self._site_key = site_key if site_key is not None else f"handle_{self.id}"
++        self._on_host_mem_change = on_host_mem_change
 +        self._compressed_block = None
 +        self._window_layout: Optional[TensorBufferLayout] = None
 +        self._h2d_staging_buf: Optional[TensorBuffer] = None
          # H2D/D2H share one stream by default: on a half-duplex host link,
          # concurrent streams compete for bandwidth while a single stream
          # serializes both directions and eliminates cross-stream races.
-@@ -159,6 +174,40 @@ class SwapHandle:
+@@ -159,6 +176,45 @@ class SwapHandle:
          self._cpu_arena.free(self._cpu_buf)
          self._cpu_buf = None
  
@@ -216,6 +218,10 @@ index b25a837..c5b6063 100644
 +        if block is not None and self._codec is not None:
 +            self._codec.release_block(block)
 +
++    def _notify_host_mem_change(self) -> None:
++        if self._on_host_mem_change is not None:
++            self._on_host_mem_change()
++
 +    def _compress_cpu_buf(self) -> None:
 +        """Host-sync D2H, compress ``_cpu_buf.slab_slice``, and release pinned slot on success."""
 +        _host_sync_event(self._d2h_event)
@@ -231,6 +237,7 @@ index b25a837..c5b6063 100644
 +            self._compressed_block = block
 +            self._window_layout = layout
 +            self._free_cpu_buf()
++            self._notify_host_mem_change()
 +
 +    def is_compressed(self) -> bool:
 +        return self._compressed_block is not None
@@ -238,7 +245,7 @@ index b25a837..c5b6063 100644
      def bytes(self) -> int:
          return self._bytes
  
-@@ -200,7 +249,7 @@ class SwapHandle:
+@@ -200,7 +256,7 @@ class SwapHandle:
      def can_load(self) -> bool:
          return self._state == SwapState.DDR_ONLY
  
@@ -247,7 +254,7 @@ index b25a837..c5b6063 100644
          if self._state != SwapState.D2H_IN_PROGRESS:
              return MemDelta(0, 0)
          # Two distinct responsibilities, never shared on one ambient wait:
-@@ -219,6 +268,8 @@ class SwapHandle:
+@@ -219,6 +275,8 @@ class SwapHandle:
              self._d2h_event.wait(self._put_stream)
          self.tensor = None
          self._state = SwapState.DDR_ONLY
@@ -256,7 +263,7 @@ index b25a837..c5b6063 100644
          return MemDelta(hbm=-self._bytes, ddr=0)
  
      def _wait_h2d(self) -> MemDelta:
-@@ -233,9 +284,12 @@ class SwapHandle:
+@@ -233,9 +291,12 @@ class SwapHandle:
          self._h2d_event.wait(cur)
          if cur != self._put_stream:
              self._h2d_event.wait(self._put_stream)
@@ -272,7 +279,7 @@ index b25a837..c5b6063 100644
          self._state = SwapState.REPLICATED
          return MemDelta(hbm=0, ddr=0)
  
-@@ -263,6 +317,19 @@ class SwapHandle:
+@@ -263,6 +324,19 @@ class SwapHandle:
          if self._state in (SwapState.HBM_ONLY, SwapState.REPLICATED):
              return self.tensor
          if self._state == SwapState.DDR_ONLY:
@@ -292,7 +299,15 @@ index b25a837..c5b6063 100644
              if self._cpu_buf is None:
                  raise RuntimeError(f"Handle {self.id}: no cpu buffer in DDR_ONLY")
              return self._cpu_buf.restored
-@@ -315,6 +382,33 @@ class SwapHandle:
+@@ -305,6 +379,7 @@ class SwapHandle:
+             self._d2h_event.record(self._d2h_stream)
+         self._d2h_issued = True
+         self._state = SwapState.D2H_IN_PROGRESS
++        self._notify_host_mem_change()
+         return MemDelta(hbm=0, ddr=self._bytes)
+ 
+     def swap_in(self) -> MemDelta:
+@@ -315,6 +390,34 @@ class SwapHandle:
              raise RuntimeError(f"Handle {self.id}: cannot load while offload in progress")
          self._ensure_state(SwapState.DDR_ONLY)
  
@@ -321,12 +336,13 @@ index b25a837..c5b6063 100644
 +            self._h2d_staging_buf = staging
 +            self._h2d_issued = True
 +            self._state = SwapState.H2D_IN_PROGRESS
++            self._notify_host_mem_change()
 +            return MemDelta(hbm=self._bytes, ddr=0)
 +
          if self._cpu_buf is None:
              raise RuntimeError(f"Handle {self.id}: no cpu buffer to load from")
  
-@@ -346,20 +440,29 @@ class SwapHandle:
+@@ -346,20 +449,29 @@ class SwapHandle:
          # with it whatever the meta references (e.g. quant scale tensors).
          # pop() snapshots quantizer/meta before calling consume() -> clear().
          self.quantizer = self.meta = None
@@ -357,7 +373,7 @@ index b25a837..c5b6063 100644
              self.tensor = None
              self._state = SwapState.EMPTY
              return delta + MemDelta(hbm=0, ddr=-self._bytes)
-@@ -367,6 +470,8 @@ class SwapHandle:
+@@ -367,6 +479,8 @@ class SwapHandle:
          # has already settled any in-flight state into the branches above.
          self.tensor = None
          self._free_cpu_buf()
@@ -366,7 +382,7 @@ index b25a837..c5b6063 100644
          self._state = SwapState.EMPTY
          return delta
  
-@@ -434,7 +539,8 @@ class SwapCache:
+@@ -434,7 +548,8 @@ class SwapCache:
                   h2d_stream=None, d2h_stream=None, *,
                   cpu_arena: SlabArena, eviction_policy="fifo",
                   enable_prefetch: bool = True,
@@ -376,7 +392,7 @@ index b25a837..c5b6063 100644
          if not IS_DEVICE_AVAILABLE:
              raise RuntimeError(
                  "SwapCache requires a usable device (CUDA/NPU); swap is not "
-@@ -461,6 +567,10 @@ class SwapCache:
+@@ -461,6 +576,10 @@ class SwapCache:
          self._h2d_stream = h2d_stream
          self._d2h_stream = d2h_stream
          self._cpu_arena = cpu_arena
@@ -387,7 +403,7 @@ index b25a837..c5b6063 100644
          self._eviction_policy = eviction_policy
          self.handles: dict = {}  # insertion-ordered set of live handles (the key IS the entry)
          self.hbm_bytes = 0
-@@ -509,6 +619,37 @@ class SwapCache:
+@@ -509,6 +628,41 @@ class SwapCache:
          """Bytes that will remain in HBM once in-flight D2H copies complete."""
          return self.hbm_bytes - self._in_flight_bytes()
  
@@ -396,12 +412,16 @@ index b25a837..c5b6063 100644
 +        pinned_cap = int(stats_fn().get("total_capacity", 0)) if callable(stats_fn) else 0
 +        compressed_live = 0
 +        if self._codec is not None:
-+            b = self._codec.stats().get("bytes", {})
-+            compressed_live = (
-+                int(b.get("live_allocated_bytes", 0))
-+                + int(b.get("live_metadata_bytes", 0))
-+                + int(b.get("workspace_bytes", 0))
-+            )
++            live_fn = getattr(self._codec, "live_memory_bytes", None)
++            if callable(live_fn):
++                compressed_live = int(live_fn())
++            else:
++                b = self._codec.stats().get("bytes", {})
++                compressed_live = (
++                    int(b.get("live_allocated_bytes", 0))
++                    + int(b.get("live_metadata_bytes", 0))
++                    + int(b.get("workspace_bytes", 0))
++                )
 +        return pinned_cap + compressed_live
 +
 +    def _record_host_watermark(self) -> None:
@@ -425,7 +445,7 @@ index b25a837..c5b6063 100644
      def _wait_oldest_d2h(self) -> None:
          """Wait for the earliest-issued in-flight D2H to complete, freeing HBM fastest."""
          if not self._d2h_in_flight:
-@@ -516,6 +657,7 @@ class SwapCache:
+@@ -516,6 +670,7 @@ class SwapCache:
          handle = next(iter(self._d2h_in_flight))
          self._apply(handle.wait())
          self._d2h_in_flight.pop(handle, None)
@@ -433,7 +453,7 @@ index b25a837..c5b6063 100644
  
      def _evict_one(self) -> bool:
          """Evict one policy-selected victim; False if none is evictable."""
-@@ -583,6 +725,7 @@ class SwapCache:
+@@ -583,6 +738,7 @@ class SwapCache:
              return
          self._evict_to_soft_limit()
          self._wait_for_hard_limit()
@@ -441,13 +461,14 @@ index b25a837..c5b6063 100644
  
      def _evict_to_soft_limit(self) -> None:
          """Soft limit, projected reading: evict proactively until the bytes
-@@ -635,12 +778,14 @@ class SwapCache:
+@@ -635,12 +791,15 @@ class SwapCache:
          handle = SwapHandle(tensor, h2d_stream=self._h2d_stream,
                              d2h_stream=self._d2h_stream,
                              cpu_arena=self._cpu_arena, quantizer=quantizer,
 -                            meta=meta)
 +                            meta=meta, codec=self._codec,
-+                            site_key=f"put_{len(self._put_order)}")
++                            site_key=f"put_{len(self._put_order)}",
++                            on_host_mem_change=self._record_host_watermark)
          self.handles[handle] = None
          self._put_order.append(handle)
          self._handle_to_put_idx[handle] = len(self._put_order) - 1
@@ -457,7 +478,7 @@ index b25a837..c5b6063 100644
          self._iter_stats['put_cnt'] += 1
          return handle
  
-@@ -678,6 +823,7 @@ class SwapCache:
+@@ -678,6 +837,7 @@ class SwapCache:
              self._prefetch_chain()
          self._pop_count += 1
          self._iter_stats['pop_cnt'] += 1
@@ -465,7 +486,7 @@ index b25a837..c5b6063 100644
  
          # An emptied handle set does NOT trigger a spontaneous clear: the
          # foundation cannot infer training-step boundaries from its own state,
-@@ -745,6 +891,8 @@ class SwapCache:
+@@ -745,6 +905,8 @@ class SwapCache:
  
      def clear(self) -> None:
          """end_iteration() + release all handles; keeps _transitions for reuse."""
@@ -474,7 +495,7 @@ index b25a837..c5b6063 100644
          self.end_iteration()
          for handle in self.handles:
              handle.clear()
-@@ -753,6 +901,7 @@ class SwapCache:
+@@ -753,6 +915,7 @@ class SwapCache:
          self.hbm_bytes = 0
          self.ddr_bytes = 0
          self._cpu_arena.end_iteration()
@@ -483,7 +504,7 @@ index b25a837..c5b6063 100644
          # for the next iteration; call release_empty_slabs() explicitly to
          # return it to the torch host cache (not directly to the OS).
 diff --git a/mindspeed_mm/fsdp/features/memory/swap_manager.py b/mindspeed_mm/fsdp/features/memory/swap_manager.py
-index 84ebbcc..a805c5d 100644
+index 84ebbcc..4180607 100644
 --- a/mindspeed_mm/fsdp/features/memory/swap_manager.py
 +++ b/mindspeed_mm/fsdp/features/memory/swap_manager.py
 @@ -23,7 +23,13 @@ optimizer.zero_grad(); a custom training loop must drive step_end() itself —
@@ -549,13 +570,14 @@ index 84ebbcc..a805c5d 100644
  class SwapManager:
      """Owns the shared SwapCache and its iteration boundary.
  
-@@ -49,7 +97,38 @@ class SwapManager:
+@@ -49,7 +97,39 @@ class SwapManager:
          # factory); None is only a defensive fallback for direct construction.
          self._plan = plan if plan is not None else SwapPlanConfig()
          self._cache = None
 +        self._codec = None
          self._tenants = []
 +        self._step_idx = 0
++        self._baseline_cum_ddr_bytes = 0
 +        self._rss_start_bytes = _read_process_rss_bytes().get("rss_bytes")
 +        self._last_metrics: Optional[dict] = None
 +
@@ -588,7 +610,7 @@ index 84ebbcc..a805c5d 100644
  
      def get_cache(self, tenant: str = "default") -> SwapCache:
          if self._cache is None:
-@@ -75,6 +154,7 @@ class SwapManager:
+@@ -75,6 +155,7 @@ class SwapManager:
                  )
              else:
                  arena = SlabArena.on_demand(pin_memory=pin_memory)
@@ -596,7 +618,7 @@ index 84ebbcc..a805c5d 100644
              self._cache = SwapCache(
                  capacity_bytes=capacity_bytes,
                  soft_limit_bytes=soft_limit_bytes,
-@@ -82,6 +162,7 @@ class SwapManager:
+@@ -82,6 +163,7 @@ class SwapManager:
                  eviction_policy=self._plan.eviction_policy,
                  enable_prefetch=self._plan.enable_prefetch,
                  prefetch_capacity_bytes=prefetch_capacity_bytes,
@@ -604,7 +626,7 @@ index 84ebbcc..a805c5d 100644
              )
          if tenant not in self._tenants:
              self._tenants.append(tenant)
-@@ -98,7 +179,87 @@ class SwapManager:
+@@ -98,7 +180,162 @@ class SwapManager:
              f"slab_size_mb={self._plan.cpu_arena_slab_size_mb} "
              f"total_capacity_gib={stats['total_capacity'] / 1024 ** 3:.2f} stats={stats}")
  
@@ -615,14 +637,71 @@ index 84ebbcc..a805c5d 100644
 +        arena_stats = self._cache.arena_stats() if self._cache is not None else {}
 +        rss = _read_process_rss_bytes()
 +        swap_stats = dict(self._cache.stats) if self._cache is not None else {}
++        step_delta = step_summary.get("step_delta", {}) if isinstance(step_summary, dict) else {}
++        compressed_peak_bytes = 0
++        workspace_peak_bytes = 0
++        native_arena_committed_bytes = 0
++        native_arena_committed_peak_bytes = 0
 +        if self._codec is not None:
 +            compression = dict(self._codec.stats())
 +            b = compression.get("bytes", {})
-+            compression["raw_bytes"] = int(b.get("compressed_raw_bytes", 0))
-+            compression["allocated_bytes"] = int(b.get("allocated_bytes", 0))
-+            compression["metadata_bytes"] = int(b.get("metadata_bytes", 0))
++            cum_raw = int(b.get("total_raw_bytes", b.get("compressed_raw_bytes", 0)))
++            cum_alloc = int(b.get("allocated_bytes", 0))
++            cum_meta = int(b.get("metadata_bytes", 0))
++            cum_fb = int(b.get("raw_fallback_bytes", 0))
++            cum_stored = cum_alloc + cum_meta + cum_fb
++            cum_eff_ratio = float(
++                b.get(
++                    "effective_compression_ratio",
++                    (cum_raw / cum_stored) if (cum_raw > 0 and cum_stored > 0) else 1.0,
++                )
++            )
++            cum_eff_rate = float(
++                b.get(
++                    "effective_compression_rate_pct",
++                    (1.0 - cum_stored / cum_raw) * 100.0 if cum_raw > 0 else 0.0,
++                )
++            )
++            step_comp_raw = int(step_delta.get("compressed_raw_bytes", 0))
++            step_fb_raw = int(step_delta.get("raw_fallback_bytes", 0))
++            step_raw = int(step_delta.get("total_raw_bytes", step_comp_raw + step_fb_raw))
++            step_alloc = int(step_delta.get("allocated_bytes", 0))
++            step_meta = int(step_delta.get("metadata_bytes", 0))
++            step_stored = step_alloc + step_meta + step_fb_raw
++            step_eff_rate = float(
++                step_delta.get(
++                    "effective_compression_rate_pct",
++                    (1.0 - step_stored / step_raw) * 100.0 if step_raw > 0 else 0.0,
++                )
++            )
++            # Legacy compat keys
++            compression["raw_bytes"] = cum_raw
++            compression["allocated_bytes"] = cum_alloc
++            compression["metadata_bytes"] = cum_meta
++            compression["raw_fallback_bytes"] = cum_fb
++            # Explicit cumulative keys
++            compression["raw_bytes_cumulative"] = cum_raw
++            compression["allocated_bytes_cumulative"] = cum_alloc
++            compression["metadata_bytes_cumulative"] = cum_meta
++            compression["raw_fallback_bytes_cumulative"] = cum_fb
++            # Explicit single-step keys
++            compression["step_raw_bytes"] = step_raw
++            compression["step_allocated_bytes"] = step_alloc
++            compression["step_metadata_bytes"] = step_meta
++            compression["step_raw_fallback_bytes"] = step_fb_raw
++            compression["step_effective_compression_rate_pct"] = step_eff_rate
++            # Symmetric top-level rates
++            compression["effective_compression_rate_pct"] = cum_eff_rate
++            compression["effective_compression_ratio"] = cum_eff_ratio
++            compressed_peak_bytes = int(b.get("peak_total_bytes", 0))
++            workspace_peak_bytes = int(b.get("peak_workspace_bytes", 0))
++            na = compression.get("native_arena")
++            if isinstance(na, dict):
++                native_arena_committed_bytes = int(na.get("arena_current_committed_bytes", 0))
++                native_arena_committed_peak_bytes = int(na.get("arena_peak_committed_bytes", 0))
 +        else:
 +            peak_ddr = int(swap_stats.get("peak_ddr_bytes", 0))
++            cum_ddr = max(self._baseline_cum_ddr_bytes, peak_ddr)
 +            compression = {
 +                "enabled": False,
 +                "outcomes": {
@@ -634,6 +713,17 @@ index 84ebbcc..a805c5d 100644
 +                "raw_bytes": peak_ddr,
 +                "allocated_bytes": peak_ddr,
 +                "metadata_bytes": 0,
++                "raw_fallback_bytes": 0,
++                "raw_bytes_cumulative": cum_ddr,
++                "allocated_bytes_cumulative": cum_ddr,
++                "metadata_bytes_cumulative": 0,
++                "raw_fallback_bytes_cumulative": 0,
++                "step_raw_bytes": peak_ddr,
++                "step_allocated_bytes": peak_ddr,
++                "step_metadata_bytes": 0,
++                "step_raw_fallback_bytes": 0,
++                "step_effective_compression_rate_pct": 0.0,
++                "effective_compression_rate_pct": 0.0,
 +                "effective_compression_ratio": 1.0,
 +            }
 +        step_host_peak = (
@@ -652,6 +742,11 @@ index 84ebbcc..a805c5d 100644
 +            "pinned_step_end_bytes": int(arena_stats.get("total_capacity", 0)),
 +            "pinned_active_step_end_bytes": int(arena_stats.get("active_used", 0)),
 +            "host_total_peak_bytes": host_peak,
++            "host_step_peak_bytes": step_host_peak,
++            "compressed_peak_bytes": compressed_peak_bytes,
++            "workspace_peak_bytes": workspace_peak_bytes,
++            "native_arena_committed_bytes": native_arena_committed_bytes,
++            "native_arena_committed_peak_bytes": native_arena_committed_peak_bytes,
 +            "host_timeseries": [
 +                {
 +                    "step": effective_step,
@@ -674,6 +769,8 @@ index 84ebbcc..a805c5d 100644
          """Drive the per-step iteration boundary of the shared cache."""
          if self._cache is not None:
              self._cache.clear()
++            if self._codec is None:
++                self._baseline_cum_ddr_bytes += int(self._cache.stats.get("peak_ddr_bytes", 0))
 +            step_summary = (
 +                self._codec.mark_step_end(self._step_idx)
 +                if self._codec is not None else None
@@ -693,7 +790,7 @@ index 84ebbcc..a805c5d 100644
 +        if self._codec is not None:
 +            self._codec.close()
 diff --git a/mindspeed_mm/fsdp/params/feature_args.py b/mindspeed_mm/fsdp/params/feature_args.py
-index 73ac3db..5d2be27 100644
+index 73ac3db..5f0ff94 100644
 --- a/mindspeed_mm/fsdp/params/feature_args.py
 +++ b/mindspeed_mm/fsdp/params/feature_args.py
 @@ -13,6 +13,7 @@
@@ -714,7 +811,7 @@ index 73ac3db..5d2be27 100644
 +class CpuCompressionConfig(BaseArguments):
 +    """Configuration for lossless CPU-side AdaCode compression inside SwapCore.
 +
-+    Disabled by default (``SwapPlanConfig.cpu_compression = None``). When enabled,
++    Disabled by default (``SwapPlanConfig.cpu_compression.enabled = False``). When enabled,
 +    this class validates parameters locally without importing ``act_cpu_offload``;
 +    ``SwapManager`` lazily imports ``SwapCoreAdaCodeCodec`` on cache construction.
 +    """
@@ -841,18 +938,27 @@ index 73ac3db..5d2be27 100644
  class SwapPlanConfig(BaseArguments):
      """Physical resources of the shared swap cache (HBM<->DDR async swap),
      owned by the SwapManager. Memory features (op replay, act stash, ...)
-@@ -69,6 +200,10 @@ class SwapPlanConfig(BaseArguments):
+@@ -69,6 +200,19 @@ class SwapPlanConfig(BaseArguments):
          default="fifo",
          metadata={"help": "Swap cache eviction policy: 'fifo' or 'belady'. With keep_rate=0 (default) every put evicts everything and the two policies are equivalent; belady matters when keep_rate > 0 (evict the farthest-future use). 'size_order' evicts the largest payload first, so a byte budget is freed with the fewest copies (host issue economy); it matters under bursts (keep_rate > 0, prefetch backlog, hard-limit reclaim)."},
      )
-+    cpu_compression: Optional[CpuCompressionConfig] = field(
-+        default=None,
-+        metadata={"help": "Optional lossless CPU-side AdaCode compression config for offloaded SwapCore windows. None disables compression (default)."},
++    cpu_compression: CpuCompressionConfig = field(
++        default_factory=CpuCompressionConfig,
++        metadata={"help": "Lossless CPU-side AdaCode compression config for offloaded SwapCore windows (disabled by default: enabled=False)."},
 +    )
++
++    @model_validator(mode='before')
++    @classmethod
++    def _coerce_cpu_compression(cls, data):
++        if isinstance(data, dict) and "cpu_compression" in data and data["cpu_compression"] is None:
++            copied = dict(data)
++            copied["cpu_compression"] = CpuCompressionConfig()
++            return copied
++        return data
  
      @model_validator(mode='after')
      def _check_rates(self):
-@@ -421,3 +556,31 @@ class FeatureArguments(BaseArguments):
+@@ -421,3 +565,31 @@ class FeatureArguments(BaseArguments):
              plan.vocab_tile_size = None
              plan.store_logits = False
          return self
@@ -886,10 +992,10 @@ index 73ac3db..5d2be27 100644
 +        return self
 diff --git a/tests/ut_fsdp/features/memory/test_swap_core_adacode.py b/tests/ut_fsdp/features/memory/test_swap_core_adacode.py
 new file mode 100644
-index 0000000..215cbc4
+index 0000000..82dae4c
 --- /dev/null
 +++ b/tests/ut_fsdp/features/memory/test_swap_core_adacode.py
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,793 @@
 +"""Integration tests for MindSpeed-MM SwapCore + act_cpu_offload AdaCode compression.
 +
 +Covers:
@@ -1044,7 +1150,22 @@ index 0000000..215cbc4
 +class TestConfigAndValidation:
 +    def test_defaults_and_dict_coercion(self):
 +        fa = FeatureArguments()
-+        assert fa.swap_plan.cpu_compression is None
++        assert isinstance(fa.swap_plan.cpu_compression, CpuCompressionConfig)
++        assert fa.swap_plan.cpu_compression.enabled is False
++
++        coerced_none = SwapPlanConfig(cpu_compression=None)
++        assert isinstance(coerced_none.cpu_compression, CpuCompressionConfig)
++        assert coerced_none.cpu_compression.enabled is False
++
++        try:
++            FeatureArguments.register_field(
++                "swap_plan.cpu_compression.verify_roundtrip",
++                bool,
++                False,
++            )
++            assert "verify_roundtrip" in CpuCompressionConfig._dynamic_fields_info
++        finally:
++            CpuCompressionConfig._dynamic_fields_info.pop("verify_roundtrip", None)
 +
 +        fa_cfg = FeatureArguments(
 +            swap_plan=SwapPlanConfig(
@@ -1162,12 +1283,32 @@ index 0000000..215cbc4
 +        staging = arena.allocate_for_layout(layout)
 +        try:
 +            staging.slab_slice.copy_(saved_bytes)
-+            assert staging.slab_slice.data_ptr() % _DMA_ALIGN == 0
++            assert staging.byte_start % _DMA_ALIGN == 0
++            assert staging.slab_slice.data_ptr() - staging.slab.buf.data_ptr() == staging.byte_start
++            if staging.slab.buf.data_ptr() % _DMA_ALIGN == 0:
++                assert staging.slab_slice.data_ptr() % _DMA_ALIGN == 0
 +            _assert_bit_exact(staging.restored, unaligned)
 +        finally:
 +            arena.free(staging)
 +        assert arena.stats()["active_used"] == 0
 +        assert arena.stats()["total_capacity"] == 0
++
++        # Pooled arena after an unaligned-size prefix allocation -> byte_start > 0 and % _DMA_ALIGN == 0
++        pooled = SlabArena(slab_size_bytes=1024 * 1024, pin_memory=False, pool_policy="standard")
++        prefix = pooled.register(torch.empty(17, dtype=torch.bfloat16))
++        staging2 = pooled.allocate_for_layout(layout)
++        try:
++            assert staging2.byte_start > 0
++            assert staging2.byte_start % _DMA_ALIGN == 0
++            assert staging2.slab_slice.data_ptr() - staging2.slab.buf.data_ptr() == staging2.byte_start
++            if staging2.slab.buf.data_ptr() % _DMA_ALIGN == 0:
++                assert staging2.slab_slice.data_ptr() % _DMA_ALIGN == 0
++            staging2.slab_slice.copy_(saved_bytes)
++            _assert_bit_exact(staging2.restored, unaligned)
++        finally:
++            pooled.free(staging2)
++            pooled.free(prefix)
++        assert pooled.stats()["active_used"] == 0
 +
 +
 +class TestSwapHandleAndCacheAdaCode:
@@ -1471,6 +1612,35 @@ index 0000000..215cbc4
 +        finally:
 +            codec.close()
 +
++    def test_host_watermark_captures_inflight_staging_coexistence(self, monkeypatch):
++        _patch_sync_stream_layer(monkeypatch)
++        swap = _SpyStream("swap")
++        arena = SlabArena.on_demand(pin_memory=False)
++        codec = _make_codec(storage_mode="cpu_bytes")
++        cache = SwapCache(
++            capacity_bytes=0,
++            soft_limit_bytes=0,
++            h2d_stream=swap,
++            d2h_stream=swap,
++            cpu_arena=arena,
++            enable_prefetch=False,
++            codec=codec,
++        )
++        try:
++            x = _make_compressible_bf16((64, 1024), seed=23)
++            raw_bytes = x.nbytes
++            tok = cache.put(x)
++            del x
++            b_live = codec.stats()["bytes"]
++            compressed_live = int(b_live["live_allocated_bytes"]) + int(b_live["live_metadata_bytes"])
++            assert compressed_live > 0
++            # Pop triggers swap_in: transient h2d staging (raw_bytes) coexists with compressed_live + workspace
++            _ = cache.pop(tok)
++            assert cache.host_peak_bytes >= compressed_live + raw_bytes
++            cache.clear()
++        finally:
++            codec.close()
++
 +
 +class TestSwapManagerEndToEnd:
 +    def test_step_end_emits_parseable_metrics_and_close_idempotent(self, monkeypatch, caplog, tmp_path):
@@ -1496,6 +1666,45 @@ index 0000000..215cbc4
 +                _assert_bit_exact(out, expected)
 +                mgr.step_end()
 +
++        m = mgr._last_metrics
++        assert m is not None
++        for top_key in (
++            "host_step_peak_bytes",
++            "compressed_peak_bytes",
++            "workspace_peak_bytes",
++            "native_arena_committed_bytes",
++            "native_arena_committed_peak_bytes",
++        ):
++            assert top_key in m
++        comp_m = m["compression"]
++        for c_key in (
++            "effective_compression_rate_pct",
++            "effective_compression_ratio",
++            "raw_bytes_cumulative",
++            "allocated_bytes_cumulative",
++            "metadata_bytes_cumulative",
++            "raw_fallback_bytes_cumulative",
++            "step_raw_bytes",
++            "step_allocated_bytes",
++            "step_metadata_bytes",
++            "step_raw_fallback_bytes",
++            "step_effective_compression_rate_pct",
++        ):
++            assert c_key in comp_m
++        assert comp_m["raw_bytes_cumulative"] == 2 * comp_m["step_raw_bytes"]
++        assert comp_m["step_effective_compression_rate_pct"] > 0.0
++        assert comp_m["effective_compression_rate_pct"] > 0.0
++        ss = m["codec_step"]["steady_state"]
++        for s_key in (
++            "median_encode_time_s",
++            "median_decode_time_s",
++            "p95_encode_time_s",
++            "p95_decode_time_s",
++            "max_encode_time_s",
++            "max_decode_time_s",
++        ):
++            assert s_key in ss
++
 +        mgr.close()
 +        mgr.close()
 +
@@ -1520,3 +1729,63 @@ index 0000000..215cbc4
 +            assert rec.effective_cr > 1.1
 +            assert rec.pinned_active_step_end_bytes == 0
 +            assert rec.pinned_step_end_bytes == 0
++
++    def test_baseline_metrics_snapshot_symmetric_schema(self, monkeypatch):
++        _patch_sync_stream_layer(monkeypatch)
++        plan = SwapPlanConfig(
++            capacity_mb=0,
++            enable_prefetch=False,
++            cpu_arena_slab_size_mb=None,
++            pin_memory=False,
++        )
++        mgr = SwapManager(plan)
++        cache = mgr.get_cache("actstash")
++        try:
++            for _step in range(2):
++                x = _make_compressible_bf16((16, 1024), seed=5)
++                tok = cache.put(x)
++                _ = cache.pop(tok)
++                mgr.step_end()
++            m = mgr._last_metrics
++            assert m is not None
++            for top_key in (
++                "host_step_peak_bytes",
++                "compressed_peak_bytes",
++                "workspace_peak_bytes",
++                "native_arena_committed_bytes",
++                "native_arena_committed_peak_bytes",
++            ):
++                assert top_key in m
++            comp_m = m["compression"]
++            assert comp_m["enabled"] is False
++            assert comp_m["effective_compression_rate_pct"] == 0.0
++            assert comp_m["effective_compression_ratio"] == 1.0
++            assert comp_m["step_effective_compression_rate_pct"] == 0.0
++            assert comp_m["raw_bytes_cumulative"] == 2 * comp_m["step_raw_bytes"]
++            assert comp_m["step_raw_bytes"] > 0
++        finally:
++            mgr.close()
++
++    def test_native_arena_surfaces_committed_peak_bytes(self, monkeypatch):
++        _patch_sync_stream_layer(monkeypatch)
++        plan = SwapPlanConfig(
++            capacity_mb=0,
++            enable_prefetch=False,
++            cpu_arena_slab_size_mb=None,
++            pin_memory=False,
++            cpu_compression=CpuCompressionConfig(enabled=True, storage_mode="native_arena", codec_threads=1),
++        )
++        mgr = SwapManager(plan)
++        cache = mgr.get_cache("actstash")
++        try:
++            x = _make_compressible_bf16((32, 1024), seed=9)
++            expected = x.clone()
++            tok = cache.put(x)
++            out = cache.pop(tok)
++            _assert_bit_exact(out, expected)
++            mgr.step_end()
++            m = mgr._last_metrics
++            assert m is not None
++            assert m["native_arena_committed_peak_bytes"] > 0
++        finally:
++            mgr.close()

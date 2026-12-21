@@ -3,6 +3,8 @@
 > **使用说明**：当试验必须在内网隔离的昇腾 910B + Kunpeng ARM64 服务器上由内网 DeepSeek 辅助执行时，按以下两步操作：
 > 1. **派发任务**：复制本文第 1 部分的 **《任务指令与操作红线》** 发给内网 DeepSeek；
 > 2. **回传诊断**：要求内网 DeepSeek 每完成一个 Stage 或遇到任何阻塞时，严格按照第 2 部分的 **《运行阶段与异常反馈报告模板》** 输出报告，再将完整报告粘贴回本架构对话中进行根因定位或补丁生成。
+>
+> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #2`（2026-12-21 / Patch v2 + Stage 3 验收 + 放量测试任务）**）。
 
 ---
 
@@ -192,12 +194,14 @@ done
 | `fallback_error` 次数 & `last_error` | `<...>` |
 | 裸 Payload 压缩率 vs **有效压缩率（`(1 - (allocated_bytes + metadata_bytes + raw_fallback_bytes) / raw_bytes) × 100%`，膨胀记负值）** | `<...%>` |
 
-### 5.3 主机内存峰值、滞留与独立进程 RSS
+### 5.3 主机内存峰值、滞留与独立进程 RSS（跨组比较唯一口径：`host_total_peak_bytes`）
 | 指标项 | Baseline | Treatment (AdaCode) | 差值 |
 |---|---|---|---|
-| `pinned_arena` 峰值 (`peak_total_capacity_bytes` / `peak_active_slot_bytes`) | `<...>` | `<...>` | `<...>` |
+| `pinned_arena` 峰值 (`peak_total_capacity_bytes` / `peak_active_slot_bytes`，仅 DMA 暂存，不可单独作跨组节省结论) | `<...>` | `<...>` | `<...>` |
 | 步末 `pinned_arena` 滞留（`active_slot_bytes` / `idle_std_slab_count`） | `<...>` | `<...>` | `<...>` |
-| Host 总驻留：单 rank 峰值 | `<...>` | `<...>` | `<...>` |
+| Host 总驻留：单 rank 峰值（`host_total_peak_bytes`，**跨组唯一主口径**） | `<...>` | `<...>` | `<...>` |
+| Host 总驻留：当步峰值（`host_step_peak_bytes`）/ 压缩与 workspace 峰值 | `<...>` | `<...>` | `<...>` |
+| `native_arena` committed 峰值（`native_arena_committed_peak_bytes`，Linux 按需缺页） | `N/A` | `<...>` | `<...>` |
 | Host 总驻留：多卡同时点聚合 (`same_timestamp_sum`) | `<...>` | `<...>` | `<...>` |
 | Host 总驻留：各 rank 峰值之和上界 (`sum_of_peaks`) | `<...>` | `<...>` | `<...>` |
 | 独立进程 RSS / HWM (`get_process_rss_bytes`) | `<...>` | `<...>` | `<...>` |
@@ -206,7 +210,8 @@ done
 | 指标项 | Baseline | Treatment (AdaCode) | 增量 / 占比 |
 |---|---|---|---|
 | 首步（Step 0）步时 (`s`) | `<...>` | `<...>` | `<...>` |
-| 稳态步（Step >= 1）均值 / 中位数步时 (`s`) | `<...>` | `<...>` | `<...>` |
+| 稳态步（Step >= 1）中位数 / 均值 / p95 / max 步时 (`s`) | `<...>` | `<...>` | `<...>` |
+| Codec 稳态 `encode` / `decode` 中位数、均值、p95、max (`s`) | `N/A` | `<...>` | `<...>` |
 | 同步编解码 / D2H / H2D 分项耗时 (`s`) | `<...>` | `<...>` | `<...>` |
 | `04_parse_ab_results.py` 综合判定 | — | — | `<PASS / WARN / FAIL / N/A>` |
 
@@ -225,3 +230,90 @@ done
 - 架构与不变量契约：[migration_architecture.md](migration_architecture.md)
 - 五阶段操作步骤与排障手册：[qwen3vl_8b_experiment_handbook.md](qwen3vl_8b_experiment_handbook.md)
 - 昇腾试验脚本与配置文件集：[experiments/ascend_qwen3vl_swapcore/](../../experiments/ascend_qwen3vl_swapcore/README.md)
+
+---
+
+## 第 4 部分：增量同步与测试任务日志（每次同步请内网 DeepSeek 直接阅读最新一条）
+
+### Sync #1（历史记录）
+
+- Stage 2.2 四文件集成与 Patch v1 首次下发指令已归档于上文 **第 1.5 部分**。
+
+### Sync #2（2026-12-21）：Stage 3 验收结论、Patch v2（6 项修复）同步与下一阶段测试任务
+
+以下整段可直接作为内网 DeepSeek 的本轮执行说明：
+
+````markdown
+#### 1. Stage 2.3 + Stage 3 验收结论与统一口径（红线 #9）
+- **阶段判定：Phase A 核心可行性门禁通过（条件 GO）**。确定性模式下 6/6 步 loss 与 grad_norm 逐位一致，`verify_roundtrip` 1512/1512 块零错误零回退，步末零残留，非确定性生产配置稳态步时落入噪声区间。
+- **统一压缩率口径（死限制：`(1 - 压后大小 / 压前大小) × 100%`，禁止使用倍率或旧术语）**：
+  - 端到端有效压缩率（含元数据 `3.3 KiB/步`）：**`28.62%`**（`46.69 → 33.30 MiB`，三种存储模式一致，超过 `>= 20.0%` 门禁）；独立 CPU 微基准压缩率 **`29.16%`**。
+  - **宿主总内存峰值降幅（跨组唯一主口径 `host_total_peak_bytes`）**：`adacode_ondemand` 为 **`26.75%`**（`46.69 → 34.20 MiB`），`adacode_native_arena` 为 **`28.61%`**（`46.69 → 33.33 MiB`）。
+  - Pinned 独立降幅 `98.12%`（`46.69 → 0.88 MiB`）仅反映 DMA 暂存槽解耦，**不可替代宿主总内存降幅**；`adacode_ondemand` 与 `adacode_native_arena` 的 `0.87 MiB` 差值源自 `cpu_bytes` 模式常驻复用的编码缓冲 `self._scratch`（`workspace_bytes`）。
+  - `adacode_native_arena` 后续须同时汇报按需缺页预留量 `native_arena_committed_peak_bytes`。
+
+#### 2. 对报告 §7「需要你定的事」的明确裁决
+1. **`adacode_deter_noverify`**：**不必专门阻塞等卡补跑**（无损与开销归因已闭环）；仅当 0–3 卡恰好空闲时可顺手补跑 2.5 分钟收口（见 Task T4）。
+2. **6 项补丁/遥测/单测问题**：**不要在内网 `MindSpeed-MM` 侧直接改代码或提 PR**，继续保持 `actCpuOffload` 为唯一修改源；本轮已全部在 `actCpuOffload` 修复并重新打包为 **Patch v2**（`mindspeed_mm_swapcore_adacode.patch`，`77,759 B`，sha256 `64053ac7e4fdccdf...`）。
+3. **启动前设备占用核查**：鉴于 `npu_owners.json` 与 `npu-smi` 可能陈旧，启动分布式训练前先确认目标卡无他人的 vLLM 进程及 `HCCL` 端口冲突。
+
+#### 3. Patch v2 内置的 6 项修复摘要
+1. **在途水位线采样 + `native_arena` committed 透出（Issue #1）**：`SwapHandle` 在 `D2H_IN_PROGRESS`、压缩释放后与 `H2D_IN_PROGRESS`（`compressed_block` + `h2d_staging_buf` 瞬态共存）三处通知 `SwapCache._record_host_watermark()`（走 O(1) `codec.live_memory_bytes()`）；`SWAPCORE_METRICS` 新增 `host_step_peak_bytes`、`compressed_peak_bytes`、`workspace_peak_bytes`、`native_arena_committed_bytes` 与 `native_arena_committed_peak_bytes`；`04_parse_ab_results.py` 增补 Metric Contract 声明与 `Native arena committed peak` 行。
+2. **顶层压缩率契约对称（Issue #2）**：`enabled=True` 与 `enabled=False` 双分支统一在 `compression` 顶层输出 `effective_compression_rate_pct`（主口径）与 `effective_compression_ratio`（兼容旧键）。
+3. **累计量与单步量显式拆分 + `raw_fallback_bytes` 入账（Issue #3）**：`codec` 新增 `raw_fallback_bytes` 与 `total_raw_bytes` 并将回退字节严格计入有效压缩率压后分子；`step_delta` 新增 `raw_fallback_bytes`、`total_raw_bytes`、`effective_compression_rate_pct`；`SWAPCORE_METRICS.compression` 保留旧键兼容，同时新增显式 `*_cumulative` 与单步 `step_raw_bytes` / `step_allocated_bytes` / `step_metadata_bytes` / `step_raw_fallback_bytes` / `step_effective_compression_rate_pct`。
+4. **稳态耗时抗离群统计（Issue #4）**：`codec_step.steady_state` 在保留 `mean_*` 兼容键的同时新增 `median_encode_time_s` / `median_decode_time_s`、`p95_*` 与 `max_*`；`04_parse_ab_results.py` 输出 `baseline_steady_p95_s` 与 `steady_step_p50_overhead_pct`。
+5. **消除 `'cpu_compression' is not a BaseArguments subclass` 警告（Issue #5）**：根因为 `Optional[CpuCompressionConfig]` 是 `Union` 导致 `config_manager.py` 的 `isinstance(..., type)` 为 `False`；改为 `cpu_compression: CpuCompressionConfig = field(default_factory=CpuCompressionConfig)` 并配 `mode='before'` 兼容 YAML `null`，实测 `ConfigManager` 处理 `verify_roundtrip: true` 与 `cpu_compression: null` 均零警告。
+6. **裁定并修复非 pinned 512B 对齐断言（Issue #6）**：Linux 下 `pin_memory=False` 仅保 64B 基址对齐，`allocate_for_layout` 保证槽内偏移 `byte_start % 512 == 0`（生产 `pin_memory=True` 页对齐故 24/24 通过）；单测已改为断言 `byte_start % _DMA_ALIGN == 0` 与相对基址偏移一致，并补充 pooled arena 下 `byte_start > 0` 用例。
+
+#### 4. Patch v1 → Patch v2 安全升级步骤（严禁直接用 v2 的 `--revert` 回退 v1）
+> **重要警告**：Patch v2 的 hunk 与 Patch v1 不同，**禁止在已应用 Patch v1 的工作树上执行新 `--revert`**（`git apply -R` 会失败）。必须先将 `/workspace/MindSpeed-MM` 彻底重置回基线快照提交 `2b5ed5484eee3578e917ce5002d69461e9c3dc43` 再应用 Patch v2。
+
+```bash
+# 1. 拉取最新 actCpuOffload（feat/ascend-mindspeed-mm-swapcore）并确认包含 Sync #2 与 Patch v2
+cd /workspace/actCpuOffload
+git pull --ff-only origin feat/ascend-mindspeed-mm-swapcore
+
+# 2. 将 MindSpeed-MM 彻底回退至基线快照（如 Patch v1 已提交到分支，请改用 git reset --hard <baseline_commit>）
+cd /workspace/MindSpeed-MM
+git checkout -- mindspeed_mm/fsdp/params/feature_args.py \
+                mindspeed_mm/fsdp/features/memory/slab_arena.py \
+                mindspeed_mm/fsdp/features/memory/swap_core.py \
+                mindspeed_mm/fsdp/features/memory/swap_manager.py
+rm -f tests/ut_fsdp/features/memory/test_swap_core_adacode.py
+
+# 3. 确认状态为 UNPATCHED_EXACT
+cd /workspace/actCpuOffload
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /workspace/MindSpeed-MM --status
+
+# 4. 应用 Patch v2、py_compile 并跑全部 4 套 SwapCore UT（重点确认 test_allocate_for_layout_restores_strided_and_unaligned_offset 通过）
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /workspace/MindSpeed-MM \
+  --apply --create-branch feat/swapcore-adacode-compression --run-tests
+```
+
+升级验收检查项：
+- 4 套 UT 全部 `0 failed`（含 `test_allocate_for_layout_restores_strided_and_unaligned_offset`）；
+- 带 `verify_roundtrip: true` 启动时，日志中**不再出现** `Failed to register YAML field ... 'cpu_compression'` 警告；
+- `SWAPCORE_METRICS` JSON 中包含 `effective_compression_rate_pct`、`*_cumulative`、`step_*`、`host_step_peak_bytes`、`native_arena_committed_peak_bytes` 以及 `codec_step.steady_state.{median,p95,max}_*`。
+
+#### 5. 下一阶段测试任务清单（按优先级执行）
+- **Task T1（无需等 NPU，约 2 分钟）— 既有日志复核与 `iter4` 尖峰初查**：
+  1. 检查已有 Stage 3 `summary.json` / `run.log` 中 `codec_step.step_delta.decode_calls` 是否确为 `63`（并核查 `bench_codec_verify.py` 解码目标缓冲是否存在首次缺页/额外拷贝导致 `79.4 ms` vs 真机 `22.8 ms` 差距）；
+  2. 结合 `iter4` 尖峰现象，初步排查是否由 Python GC、dataloader 周期边界或同机 vLLM 进程抢核触发（后续放量时可跑 `8–10` 步观察尖峰是否周期出现，并记录 `gc.get_count()` 或 `OMP_NUM_THREADS` / CPU 负载）。
+- **Task T2（主线高价值试验 — 8 卡 + 长序列放量；若 8 卡不可用可先 4 卡）**：
+  - 将每卡卸载工作集从 `46.69 MiB` 拉升至数百 MiB–GiB 级：**`cutoff_len=4096`**（若显存允许再测 **`cutoff_len=8192`**），固定 `micro_batch=1`、`8–10` 步、`capacity_mb: 0`、`enable_prefetch: false`、`codec_threads: 1`、`quantizer: null`、`NON_MEGATRON=true`；
+  - 对比三组：`baseline_ondemand` vs `adacode_ondemand` vs `adacode_native_arena`；
+  - 必采字段：`host_total_peak_bytes`、`host_step_peak_bytes`、`compressed_peak_bytes`、`workspace_peak_bytes`、`native_arena_committed_peak_bytes`、`process_rss`、`step_effective_compression_rate_pct`、`codec_step.steady_state.{median,mean,p95,max}_{encode,decode}_time_s`、`fallback_*` 分布，并用 `04_parse_ab_results.py` 产出 `.md` 与 `.json`。
+- **Task T3（Phase B 摸底，在 T2 完成后执行）**：
+  1. 在 `adacode_native_arena` 上扫描 `codec_threads` = `1` / `2` / `4`（留意多进程 CPU 争抢与 Kunpeng NUMA 带宽）；
+  2. 开启上游异步缓存与预取（`capacity_mb > 0` + `enable_prefetch: true`），对比 `baseline` vs `adacode_native_arena` 的 HBM 命中、DDR 读取延迟与稳态步时中位数。
+- **Task T4（可选，低优先级）**：
+  - 仅当 `0–3` 卡恰好空闲时顺手补跑 `adacode_deter_noverify`（约 2.5 分钟），完成端到端校验开销拆解收口；否则跳过。
+
+#### 6. 回传格式要求
+- 请严格按本文 **第 2 部分《运行阶段与异常反馈报告模板》** 回传结果；
+- 所有压缩率必须按 **`(1 - 压后大小 / 压前大小) × 100%`** 上报（遵守红线 #9 与 `AGENTS.md`）；
+- 跨组内存对比唯一使用 **`host_total_peak_bytes`**（同时单独列出 `native_arena_committed_peak_bytes` 与 `pinned_peak_bytes`）；
+- 稳态步时与编解码耗时须同时报告 **中位数（p50）**、**均值**、**p95** 与 **max**。
+````

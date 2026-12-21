@@ -278,12 +278,27 @@ class TestSwapCodec(unittest.TestCase):
                     self.assertEqual(out_err, CompressionOutcome.FALLBACK_ERROR)
                     self.assertIsNone(blk_err)
 
-                    # Release idempotency
+                    # Release idempotency + O(1) live_memory_bytes check
+                    b_before = codec.stats()["bytes"]
+                    expected_live_before = (
+                        b_before["live_allocated_bytes"]
+                        + b_before["live_metadata_bytes"]
+                        + b_before["workspace_bytes"]
+                    )
+                    self.assertEqual(codec.live_memory_bytes(), expected_live_before)
+                    self.assertGreater(expected_live_before, 0)
+
                     self.assertTrue(codec.release_block(blk1))
                     self.assertFalse(codec.release_block(blk1))
                     self.assertTrue(codec.release_block(blk2))
 
                     st = codec.stats()
+                    expected_live_after = (
+                        st["bytes"]["live_allocated_bytes"]
+                        + st["bytes"]["live_metadata_bytes"]
+                        + st["bytes"]["workspace_bytes"]
+                    )
+                    self.assertEqual(codec.live_memory_bytes(), expected_live_after)
                     self.assertEqual(st["storage_mode"], storage_mode)
                     self.assertEqual(st["outcomes"]["compressed"], 2)
                     self.assertEqual(st["outcomes"]["fallback_unsupported"], 2)
@@ -291,6 +306,27 @@ class TestSwapCodec(unittest.TestCase):
                     self.assertEqual(st["outcomes"]["fallback_error"], 1)
                     self.assertIsNotNone(st["last_error"])
                     self.assertEqual(st["bytes"]["live_allocated_bytes"], 0)
+                    # Verify raw_fallback_bytes & total_raw_bytes accounting (unsupported + insuff + error)
+                    self.assertEqual(st["bytes"]["raw_fallback_bytes"], 8192 + 1024 + 16384 + 16384)
+                    self.assertEqual(
+                        st["bytes"]["total_raw_bytes"],
+                        st["bytes"]["compressed_raw_bytes"] + st["bytes"]["raw_fallback_bytes"],
+                    )
+                    expected_stored = (
+                        st["bytes"]["allocated_bytes"]
+                        + st["bytes"]["metadata_bytes"]
+                        + st["bytes"]["raw_fallback_bytes"]
+                    )
+                    expected_rate_pct = (
+                        1.0 - expected_stored / st["bytes"]["total_raw_bytes"]
+                    ) * 100.0
+                    self.assertAlmostEqual(
+                        st["bytes"]["effective_compression_rate_pct"], expected_rate_pct, places=6
+                    )
+                    self.assertIn("raw_fallback_bytes", step1["step_delta"])
+                    self.assertIn("total_raw_bytes", step1["step_delta"])
+                    self.assertIn("effective_compression_rate_pct", step1["step_delta"])
+                    self.assertGreater(step1["step_delta"]["effective_compression_rate_pct"], 0.0)
                     if storage_mode == "cpu_bytes":
                         self.assertGreater(st["bytes"]["workspace_bytes"], 0)
                         self.assertEqual(
@@ -301,6 +337,60 @@ class TestSwapCodec(unittest.TestCase):
                         self.assertEqual(st["native_arena"]["arena_current_payload_bytes"], 0)
                 finally:
                     codec.close()
+
+    def test_steady_state_robust_timing_and_fallback_step_delta(self) -> None:
+        codec = SwapCoreAdaCodeCodec(
+            SwapCodecConfig(enabled=True, storage_mode="cpu_bytes", min_tensor_bytes=4096),
+            torch_mod=torch,
+        )
+        try:
+            # Step 0 (first_step, excluded from steady_state)
+            codec._compressed_count += 1
+            codec._compressed_raw_bytes += 10000
+            codec._allocated_bytes += 6000
+            codec._metadata_bytes += 500
+            codec._encode_time_s += 0.500
+            codec._decode_time_s += 0.100
+            codec.mark_step_end(0)
+
+            # Steady steps 1..4 with a huge outlier spike at step 3
+            enc_deltas = [0.030, 0.032, 0.700, 0.031]
+            dec_deltas = [0.020, 0.022, 0.200, 0.021]
+            step_res = None
+            for idx, (de, dd) in enumerate(zip(enc_deltas, dec_deltas), start=1):
+                codec._compressed_count += 1
+                codec._compressed_raw_bytes += 10000
+                codec._allocated_bytes += 6000
+                codec._metadata_bytes += 500
+                if idx == 4:
+                    codec._fallback_insufficient_saving_count += 1
+                    codec._raw_fallback_bytes += 10000
+                codec._encode_time_s += de
+                codec._decode_time_s += dd
+                step_res = codec.mark_step_end(idx)
+
+            assert step_res is not None
+            # Step 4 delta includes fallback in denominator & numerator
+            d4 = step_res["step_delta"]
+            self.assertEqual(d4["total_raw_bytes"], 20000)
+            self.assertEqual(d4["raw_fallback_bytes"], 10000)
+            self.assertAlmostEqual(
+                d4["effective_compression_rate_pct"],
+                (1.0 - (6000 + 500 + 10000) / 20000) * 100.0,
+                places=6,
+            )
+
+            ss = step_res["steady_state"]
+            self.assertEqual(ss["steps"], 4)
+            self.assertAlmostEqual(ss["mean_encode_time_s"], sum(enc_deltas) / 4.0, places=6)
+            self.assertAlmostEqual(ss["median_encode_time_s"], 0.0315, places=6)
+            self.assertAlmostEqual(ss["max_encode_time_s"], 0.700, places=6)
+            self.assertGreater(ss["p95_encode_time_s"], ss["median_encode_time_s"])
+            self.assertLessEqual(ss["p95_encode_time_s"], ss["max_encode_time_s"])
+            self.assertAlmostEqual(ss["median_decode_time_s"], 0.0215, places=6)
+            self.assertAlmostEqual(ss["max_decode_time_s"], 0.200, places=6)
+        finally:
+            codec.close()
 
 
 class TestRefSlabArena(unittest.TestCase):

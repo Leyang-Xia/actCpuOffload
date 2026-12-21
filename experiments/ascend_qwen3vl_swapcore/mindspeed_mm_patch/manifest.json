@@ -3,8 +3,8 @@
   "upstream_repo": "https://gitcode.com/Ascend/MindSpeed-MM.git",
   "upstream_commit": "2b5ed5484eee3578e917ce5002d69461e9c3dc43",
   "patch_file": "mindspeed_mm_swapcore_adacode.patch",
-  "patch_sha256": "434026c4838f323185864968e7de56de00db6491abf95f5bd7c6a6e5b42319e0",
-  "patch_bytes": 65541,
+  "patch_sha256": "64053ac7e4fdccdf0a3eb3a7f822213e236732ac6ed79ea13a0d6ad69ce14c7e",
+  "patch_bytes": 77759,
   "required_package": "actCpuOffload (pip install --no-deps -e . or PYTHONPATH=src)",
   "files": [
     {
@@ -12,8 +12,8 @@
       "action": "modify",
       "base_sha256": "4d378b7952c94b4575d01cb2ce09a29d058f89c243cadb02f627124d99b6c439",
       "base_lines": 423,
-      "patched_sha256": "ac5b194fa343b2ba69e0db88fbb6231baf067bf9de98ab572ba7e9e1c2d18c5b",
-      "patched_lines": 586
+      "patched_sha256": "734892a8e1a1d8085fc0e41fa2c0d99c6d72eefec85ffc291dde0d1b54f01047",
+      "patched_lines": 595
     },
     {
       "path": "mindspeed_mm/fsdp/features/memory/slab_arena.py",
@@ -28,24 +28,24 @@
       "action": "modify",
       "base_sha256": "9f42191e3aac77f81913cccab50453fdb45fb5692a69c2637bc495df11b29b80",
       "base_lines": 781,
-      "patched_sha256": "f8948cc63193304b3060afe3d724548509ea0979fb70e2c10921b8ad4405794b",
-      "patched_lines": 930
+      "patched_sha256": "9c4676f26a09ab1d3362c83810f288041fff355a068eb0abf21c2feb309e2b84",
+      "patched_lines": 944
     },
     {
       "path": "mindspeed_mm/fsdp/features/memory/swap_manager.py",
       "action": "modify",
       "base_sha256": "b5923e9e424bb9689d74701b724810d0edbac80f92442437ce2a14b6c65d260e",
       "base_lines": 104,
-      "patched_sha256": "2d716b455ef3dab8fc31f5dd270f8c79f3249b070fa967ff14c2aafb413b6120",
-      "patched_lines": 265
+      "patched_sha256": "715e7ba8c1093ea51679d0637fd2597d918930382ffaae87aa26dc9438addd41",
+      "patched_lines": 341
     },
     {
       "path": "tests/ut_fsdp/features/memory/test_swap_core_adacode.py",
       "action": "add",
       "base_sha256": null,
       "base_lines": 0,
-      "patched_sha256": "17a3b87819964e73f6358115ab614221996e7b4ab757b857ba007ff12e8ce1d6",
-      "patched_lines": 630
+      "patched_sha256": "26c15ab2a3189add0959235ce6bbd5676ca8c0f55fe14d9009a4708ad7d21ce8",
+      "patched_lines": 793
     }
   ]
 }
