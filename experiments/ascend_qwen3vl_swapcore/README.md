@@ -1,6 +1,6 @@
 # Ascend 910B + Kunpeng ARM64 SwapCore Experiment Kit (Qwen3-VL 8B)
 
-> **Scope Notice (Phase A)**: This kit provides the preflight probe, `ARM64-NEON` native build/bench script, `MindSpeed-MM` AST inspector, standalone NPU/CPU SwapCore reference gate, controlled-variable YAML overlays, and A/B log/JSON parser. It **does not** contain upstream `MindSpeed-MM` 4-file source patches, and **no Ascend 910B real-machine training numbers exist yet** (`288 MiB/rank` / `2.25 GiB` across 8 ranks are design estimates; real integration and metrics are collected in intranet Stage 2–4).
+> **Scope Notice (Phase A)**: This kit provides the preflight probe, `ARM64-NEON` native build/bench script, `MindSpeed-MM` AST inspector, **verified 4-file + UT `MindSpeed-MM@2b5ed54` patch & sync CLI (`mindspeed_mm_patch/`)**, standalone NPU/CPU SwapCore reference gate, schema-aligned controlled-variable YAML overlays, and A/B log/JSON parser. Local macOS pytest passes all 4 MindSpeed-MM UT suites (`61 passed, 33 skipped, 0 failed`), while **no Ascend 910B real-machine training numbers exist yet** (`288 MiB/rank` / `2.25 GiB` across 8 ranks are design estimates; real NPU verification happens in intranet Stage 1–4).
 
 Standalone preflight, native ARM64-NEON build/benchmark, MindSpeed MM AST audit, NPU SwapCore lossless A/B gate, and multi-rank log/JSON parser for validating AdaCode activation compression on MindSpeed MM FSDP2 (`NON_MEGATRON=true`).
 
@@ -9,6 +9,10 @@ Standalone preflight, native ARM64-NEON build/benchmark, MindSpeed MM AST audit,
 ```text
 experiments/ascend_qwen3vl_swapcore/
 ├── README.md
+├── mindspeed_mm_patch/
+│   ├── mindspeed_mm_swapcore_adacode.patch
+│   ├── manifest.json
+│   └── apply_to_mindspeed_mm.py
 ├── configs/
 │   ├── qwen3vl_8b_stash_baseline_ondemand.overlay.yaml
 │   ├── qwen3vl_8b_stash_adacode_ondemand.overlay.yaml
@@ -24,7 +28,7 @@ experiments/ascend_qwen3vl_swapcore/
 
 ## Controlled-Variable YAML Overlays
 
-All four overlays under `configs/` explicitly disable orthogonal offload/recompute/quantization features (`fsdp2_cpu_offload_policy: false`, `adamw_swap: false`, `op_replay: false`, `device_payload_quantization: false`) and pin `features.activation_offload_plan` to `impl: stash`, `capacity_mb: 0`, and `enable_prefetch: false`:
+All four overlays under `configs/` match MindSpeed-MM's real `Arguments` / `FeatureArguments` / `SwapPlanConfig` schema (`2b5ed54`): they explicitly set `parallel.fsdp_plan.cpu_offload: false`, `training.optimizer: adamw`, `features.enable_activation_offload: true`, `features.recompute_plan.op_replay_scopes: []`, `features.activation_offload_plan: {impl: stash, quantizer: null}`, and sibling `features.swap_plan` with `capacity_mb: 0` and `enable_prefetch: false`:
 
 | Overlay | `cpu_arena_slab_size_mb` | `cpu_compression` | Purpose |
 |---|---:|---|---|
@@ -63,6 +67,23 @@ python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py \
 ```
 
 Omit `--repo-root` to auto-discover an installed `mindspeed_mm` package. Extracts exact line numbers and signatures for `swap_core.py`, `slab_arena.py`, `swap_manager.py`, `act_stash.py`, `apply_features.py`, `feature_args.py`, and the corresponding `tests/ut_fsdp/features/memory/` unit tests.
+
+### 3b. Apply Verified MindSpeed-MM Patch & Merge Config
+
+```bash
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /path/to/MindSpeed-MM --status
+
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /path/to/MindSpeed-MM \
+  --apply --create-branch feat/swapcore-adacode-compression --run-tests
+
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --merge-config \
+  --base-yaml /path/to/MindSpeed-MM/examples/qwen3vl/qwen3vl_8B_config_v1.yaml \
+  --overlay-yaml experiments/ascend_qwen3vl_swapcore/configs/qwen3vl_8b_stash_adacode_ondemand.overlay.yaml \
+  --output-yaml ./configs_merged/qwen3vl_8b_adacode_ondemand.yaml
+```
 
 ### 4. Standalone NPU / CPU SwapCore Gate & 36-Layer Synthetic A/B
 

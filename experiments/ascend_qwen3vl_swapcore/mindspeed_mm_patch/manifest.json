@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "https://gitcode.com/Ascend/MindSpeed-MM.git",
+  "upstream_commit": "2b5ed5484eee3578e917ce5002d69461e9c3dc43",
+  "patch_file": "mindspeed_mm_swapcore_adacode.patch",
+  "patch_sha256": "434026c4838f323185864968e7de56de00db6491abf95f5bd7c6a6e5b42319e0",
+  "patch_bytes": 65541,
+  "required_package": "actCpuOffload (pip install --no-deps -e . or PYTHONPATH=src)",
+  "files": [
+    {
+      "path": "mindspeed_mm/fsdp/params/feature_args.py",
+      "action": "modify",
+      "base_sha256": "4d378b7952c94b4575d01cb2ce09a29d058f89c243cadb02f627124d99b6c439",
+      "base_lines": 423,
+      "patched_sha256": "ac5b194fa343b2ba69e0db88fbb6231baf067bf9de98ab572ba7e9e1c2d18c5b",
+      "patched_lines": 586
+    },
+    {
+      "path": "mindspeed_mm/fsdp/features/memory/slab_arena.py",
+      "action": "modify",
+      "base_sha256": "468b760a2ac86af360038a53e01ccc154a2b963d26adc6f0ebfa942f9062fa30",
+      "base_lines": 416,
+      "patched_sha256": "9b6f3f940a899096811836f6765fb1553c5daed752e9561ab02713cd8454cc74",
+      "patched_lines": 504
+    },
+    {
+      "path": "mindspeed_mm/fsdp/features/memory/swap_core.py",
+      "action": "modify",
+      "base_sha256": "9f42191e3aac77f81913cccab50453fdb45fb5692a69c2637bc495df11b29b80",
+      "base_lines": 781,
+      "patched_sha256": "f8948cc63193304b3060afe3d724548509ea0979fb70e2c10921b8ad4405794b",
+      "patched_lines": 930
+    },
+    {
+      "path": "mindspeed_mm/fsdp/features/memory/swap_manager.py",
+      "action": "modify",
+      "base_sha256": "b5923e9e424bb9689d74701b724810d0edbac80f92442437ce2a14b6c65d260e",
+      "base_lines": 104,
+      "patched_sha256": "2d716b455ef3dab8fc31f5dd270f8c79f3249b070fa967ff14c2aafb413b6120",
+      "patched_lines": 265
+    },
+    {
+      "path": "tests/ut_fsdp/features/memory/test_swap_core_adacode.py",
+      "action": "add",
+      "base_sha256": null,
+      "base_lines": 0,
+      "patched_sha256": "17a3b87819964e73f6358115ab614221996e7b4ab757b857ba007ff12e8ce1d6",
+      "patched_lines": 630
+    }
+  ]
+}

@@ -163,28 +163,32 @@ python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py \
 - 单元测试文件：`tests/ut_fsdp/features/memory/test_swap_core.py`、`tests/ut_fsdp/features/memory/test_slab_preallocation.py`、`tests/ut_fsdp/features/memory/test_act_stash.py`；
 - 关键结构：确认 `SwapHandle` 状态名与枚举值、`SlabArena.__init__` 参数（特别是 `slab_size_mb` 支持 `None`）、`_wait_d2h` 是否仅做设备流同步以及 `consume` / `clear` / `swap_in` 方法边界。
 
-### 2.2 四文件最小侵入接线
+### 2.2 一键应用四文件接线补丁与 UT 验证（`apply_to_mindspeed_mm.py`）
 
-参照 [migration_architecture.md](migration_architecture.md) 第 3–4 节的契约与不变量，结合 `stage2_mindspeed_mm_audit.json` 的真实行号完成 4 文件改造：
-1. `feature_args.py`：解析 `features.activation_offload_plan.cpu_compression` 与 `cpu_arena_slab_size_mb`；
-2. `swap_manager.py`：构造 `SwapCoreAdaCodeCodec`（配合 `resolve_rank_safe_threads`）、步末调用 `mark_step_end()`；
-3. `slab_arena.py`：确保 `slab_size_mb=None`（按需）与 `2048`（标称块）统计及释放语义对齐；
-4. `swap_core.py`：在 `SwapHandle` 接入 `compute_storage_window` / `extract_window_u8_view` / `restore_tensor_view` 与 `compress_window` / `decompress_into_window` / `release_block`，严格守住 **D2H/H2D 主机同步（`host_synchronize_event` / `event.synchronize()`）**、**`pinned_slot` 与 `compressed_block` 绝不共存**、**`REPLICATED` 无拷贝再驱逐**、**在途 `consume()` 快捷路径** 与 **幂等 `clear()`**。
+四文件改造（`feature_args.py`、`slab_arena.py`、`swap_core.py`、`swap_manager.py`）与新增单测 `tests/ut_fsdp/features/memory/test_swap_core_adacode.py` 已针对 `MindSpeed-MM@2b5ed5484eee3578e917ce5002d69461e9c3dc43` 直接实现并打包于 [experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/](../../experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py)（设计契约见 [migration_architecture.md](migration_architecture.md) 第 3–4 节）。
 
-### 2.3 运行 MindSpeed MM SwapCore 单元测试与 `NON_MEGATRON=true` 基线短跑
+### 2.3 一键校验、运行 MindSpeed-MM 4 套 UT 与 `NON_MEGATRON=true` 基线短跑
 
 ```bash
-# 1. 在 MindSpeed-MM 仓库运行原有 3 组 SwapCore UT + 本次新增的压缩单元测试
-cd /workspace/MindSpeed-MM
-pytest tests/ut_fsdp/features/memory/test_swap_core.py \
-       tests/ut_fsdp/features/memory/test_slab_preallocation.py \
-       tests/ut_fsdp/features/memory/test_act_stash.py \
-       -v
-# 同时运行针对四文件压缩扩展的新增单测（确保 6 项边界全部覆盖）
+# 1. 检查 MindSpeed-MM SHA-256 状态（预期 UNPATCHED_EXACT）
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /workspace/MindSpeed-MM --status
 
-# 2. 关闭压缩跑通 Qwen3-VL 8B 短步基线（务必设置 NON_MEGATRON=true）
+# 2. 在独立分支一键应用补丁、py_compile 并跑通全部 4 套 SwapCore UT（含昇腾上的 test_act_stash.py）
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /workspace/MindSpeed-MM \
+  --apply --create-branch feat/swapcore-adacode-compression --run-tests
+
+# 3. 深合并真实 Schema 的基线配置（注意 swap_plan 与 activation_offload_plan 同级！）
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --merge-config \
+  --base-yaml /workspace/MindSpeed-MM/examples/qwen3vl/qwen3vl_8B_config_v1.yaml \
+  --overlay-yaml experiments/ascend_qwen3vl_swapcore/configs/qwen3vl_8b_stash_baseline_ondemand.overlay.yaml \
+  --output-yaml ./configs_merged/qwen3vl_8b_baseline_ondemand.yaml
+
+# 4. 关闭压缩跑通 Qwen3-VL 8B 短步基线（务必设置 NON_MEGATRON=true）
 export NON_MEGATRON=true
-# <使用基线训练启动命令，overlay 选用 qwen3vl_8b_stash_baseline_ondemand.overlay.yaml>
+# <使用基线训练启动命令，配置文件选用 ./configs_merged/qwen3vl_8b_baseline_ondemand.yaml>
 ```
 
 **Stage 2 过关标志**：UT 全绿；`NON_MEGATRON=true` 下 Qwen3-VL 8B 走通 FSDP2 `act_stash` + `SwapCore` 短步基线（例如 warmup + 3–5 步），Loss / Grad-Norm 正常输出且进程干净退出。
@@ -195,12 +199,12 @@ export NON_MEGATRON=true
 
 ### 3.1 强制控制变量隔离规则（违反即试验无效）
 
-在以下全部 4 组 A/B 实验中，**必须通过基线配置与 overlay 配置显式关闭所有混杂特性**：
-- **FSDP2 `CPUOffloadPolicy`**：必须关闭（防止参数/梯度/优化器 CPU 卸载与激活主机内存混淆）；
-- **`AdamWSwap`**：必须关闭；
-- **`OpReplay`**：必须关闭；
-- **设备侧载荷量化（device payload quantization）**：必须关闭；
-- 统一固定：`NON_MEGATRON=true`、`impl: stash`、`capacity_mb: 0`、`enable_prefetch: false`、`codec_threads: 1`、相同数据加载顺序/随机种子/Global Batch/Micro-Batch/序列长度。
+在以下全部 4 组 A/B 实验中，**必须通过 `apply_to_mindspeed_mm.py --merge-config` 将 overlay 合并到真实基线配置，显式关闭所有混杂特性**（注意 `features.swap_plan` 与 `features.activation_offload_plan` 是同级节点，因 `BaseArguments` 默认 `extra='allow'` 写错层级会被静默忽略）：
+- **FSDP2 `CPUOffloadPolicy`**（`parallel.fsdp_plan.cpu_offload: false`）：必须关闭；
+- **`AdamWSwap`**（`training.optimizer: adamw`）：必须关闭；
+- **`OpReplay`**（`features.recompute_plan.op_replay_scopes: []`）：必须关闭；
+- **设备侧载荷量化**（`features.activation_offload_plan.quantizer: null`）：必须关闭；
+- 统一固定：`NON_MEGATRON=true`、`features.enable_activation_offload: true`、`impl: stash`、`features.swap_plan.capacity_mb: 0`、`features.swap_plan.enable_prefetch: false`、`codec_threads: 1`、相同数据加载顺序/随机种子/Global Batch/Micro-Batch/序列长度。
 
 ### 3.2 四份标准 Overlay 配置对照
 

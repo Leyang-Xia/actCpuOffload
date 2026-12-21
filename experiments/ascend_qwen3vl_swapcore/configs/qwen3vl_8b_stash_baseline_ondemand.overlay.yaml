@@ -1,21 +1,33 @@
-# Controlled-variable overlay for Qwen3-VL 8B on MindSpeed MM (FSDP2, NON_MEGATRON=true).
+# Controlled-variable overlay for Qwen3-VL 8B on MindSpeed-MM (FSDP2, NON_MEGATRON=true).
+# Matches real MindSpeed-MM Arguments / FeatureArguments / SwapPlanConfig schema (commit 2b5ed54).
 # Role: Round 1 Baseline — SwapCore activation stash WITHOUT CPU compression, on-demand pinned pool.
 #
-# Verify exact MindSpeed MM field names before applying via:
-#   python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py --repo-root /path/to/MindSpeed-MM
+# Deep-merge onto examples/qwen3vl/qwen3vl_8B_config_v1.yaml via:
+#   python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+#     --merge-config --base-yaml /workspace/MindSpeed-MM/examples/qwen3vl/qwen3vl_8B_config_v1.yaml \
+#     --overlay-yaml experiments/ascend_qwen3vl_swapcore/configs/qwen3vl_8b_stash_baseline_ondemand.overlay.yaml \
+#     --output-yaml ./qwen3vl_8b_baseline_ondemand.yaml
+
+parallel:
+  fsdp_plan:
+    cpu_offload: false                # Disable FSDP2 CPUOffloadPolicy (parameter/gradient offload)
+
+training:
+  optimizer: adamw                    # Disable adamw_swap (optimizer state host offload)
 
 features:
-  # Controlled variables: explicitly keep orthogonal offload/recompute/quantization features disabled
-  # so SwapCore activation stash behavior is isolated cleanly.
-  fsdp2_cpu_offload_policy: false       # Disable FSDP2 CPUOffloadPolicy (parameter/gradient offload)
-  adamw_swap: false                     # Disable AdamWSwap (optimizer state host offload)
-  op_replay: false                      # Disable OpReplay (selective activation recomputation)
-  device_payload_quantization: false    # Disable device-side payload quantization
-
+  enable_activation_offload: true     # Enable activation offload via SwapCore
+  recompute_plan:
+    op_replay_scopes: []              # Disable OpReplay selective activation caching
   activation_offload_plan:
-    impl: stash                         # MindSpeed MM SwapCore activation stash hook
-    capacity_mb: 0                      # 0 MiB device cache budget -> offload all eligible saved activations
-    enable_prefetch: false              # Phase A synchronous path (prefetch disabled for clean A/B)
-    cpu_arena_slab_size_mb: null        # On-demand pinned host allocation (freed immediately on release)
+    impl: stash                       # MindSpeed-MM SwapCore activation stash tenant
+    quantizer: null                   # Disable lossy device-side payload quantization
+  swap_plan:
+    capacity_mb: 0                    # Deterministic eviction (upstream default is 1024.0)
+    enable_prefetch: false            # Disable chain prefetch for clean Phase A A/B (upstream default is true)
+    cpu_arena_slab_size_mb: null      # On-demand pinned host allocation (freed immediately on release)
+    cpu_arena_pool_policy: standard
+    cpu_arena_preallocate_slabs: 0
+    pin_memory: true
     cpu_compression:
-      enabled: false                    # Baseline: store uncompressed BF16 host buffers
+      enabled: false                  # Baseline: store uncompressed BF16 host buffers

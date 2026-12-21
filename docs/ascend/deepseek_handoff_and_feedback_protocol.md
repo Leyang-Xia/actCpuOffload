@@ -17,8 +17,8 @@
 在绝不破坏原基线容器的前提下，按 **Stage 0 → Stage 1 → Stage 2 → Stage 3 → Stage 4** 严格顺序完成：
 1. 隔离 dev 容器搭建与双包可编辑安装；
 2. 无框架依赖的 `ARM64-NEON` 原生编译及昇腾 NPU SwapCore 独立门禁；
-3. `MindSpeed-MM` AST 巡检与四文件最小侵入接线（`feature_args.py`、`swap_manager.py`、`slab_arena.py`、`swap_core.py`）；
-4. `NON_MEGATRON=true` 下 Qwen3-VL 8B 基线与 AdaCode 控制变量 A/B 试验；
+3. `MindSpeed-MM` AST 巡检，并使用 `actCpuOffload` 随附的补丁同步工具 `apply_to_mindspeed_mm.py` **一键应用**已按真实源码（`2b5ed5484eee3578e917ce5002d69461e9c3dc43`）实现并验证的四文件接线 + 新增压缩单测；
+4. `NON_MEGATRON=true` 下使用 `--merge-config` 合并真实 schema 配置，跑通 Qwen3-VL 8B 基线与 AdaCode 控制变量 A/B 试验；
 5. 使用 `04_parse_ab_results.py` 汇总四类指标并输出结构化反馈报告。
 
 ### 二、严格执行阶梯（严禁跳步）
@@ -30,20 +30,24 @@
   1. `bash experiments/ascend_qwen3vl_swapcore/scripts/00_preflight_env.sh --output-dir <dir>`
   2. `bash experiments/ascend_qwen3vl_swapcore/scripts/01_build_and_bench_native.sh --output-dir <dir> [--march-native]`（确认 `actc_simd_backend` 为 `ARM64-NEON`，且 `ctest`、`bench_phase0`、`unittest` 全绿）
   3. `PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/03_run_npu_standalone_bench.py --device npu --layers 36 --seq-len 1024 --hidden-size 4096 --steps 3 --warmup 1 --storage-mode both --codec-threads 1 --run-offload-modes --output <dir>/npu_standalone_bench.json`（确认 Suite A 6 项边界测试全部 PASS，Suite B `max_abs_diff == 0.0`）
-- **Stage 2（MindSpeed-MM 巡检、接线与短基线）**：
-  1. **双仓隔离与补丁归档约定**：严禁把 `MindSpeed-MM` 整仓 vendor/拷贝进 `actCpuOffload`。在隔离的 `MindSpeed-MM` 独立 git 仓库上从上传基线快照切出分支 `feat/swapcore-adacode-compression` 实施改动；Stage 2.2 与 Stage 3 验证通过后，将纯净的四文件 `git diff` 补丁导出归档回 `actCpuOffload/experiments/ascend_qwen3vl_swapcore/patches/`。
+- **Stage 2（MindSpeed-MM 巡检、一键同步补丁与短基线）**：
+  1. **双仓隔离原则**：严禁把 `MindSpeed-MM` 整仓 vendor/拷贝进 `actCpuOffload`。四文件集成与新增 UT 已在架构侧针对精确上游提交 `2b5ed5484eee3578e917ce5002d69461e9c3dc43` 直接完成并通过本地单测，封装在 `experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/`（含 `mindspeed_mm_swapcore_adacode.patch`、`manifest.json`、`apply_to_mindspeed_mm.py`）。
   2. `python3 experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py --repo-root <mindspeed_mm_root> --output <dir>/mindspeed_mm_audit.json`
-  3. **已对齐的内网真实 API（Stage 2.1 AST 审计实证）**：
-     - `feature_args.py`：`SwapPlanConfig`（L26–97）默认 `capacity_mb=1024.0`、`enable_prefetch=True`、`cpu_arena_slab_size_mb: Optional[float] = 2048.0`，且存在有损 `quantizer` 管线（`SwapHandle.quantizer/meta`、`QuantizerPlan`）；Phase A 必须显式设 `capacity_mb=0`、`enable_prefetch=false`、禁用 `quantizer`；
-     - `slab_arena.py`：`_DMA_ALIGN=512`，DDR 中间层为 `TensorBuffer`（`slab_slice`、`restored`、`store_from`、`prepare_landing`、`load_into`），底层签名 `SlabArena.__init__(slab_size_bytes: int = 50_000_000)`（L174）；`None` 按需语义在配置层，由 `SwapManager.get_cache()`（L67–77）映射到 `SlabArena.on_demand()`；
-     - `swap_manager.py`：步末入口为 `SwapManager.step_end() -> cache.clear()`（L101–104）；
-     - `swap_core.py`：`_wait_d2h`（L203–222）已确认仅执行设备流 `event.wait(stream)`，不做主机同步。
-  4. 严格对照 `mindspeed_mm_audit.json` 真实类/方法/行号、`docs/ascend/migration_architecture.md` 与本文 **第 1.5 部分《Stage 2.2 四文件接线审计纠偏》** 完成四文件改造，严禁盲套行号补丁；务必落实 `_wait_d2h` 压缩落点、D2H/H2D 主机同步（`host_synchronize_event` / `event.synchronize()`）、纯值布局描述（禁留 `TensorBuffer.restored` 引用）、`SlabArena` 与 codec 独立记账、以及 `orig_dtype` 与净节省准入。
-  5. 跑通 `tests/ut_fsdp/features/memory/{test_swap_core.py,test_slab_preallocation.py,test_act_stash.py}` 与新增压缩单测。
-  6. 设置 `NON_MEGATRON=true`，跑通关闭压缩的 Qwen3-VL 8B 短步基线。
+  3. **已对齐的内网真实 API 与 YAML Schema（Stage 2.1 AST 审计 + 上游源码实证）**：
+     - **`swap_plan` 是 `activation_offload_plan` 的同级字段**（并非嵌套在内！）；由于 `BaseArguments` 默认 `extra='allow'`，错位字段会被静默忽略！必须按真实 Schema 配置：`parallel.fsdp_plan.cpu_offload: false`、`training.optimizer: adamw`、`features.enable_activation_offload: true`、`features.recompute_plan.op_replay_scopes: []`、`features.activation_offload_plan: {impl: stash, quantizer: null}`、`features.swap_plan: {capacity_mb: 0, enable_prefetch: false, cpu_arena_slab_size_mb: null|2048, cpu_compression: {...}}`；
+     - `feature_args.py`：`SwapPlanConfig` 默认 `capacity_mb=1024.0`、`enable_prefetch=True`、`cpu_arena_slab_size_mb: Optional[float] = 2048.0`，且存在有损 `quantizer` 管线；补丁已内置 `CpuCompressionConfig`、`FeatureArguments` 互斥校验（开启压缩时禁开有损 `quantizer`）及默认参数告警；
+     - `slab_arena.py`：保留 `SlabArena.__init__(slab_size_bytes: int = 50_000_000)` 签名与纯 pinned 账本，新增纯值 `TensorBufferLayout`、`TensorBuffer.extract_layout()`、`SlabArena.allocate_for_layout()` 与 `peak_total_capacity`/`peak_active_used`；
+     - `swap_core.py`：保持 `swap_out()` 异步，在 `_wait_d2h(compress=True)` 中补 `_host_sync_event(_d2h_event)` 后压缩并立即 `_free_cpu_buf()`；`swap_in()` / `_wait_h2d()` 走临时 `_h2d_staging_buf` + `_host_sync_event(_h2d_event)` 释槽并保留 `_compressed_block`；补齐 `get()` 压缩态解压、`consume()`/`clear()` 在途 `compress=False` + 同步释槽与异常回滚；
+     - `swap_manager.py`：在 `get_cache()` 懒加载 `SwapCoreAdaCodeCodec`；`step_end()` 严格按 `cache.clear()` → `codec.mark_step_end()` → 输出 `SWAPCORE_METRICS: {...}` JSON 顺序执行；`close()` 幂等释放。
+  4. **一键检查、应用并运行全部 4 套 UT（不再手工编写补丁）**：
+     - 先查状态：`python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py --mindspeed-mm-root <mindspeed_mm_root> --status`
+     - 应用并测试：`python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py --mindspeed-mm-root <mindspeed_mm_root> --apply --create-branch feat/swapcore-adacode-compression --run-tests`
+     - 如需检查差异或回滚，可使用 `--check` / `--revert`（补丁含 `tests/ut_fsdp/features/memory/test_swap_core_adacode.py`）。
+  5. **使用 `--merge-config` 生成真实训练配置**并设置 `NON_MEGATRON=true`，跑通关闭压缩的 Qwen3-VL 8B 短步基线：
+     - `python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py --merge-config --base-yaml <mindspeed_mm_root>/examples/qwen3vl/qwen3vl_8B_config_v1.yaml --overlay-yaml experiments/ascend_qwen3vl_swapcore/configs/qwen3vl_8b_stash_baseline_ondemand.overlay.yaml --output-yaml ./configs_merged/qwen3vl_8b_baseline_ondemand.yaml`
 - **Stage 3（严格控制变量 A/B 试验矩阵）**：
-  - 使用 `experiments/ascend_qwen3vl_swapcore/configs/` 下的 4 份 overlay YAML 依次执行 Exp 1（单卡按需对照）、Exp 2（8 卡按需对照）、Exp 3（8 卡 2048 MiB 默认池对照）、Exp 4（可选 `native_arena` / 长序列探针）。
-  - 确认全程显式关闭 FSDP2 `CPUOffloadPolicy`、`AdamWSwap`、`OpReplay` 及设备端载荷量化，固定 `NON_MEGATRON=true`、`capacity_mb: 0`、`enable_prefetch: false`、`codec_threads: 1`。
+  - 使用 `apply_to_mindspeed_mm.py --merge-config` 将 `experiments/ascend_qwen3vl_swapcore/configs/` 下的 4 份 overlay YAML 合并到 `examples/qwen3vl/qwen3vl_8B_config_v1.yaml`，依次执行 Exp 1（单卡按需对照）、Exp 2（8 卡按需对照）、Exp 3（8 卡 2048 MiB 默认池对照）、Exp 4（可选 `native_arena` / 长序列探针）。
+  - 确认合并后生效配置中 `parallel.fsdp_plan.cpu_offload: false`、`training.optimizer: adamw`、`features.recompute_plan.op_replay_scopes: []`、`features.activation_offload_plan.quantizer: null`、`features.swap_plan.capacity_mb: 0`、`features.swap_plan.enable_prefetch: false`、`codec_threads: 1`、`NON_MEGATRON=true`。
 - **Stage 4（结果汇总与上报）**：
   - 运行 `PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py --baseline <base> --compressed <comp> --output-md <md> --output-json <json>`，并严格按《运行阶段与异常反馈报告模板》输出完整汇报。
 
@@ -56,55 +60,71 @@
 6. **禁止混杂实验变量**：严禁在未说明的情况下同时改动 `CPUOffloadPolicy`、`AdamWSwap`、`OpReplay`、设备侧量化、`capacity_mb` 或 `codec_threads`。
 7. **禁止吞异常或篡改测试断言**：遇到报错或测试失败时，保留完整 Traceback 原文并立刻停止，按反馈模板上报。
 
-8. **禁止整仓混入 `MindSpeed-MM`**：保持双仓分离，改动仅落在独立 `MindSpeed-MM` 仓库的 `feat/swapcore-adacode-compression` 分支，验证后导出四文件 `git diff` 归档到 `actCpuOffload/experiments/ascend_qwen3vl_swapcore/patches/`。
+8. **禁止整仓混入 `MindSpeed-MM`**：保持双仓分离，仅通过 `experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py` 在独立 `MindSpeed-MM` 仓库的 `feat/swapcore-adacode-compression` 分支同步应用补丁（若内网版本有漂移，须先上报 `--status` 输出与 `git diff`，禁止自行盲改四文件后忽略 `manifest.json` 校验）。
 
 ### 四、必须保留并归档的产物清单
 - `baseline_container_inspect.json` 与 `baseline_container_diff.txt`
 - `preflight_report.txt` 与 `preflight_report.json`
 - `01_build_and_bench_native.sh` 完整构建、SIMD 检查、`ctest`、`bench_phase0`、`unittest` 输出
 - `npu_standalone_bench.json`
-- `mindspeed_mm_audit.json` 与 `MindSpeed-MM` 改造的完整 `git diff`（归档至 `experiments/ascend_qwen3vl_swapcore/patches/`）
-- 每个实验（Stage 2 基线、Exp 1–4）的完整命令行、生效配置 YAML、每 rank 训练日志与 SwapCore 指标 JSON
+- `mindspeed_mm_audit.json` 与 `apply_to_mindspeed_mm.py --status` / `--apply --run-tests` 完整输出（如发生漂移需附带 `--3way` 或人工冲突报告）
+- 每个实验（Stage 2 基线、Exp 1–4）的完整命令行、**合并后的生效配置 YAML**、每 rank 训练日志（含 `SWAPCORE_METRICS:` JSON 行）
 - `04_parse_ab_results.py` 输出的 `.md` 与 `.json` 汇总报告
 ````
 
 ---
 
-## 第 1.5 部分：Stage 2.2 四文件接线审计纠偏（可直接回复内网 DeepSeek）
+## 第 1.5 部分：Stage 2.2 一键同步指令（可直接复制回复内网 DeepSeek）
 
-针对 Stage 2.1 AST 审计反馈，以下 **5 项修正** 必须在 Stage 2.2 补丁落地与合入前逐条落实，整段可直接复制回复内网 DeepSeek：
+我们已经**直接针对上游精确匹配内网快照的提交 `MindSpeed-MM@2b5ed5484eee3578e917ce5002d69461e9c3dc43` 完成了全部四文件集成 + 新增压缩单测**，并打包了带 SHA-256 校验与 YAML 合并功能的一键同步工具（本地 macOS 已跑通 4 套 UT 共 61 passed / 33 skipped / 0 failed，昇腾 910B 真机需在内网复验 `test_act_stash.py` 与端到端训练）。整段可直接复制回复内网 DeepSeek：
 
 ````markdown
-Stage 2.1 AST 审计质量很高，6 处 API 差异定位准确，双仓基线（`MindSpeed-MM` 独立仓库分支 `feat/swapcore-adacode-compression`，不要 vendor 进 `actCpuOffload`）方案正确。
+Stage 2.1 AST 审计质量很高！我们已直接基于与你服务器完全一致的 `MindSpeed-MM` 提交 `2b5ed5484eee3578e917ce5002d69461e9c3dc43` **完成并测试了四文件集成补丁与新增 UT**，请**停止手写 Stage 2.2 补丁**，改用随 `actCpuOffload` 分支 `feat/ascend-mindspeed-mm-swapcore` 下发的一键同步工具直接应用与验证。
 
-但在动手写四文件补丁时，请务必按以下 **5 项强制修正** 调整原 Stage 2.2 计划，避免隐性性能退化、锁页泄漏和静默回退：
+### 本次补丁已内置的 5 项审计修正 + 1 项关键 YAML Schema 修正
+1. **压缩落点在 `_wait_d2h(compress=True)`**：`swap_out()` 保持异步进入 `D2H_IN_PROGRESS`；`_wait_d2h()` 保留设备流等待并在 `codec` 启用时补 `_host_sync_event(_d2h_event)` 后压缩并立即释放 `_cpu_buf`；`consume()`/`clear()` 命中在途 D2H 时传 `compress=False` 并做主机同步释槽。
+2. **纯值布局 `TensorBufferLayout`（防锁页引用泄漏）**：`slab_arena.py` 保留 `SlabArena.__init__(slab_size_bytes=...)` 不变，新增零引用 `TensorBufferLayout`、`TensorBuffer.extract_layout()`、`SlabArena.allocate_for_layout()`（512B 对齐），压缩成功后立即 `arena.free(_cpu_buf)` 且 `_cpu_buf = None`。
+3. **双账本严格分离**：`SlabArena.stats()` 只记录 pinned 内存（并补 `peak_total_capacity` / `peak_active_used`）；压缩后 DDR 字节（`allocated_bytes` / `metadata_bytes` / `workspace_bytes`）仅由 `SwapCoreAdaCodeCodec.stats()` 记录并在 `SwapCache` / `SwapManager` 汇总。
+4. **完整 H2D / `get()` / 回滚语义**：`swap_in()` 申请临时 `_h2d_staging_buf` 解压并在异常时安全回滚；`_wait_h2d()` 执行 `_host_sync_event(_h2d_event)` 后释槽并保留 `_compressed_block`（确保 `REPLICATED -> DDR_ONLY` 零拷贝再驱逐）；`get()` 支持压缩态 `DDR_ONLY` 解压；`clear()` 全状态幂等。
+5. **`orig_dtype` 防踩坑 + `step_end()` 顺序 + `quantizer` 互斥校验**：`compress_window` 显式传 `orig_dtype=layout.dtype`；`SwapManager.step_end()` 严格按 `cache.clear()` → `codec.mark_step_end()` → 输出 `SWAPCORE_METRICS: {...}` JSON 顺序执行（可直接被 `04_parse_ab_results.py` 解析）；`FeatureArguments` 拒绝同时开启 `cpu_compression.enabled=True` 与有损 `activation_offload_plan.quantizer` / `op_replay_scopes[*].quantizer`，并对默认 `capacity_mb=1024.0` / `enable_prefetch=True` 发告警。
+6. **关键 YAML Schema 修正（务必用 `--merge-config`）**：真实 `FeatureArguments` 中 **`swap_plan` 是 `activation_offload_plan` 的同级节点**，并非嵌套在内！因为 `BaseArguments` 默认 `extra='allow'`，写错层级会被静默忽略！仓库内 `experiments/ascend_qwen3vl_swapcore/configs/*.overlay.yaml` 已全部修正为真实 Schema（`parallel.fsdp_plan.cpu_offload: false`、`training.optimizer: adamw`、`features.enable_activation_offload: true`、`features.recompute_plan.op_replay_scopes: []`、`features.activation_offload_plan.{impl: stash, quantizer: null}`、`features.swap_plan.{...}`）。
 
-1. **压缩落点必须放 `_wait_d2h()`（`D2H_IN_PROGRESS -> DDR_ONLY`），严禁写在 `swap_out()` 末尾**
-   - `swap_out()` 必须保持异步提交 D2H 并进入 `D2H_IN_PROGRESS`；不要在 `swap_out()` 末尾强行同步压缩。
-   - 在 `_wait_d2h(compress: bool = True)` 中保留原设备流等待，并增加 `host_synchronize_event(_d2h_event)` 后再调用 `codec.compress_window(...)`（失败/未达标则保留 `_cpu_buf`，成功则提交 `_compressed_block` 并释放 `_cpu_buf`）。
-   - `consume()` / `clear()` 命中 `D2H_IN_PROGRESS` 时必须传 `compress=False`（仅等待 DMA 并释放 `_cpu_buf`，跳过压缩与 H2D）；在 `capacity_mb=0` 时，由 `SwapCache` 既有的 `_trim() -> _wait_for_hard_limit() -> _wait_oldest_d2h()` 自然立即触发压缩。
+### 请按以下 5 步执行
+```bash
+# 1. 回退 MindSpeed-MM 上未完成的 Stage 2.2 手工草稿到干净的上传基线快照
+cd /workspace/MindSpeed-MM
+git checkout -- mindspeed_mm/fsdp/params/feature_args.py \
+                mindspeed_mm/fsdp/features/memory/slab_arena.py \
+                mindspeed_mm/fsdp/features/memory/swap_core.py \
+                mindspeed_mm/fsdp/features/memory/swap_manager.py
 
-2. **`slab_arena.py` 必须抽出纯值布局描述，严禁保留 `TensorBuffer` 或 `TensorBuffer.restored` 引用**
-   - `TensorBuffer.restored` 是指向锁页 `slab_slice` 的 CPU 视图；一旦留在 `SwapHandle._window_meta` 中，即便调用 `arena.free(_cpu_buf)`，`on_demand()` / 巨块锁页存储也会因引用计数不为零而**永不释放**。
-   - 请新增纯值导出方法 `to_layout_desc()`（仅含 `dtype`、`device`、`shape`、`stride`、`window_bytes`、`relative_element_offset` 等纯标量/元组，或直接复用 `act_cpu_offload.ascend.layout.TensorLayoutDesc`）及按纯值布局重申 512B 对齐临时 `TensorBuffer` 的方法；压缩成功后必须执行 `arena.free(_cpu_buf)` 且 `self._cpu_buf = None`。
+# 2. 同步最新 actCpuOffload（feat/ascend-mindspeed-mm-swapcore）并确认 --status 为 UNPATCHED_EXACT
+cd /workspace/actCpuOffload
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /workspace/MindSpeed-MM --status
 
-3. **严禁把压缩后字节混记进 `SlabArena.allocated_bytes`**
-   - `SlabArena` 只负责 **CPU 锁页内存（Pinned Arena）** 的账本（`active_slot_bytes`、`peak_active_slot_bytes`、`total_capacity`、`allocated_bytes`）；释放 `_cpu_buf` 后锁页活跃量归零即可。
-   - 压缩后的普通 DDR 占用（`allocated_bytes`、`compressed_payload_bytes`、`metadata_bytes`、`workspace_bytes`）必须独立由 `SwapCoreAdaCodeCodec.stats()` 记账，再在 `SwapCache` / `SwapManager` 侧合并输出，绝不可混写污染 `SlabArena` 口径。
+# 3. 一键建分支、应用补丁、校验 SHA-256、py_compile 并跑全部 4 套 SwapCore UT（含昇腾上的 test_act_stash.py）
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root /workspace/MindSpeed-MM \
+  --apply --create-branch feat/swapcore-adacode-compression --run-tests
 
-4. **补齐 `swap_in()` / `_wait_h2d()` / `get()` / 异常回滚完整语义**
-   - `swap_in()`：申请临时 `_h2d_staging_slot`（512B 对齐、尺寸 = window 字节数）→ `decompress_into_window()` → `prepare_landing()` + `load_into()`（或 `as_strided` 还原）→ 保持 `H2D_IN_PROGRESS`。
-   - `_wait_h2d()`：保留设备流等待，并显式执行 `host_synchronize_event(_h2d_event)` 后再释放 `_h2d_staging_slot`；同时保留 `_compressed_block`，确保 `REPLICATED -> DDR_ONLY` 走零拷贝再驱逐。
-   - `clear()` 命中 `H2D_IN_PROGRESS` 时亦须先 `host_synchronize_event(_h2d_event)` 再释槽，严禁 DMA 在途提前回收。
-   - 检查 `SwapHandle.get()`：在压缩态 `DDR_ONLY` 下绝不能解引用已置 `None` 的 `_cpu_buf.restored`。
-   - 解码或 H2D 提交抛出异常时，按 DMA 是否已提交安全回收 `_h2d_staging_slot` 并保留 `_compressed_block` 供清理。
+# 4. 合并真实 Schema 的基线与实验配置 YAML（以 baseline_ondemand 与 adacode_ondemand 为例）
+mkdir -p ./configs_merged
+for name in baseline_ondemand adacode_ondemand adacode_slab2g adacode_native_arena; do
+  python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+    --merge-config \
+    --base-yaml /workspace/MindSpeed-MM/examples/qwen3vl/qwen3vl_8B_config_v1.yaml \
+    --overlay-yaml experiments/ascend_qwen3vl_swapcore/configs/qwen3vl_8b_stash_${name}.overlay.yaml \
+    --output-yaml ./configs_merged/qwen3vl_8b_${name}.yaml
+done
 
-5. **`orig_dtype` 防踩坑 + `step_end()` 顺序 + `quantizer`/默认参数强校验**
-   - 调用 `codec.compress_window(slab_slice, orig_dtype=..., ...)` 时，**`orig_dtype` 必须传原激活张量 dtype（如 `torch.bfloat16`），严禁误传 `slab_slice.dtype`**（若 `slab_slice` 是 `torch.uint8` 视图，会导致 **100% `fallback_unsupported`**）。
-   - `SwapManager.step_end()` 严格按 `cache.clear()` → `codec.mark_step_end()` → 打印 `SWAPCORE_METRICS: {...}` JSON 的顺序执行，确保输出可直接被 `04_parse_ab_results.py` 解析。
-   - 在 `feature_args.py` / `swap_manager.py` 中：当 `cpu_compression.enabled=True` 时显式校验并拒绝同时开启有损 `quantizer`（`QuantizerPlan` / `SwapHandle.quantizer`）；若处于 Phase A 验证却遗留了上游默认 `capacity_mb=1024.0` 或 `enable_prefetch=True`，发出强告警或拒止保护。
+# 5. 设置 NON_MEGATRON=true，用 ./configs_merged/qwen3vl_8b_baseline_ondemand.yaml 跑短步基线，
+#    通过后继续 Stage 3（Exp 1–4）与 Stage 4（04_parse_ab_results.py）
+```
 
-完成四文件补丁并通过三套既有 UT + 新增压缩单测后，请按第 2 部分模板回传，并把纯净的四文件 `git diff` 归档保存（后续放入 `actCpuOffload/experiments/ascend_qwen3vl_swapcore/patches/`）。
+> 若第 2 步 `--status` 返回 `BASE_MISMATCH` 或 `PARTIAL_OR_DRIFTED`（而非 `UNPATCHED_EXACT`），请立即停止并按第 2 部分反馈模板贴出 `--status --json` 输出，不要强行覆盖或手改。
+
+完成后请按第 2 部分模板回传 4 套 UT 在昇腾 910B 上的真实结果（尤其是 `test_act_stash.py`）与 Stage 2.3 基线短跑日志。
 ````
 
 ---
@@ -146,8 +166,8 @@ Stage 2.1 AST 审计质量很高，6 处 API 差异定位准确，双仓基线�
 - **`slab_arena.py` 路径与签名**：`_DMA_ALIGN` (L`?`), `SlabArena.__init__` (L`?`, 参数 `[...]`), `SlabArena.on_demand()` 路径, `TensorBuffer` (`slab_slice` / `restored` / 纯值 `to_layout_desc()` 改造点)
 - **`swap_manager.py` / `feature_args.py` / `act_stash.py` / `apply_features.py` 路径与行号**：`SwapManager.get_cache()` 与 `SwapManager.step_end() -> cache.clear()` 挂钩位置
 - **`SwapPlanConfig` 实际生效值核验**：`capacity_mb=<必须为 0 或说明原因>`, `enable_prefetch=<必须为 false 或说明原因>`, `cpu_arena_slab_size_mb=<null / 2048>`, `quantizer=<已禁用>`
-- **MindSpeed-MM 分支与导出补丁路径**：分支名 `<例如 feat/swapcore-adacode-compression>`、`git diff` 归档路径 `<例如 experiments/ascend_qwen3vl_swapcore/patches/mindspeed_mm_swapcore_adacode.patch>`
-- **已通过的 UT 清单**：`test_swap_core.py` / `test_slab_preallocation.py` / `test_act_stash.py` / 新增单测（贴出实际 `passed/failed` 计数）
+- **MindSpeed-MM 补丁同步状态与分支**：分支名 `<例如 feat/swapcore-adacode-compression>`、`apply_to_mindspeed_mm.py --status` 状态（`UNPATCHED_EXACT` / `PATCHED_EXACT` / `PARTIAL_OR_DRIFTED` / `BASE_MISMATCH`）
+- **已通过的 UT 清单**：`test_swap_core.py` / `test_slab_preallocation.py` / `test_act_stash.py` / `test_swap_core_adacode.py`（贴出实际 `passed/failed/skipped` 计数）
 
 ## 4. 原始报错 Traceback / 关键运行 Logs（原文粘贴，严禁删改）
 ```text

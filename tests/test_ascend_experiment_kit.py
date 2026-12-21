@@ -36,6 +36,8 @@ def _parse_yaml_scalar(raw: str) -> Any:
         return True
     if val in ("false", "False", "FALSE"):
         return False
+    if val == "[]":
+        return []
     if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
         return val[1:-1]
     try:
@@ -168,26 +170,30 @@ class TestYamlOverlays(unittest.TestCase):
     def test_common_controlled_variable_fields(self) -> None:
         for fname in self.OVERLAY_NAMES:
             data = self._load_overlay(fname)
-            self.assertIn("features", data)
-            feat = data["features"]
-            self.assertIs(feat["fsdp2_cpu_offload_policy"], False, fname)
-            self.assertIs(feat["adamw_swap"], False, fname)
-            self.assertIs(feat["op_replay"], False, fname)
-            self.assertIs(feat["device_payload_quantization"], False, fname)
+            self.assertIs(data["parallel"]["fsdp_plan"]["cpu_offload"], False, fname)
+            self.assertEqual(data["training"]["optimizer"], "adamw", fname)
 
-            plan = feat["activation_offload_plan"]
-            self.assertEqual(plan["impl"], "stash", fname)
+            feat = data["features"]
+            self.assertIs(feat["enable_activation_offload"], True, fname)
+            self.assertEqual(feat["recompute_plan"]["op_replay_scopes"], [], fname)
+            self.assertEqual(feat["activation_offload_plan"]["impl"], "stash", fname)
+            self.assertIsNone(feat["activation_offload_plan"]["quantizer"], fname)
+
+            plan = feat["swap_plan"]
             self.assertEqual(plan["capacity_mb"], 0, fname)
             self.assertIs(plan["enable_prefetch"], False, fname)
+            self.assertEqual(plan["cpu_arena_pool_policy"], "standard", fname)
+            self.assertEqual(plan["cpu_arena_preallocate_slabs"], 0, fname)
+            self.assertIs(plan["pin_memory"], True, fname)
             self.assertIn("cpu_arena_slab_size_mb", plan, fname)
             self.assertIn("cpu_compression", plan, fname)
 
     def test_specific_overlay_variants(self) -> None:
-        base = self._load_overlay("qwen3vl_8b_stash_baseline_ondemand.overlay.yaml")["features"]["activation_offload_plan"]
+        base = self._load_overlay("qwen3vl_8b_stash_baseline_ondemand.overlay.yaml")["features"]["swap_plan"]
         self.assertIsNone(base["cpu_arena_slab_size_mb"])
         self.assertIs(base["cpu_compression"]["enabled"], False)
 
-        ada_od = self._load_overlay("qwen3vl_8b_stash_adacode_ondemand.overlay.yaml")["features"]["activation_offload_plan"]
+        ada_od = self._load_overlay("qwen3vl_8b_stash_adacode_ondemand.overlay.yaml")["features"]["swap_plan"]
         self.assertIsNone(ada_od["cpu_arena_slab_size_mb"])
         self.assertIs(ada_od["cpu_compression"]["enabled"], True)
         self.assertEqual(ada_od["cpu_compression"]["codec"], "adacode")
@@ -198,12 +204,12 @@ class TestYamlOverlays(unittest.TestCase):
         self.assertEqual(ada_od["cpu_compression"]["min_tensor_bytes"], 4096)
         self.assertAlmostEqual(ada_od["cpu_compression"]["min_net_saving_ratio"], 0.05)
 
-        slab2g = self._load_overlay("qwen3vl_8b_stash_adacode_slab2g.overlay.yaml")["features"]["activation_offload_plan"]
+        slab2g = self._load_overlay("qwen3vl_8b_stash_adacode_slab2g.overlay.yaml")["features"]["swap_plan"]
         self.assertEqual(slab2g["cpu_arena_slab_size_mb"], 2048)
         self.assertIs(slab2g["cpu_compression"]["enabled"], True)
         self.assertEqual(slab2g["cpu_compression"]["storage_mode"], "cpu_bytes")
 
-        native = self._load_overlay("qwen3vl_8b_stash_adacode_native_arena.overlay.yaml")["features"]["activation_offload_plan"]
+        native = self._load_overlay("qwen3vl_8b_stash_adacode_native_arena.overlay.yaml")["features"]["swap_plan"]
         self.assertIsNone(native["cpu_arena_slab_size_mb"])
         self.assertIs(native["cpu_compression"]["enabled"], True)
         self.assertEqual(native["cpu_compression"]["storage_mode"], "native_arena")
@@ -922,6 +928,112 @@ class TestParseAbResults(unittest.TestCase):
             self.assertEqual(rep["acceptance_status"], "PASS")
             self.assertAlmostEqual(rep["comparison"]["compression"]["effective_compression_ratio"], 1.5)
             self.assertAlmostEqual(rep["comparison"]["timing"]["steady_step_overhead_pct"], 5.0)
+
+
+class TestMindSpeedMMPatchKit(unittest.TestCase):
+    PATCH_DIR = KIT_DIR / "mindspeed_mm_patch"
+    APPLY_SCRIPT = PATCH_DIR / "apply_to_mindspeed_mm.py"
+    MANIFEST_FILE = PATCH_DIR / "manifest.json"
+    PATCH_FILE = PATCH_DIR / "mindspeed_mm_swapcore_adacode.patch"
+
+    def test_manifest_and_patch_integrity(self) -> None:
+        import hashlib
+
+        self.assertTrue(self.MANIFEST_FILE.is_file())
+        self.assertTrue(self.PATCH_FILE.is_file())
+        self.assertTrue(self.APPLY_SCRIPT.is_file())
+        self.assertTrue(bool(self.APPLY_SCRIPT.stat().st_mode & stat.S_IXUSR))
+
+        manifest = json.loads(self.MANIFEST_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["upstream_commit"], "2b5ed5484eee3578e917ce5002d69461e9c3dc43")
+        actual_sha = hashlib.sha256(self.PATCH_FILE.read_bytes()).hexdigest()
+        self.assertEqual(manifest["patch_sha256"], actual_sha)
+        self.assertEqual(len(manifest["files"]), 5)
+
+        proc = subprocess.run(
+            [sys.executable, str(self.APPLY_SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for flag in ("--status", "--check", "--apply", "--revert", "--merge-config"):
+            self.assertIn(flag, proc.stdout)
+
+    def test_status_detects_mismatch_on_mock_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_root = Path(tmp) / "MindSpeed-MM"
+            (mock_root / "mindspeed_mm" / "fsdp" / "params").mkdir(parents=True)
+            (mock_root / "mindspeed_mm" / "fsdp" / "params" / "feature_args.py").write_text("# drifted\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(self.APPLY_SCRIPT), "--mindspeed-mm-root", str(mock_root), "--status", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["status"], "BASE_MISMATCH")
+
+    def test_merge_config_preserves_base_and_applies_all_overlays(self) -> None:
+        import yaml  # type: ignore
+
+        base_yaml_text = """parallel:
+  tensor_parallel_size: 1
+  fully_shard_parallel_size: auto
+  fsdp_plan:
+    apply_modules:
+      - model.language_model.layers.{*}
+    param_dtype: bf16
+training:
+  micro_batch_size: 1
+  optimizer: adamw_swap
+features:
+  recompute: true
+  recompute_plan:
+    apply_modules:
+      - model.language_model.layers.{*}
+  enable_activation_offload: false
+  activation_offload_plan:
+    apply_modules:
+      - model.language_model.layers.{*}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            base_path = tmp_dir / "base.yaml"
+            base_path.write_text(base_yaml_text, encoding="utf-8")
+
+            for overlay_name in TestYamlOverlays.OVERLAY_NAMES:
+                out_path = tmp_dir / f"merged_{overlay_name}"
+                overlay_path = CONFIG_DIR / overlay_name
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(self.APPLY_SCRIPT),
+                        "--merge-config",
+                        "--base-yaml",
+                        str(base_path),
+                        "--overlay-yaml",
+                        str(overlay_path),
+                        "--output-yaml",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                merged = yaml.safe_load(out_path.read_text(encoding="utf-8"))
+                self.assertEqual(merged["parallel"]["fsdp_plan"]["apply_modules"], ["model.language_model.layers.{*}"])
+                self.assertIs(merged["parallel"]["fsdp_plan"]["cpu_offload"], False)
+                self.assertEqual(merged["training"]["optimizer"], "adamw")
+                self.assertIs(merged["features"]["enable_activation_offload"], True)
+                self.assertEqual(merged["features"]["activation_offload_plan"]["impl"], "stash")
+                self.assertIsNone(merged["features"]["activation_offload_plan"]["quantizer"])
+                self.assertEqual(merged["features"]["activation_offload_plan"]["apply_modules"], ["model.language_model.layers.{*}"])
+                self.assertEqual(merged["features"]["swap_plan"]["capacity_mb"], 0)
+                self.assertIs(merged["features"]["swap_plan"]["enable_prefetch"], False)
+                self.assertEqual(merged["features"]["recompute_plan"]["op_replay_scopes"], [])
 
 
 if __name__ == "__main__":
