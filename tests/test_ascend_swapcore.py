@@ -443,6 +443,60 @@ class TestSwapCodec(unittest.TestCase):
             self.assertEqual(st["timing"]["verify_calls"], 1)
             self.assertGreater(st["timing"]["verify_time_s"], 0.0)
             self.assertIn("verify_roundtrip failed", st["last_error"] or "")
+
+            # Also test last-byte corruption detection
+            def corrupt_last_byte(src_ptr: int, src_len: int, dst_ptr: int, count: int, **kw: Any) -> int:
+                got = orig_decode(src_ptr, src_len, dst_ptr, count, **kw)
+                import ctypes
+
+                last_b = (ctypes.c_uint8 * 1).from_address(dst_ptr + count * 2 - 1)
+                last_b[0] ^= 0x01
+                return got
+
+            with mock.patch.object(native, "decode_ptr_into", side_effect=corrupt_last_byte):
+                out_last, blk_last = codec.compress_window(
+                    u8_src, orig_dtype=torch.bfloat16, site_key="corrupt_last", layout=layout
+                )
+            self.assertEqual(out_last, CompressionOutcome.FALLBACK_ERROR)
+            self.assertIsNone(blk_last)
+        finally:
+            codec.close()
+
+    def test_verify_roundtrip_large_window_native_memcmp_speed(self) -> None:
+        """Guard against 470x regression (e.g., CPython memoryview '<B' vs 'B' slow path)."""
+        codec = SwapCoreAdaCodeCodec(
+            SwapCodecConfig(
+                enabled=True,
+                storage_mode="native_arena",
+                codec_threads=1,
+                min_tensor_bytes=4096,
+                verify_roundtrip=True,
+            ),
+            torch_mod=torch,
+        )
+        try:
+            # 16 MiB BF16 window: native memcmp verify completes in milliseconds,
+            # whereas Python element-by-element memoryview comparison takes >6 seconds.
+            proto = _bf16_tensor("qkv_proj", 32768, seed=71)
+            large_bf16 = proto.repeat(256).contiguous()  # 8,388,608 BF16 elements = 16 MiB
+            layout, _, win_bytes = compute_storage_window(large_bf16)
+            self.assertEqual(win_bytes, 16 * 1024 * 1024)
+            u8_src = extract_window_u8_view(large_bf16, layout).contiguous()
+
+            out, blk = codec.compress_window(
+                u8_src, orig_dtype=torch.bfloat16, site_key="large_16m", layout=layout
+            )
+            self.assertEqual(out, CompressionOutcome.COMPRESSED)
+            self.assertIsNotNone(blk)
+            st = codec.stats()
+            self.assertEqual(st["timing"]["verify_calls"], 1)
+            self.assertGreater(st["timing"]["verify_time_s"], 0.0)
+            self.assertLess(
+                st["timing"]["verify_time_s"],
+                1.0,
+                f"verify_roundtrip on 16 MiB took {st['timing']['verify_time_s']:.3f}s (expected <1.0s via native memcmp)",
+            )
+            codec.release_block(blk)
         finally:
             codec.close()
 

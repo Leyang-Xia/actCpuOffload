@@ -30,8 +30,8 @@
 | **实验原始归档** | [docs/benchmarks/](docs/benchmarks/) | Colab T4 与 RTX 5070 Ti 的 `bench_phase0` 文本、5 模式 JSON/HTML（[T4 页面](docs/benchmarks/phase0_colab_t4_cuda_offload.html) / [5070 Ti 页面](docs/benchmarks/phase0_wsl_5070ti_cuda_offload.html)）、S2 与 1F1B JSON |
 | **昇腾迁移与架构** | [docs/ascend/migration_architecture.md](docs/ascend/migration_architecture.md) | Kunpeng ARM64 + 8× Ascend 910B MindSpeed MM SwapCore 迁移架构、六态机不变量与四文件改造蓝图 |
 | **昇腾实验手册** | [docs/ascend/qwen3vl_8b_experiment_handbook.md](docs/ascend/qwen3vl_8b_experiment_handbook.md) | Qwen3-VL 8B Stage 0–4 全流程实操手册、A/B 控制变量矩阵、Go/No-Go 门禁与 7 条排障指南 |
-| **昇腾 910B 实测报告** | [docs/ascend/ascend_910b_swapcore_experiment_report.md](docs/ascend/ascend_910b_swapcore_experiment_report.md) | Qwen3-VL-8B 真权重 4 卡 910B 实测报告（`cutoff_len=1024/4096`、压缩率 `28.64%`、宿主降幅 `25.87%`、稳态反超基线） |
-| **内网协作协议** | [docs/ascend/deepseek_handoff_and_feedback_protocol.md](docs/ascend/deepseek_handoff_and_feedback_protocol.md) | 可直接复制发给内网 DeepSeek 的《任务指令与操作红线》、增量同步日志（`Sync #1–#3`）及反馈报告模板 |
+| **昇腾 910B 实测报告** | [docs/ascend/ascend_910b_swapcore_experiment_report.md](docs/ascend/ascend_910b_swapcore_experiment_report.md) | Qwen3-VL-8B 真权重 4 卡 910B 实测报告（Stage 3 + Sync #2/#3：确定性四门禁全 PASS、`cap128` 甜点区宿主 `-24.59%` / 步时 `-10.9%` 及 Phase B 规划） |
+| **内网协作协议** | [docs/ascend/deepseek_handoff_and_feedback_protocol.md](docs/ascend/deepseek_handoff_and_feedback_protocol.md) | 可直接复制发给内网 DeepSeek 的《任务指令与操作红线》、增量同步日志（`Sync #1–#4`）及反馈报告模板 |
 | **昇腾试验套件** | [experiments/ascend_qwen3vl_swapcore/README.md](experiments/ascend_qwen3vl_swapcore/README.md) | 昇腾 Qwen3-VL 8B SwapCore 独立门禁脚本（`00`–`04`）与 4 份 A/B overlay 配置集 |
 
 ---

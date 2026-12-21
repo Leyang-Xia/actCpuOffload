@@ -4,7 +4,7 @@
 > 1. **派发任务**：复制本文第 1 部分的 **《任务指令与操作红线》** 发给内网 DeepSeek；
 > 2. **回传诊断**：要求内网 DeepSeek 每完成一个 Stage 或遇到任何阻塞时，严格按照第 2 部分的 **《运行阶段与异常反馈报告模板》** 输出报告，再将完整报告粘贴回本架构对话中进行根因定位或补丁生成。
 >
-> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #3`（2026-12-21 / 4096 放量验收 + 1.86s 与 cap1024 根因闭环 + 轻量收口任务）**）。
+> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #4`（2026-12-21 / Phase A 全绿收口 + `libc.memcmp` 470× 回退修复 + Phase B 前置摸底任务）**）。
 
 ---
 
@@ -229,7 +229,7 @@ done
 
 - 架构与不变量契约：[migration_architecture.md](migration_architecture.md)
 - 五阶段操作步骤与排障手册：[qwen3vl_8b_experiment_handbook.md](qwen3vl_8b_experiment_handbook.md)
-- 昇腾 910B 实测综合实验报告（Stage 3 + Sync #2）：[ascend_910b_swapcore_experiment_report.md](ascend_910b_swapcore_experiment_report.md)
+- 昇腾 910B 实测综合实验报告（Stage 3 + Sync #2 + Sync #3）：[ascend_910b_swapcore_experiment_report.md](ascend_910b_swapcore_experiment_report.md)
 - 昇腾试验脚本与配置文件集：[experiments/ascend_qwen3vl_swapcore/](../../experiments/ascend_qwen3vl_swapcore/README.md)
 
 ---
@@ -364,4 +364,39 @@ PYTHONPATH=src $PY -m unittest tests/test_ascend_swapcore.py tests/test_ascend_e
 
 #### 5. 回传要求
 - 仍按第 2 部分模板回传，严格遵守红线 #9（压缩率唯一公式 `(1 - 压后大小 / 压前大小) × 100%`）、跨组内存用 `host_total_peak_bytes`，步时同时报 p50 / mean / p95 / max。
+````
+
+### Sync #4（2026-12-21）：Phase A 全绿收口、`verify_roundtrip` 470× 回退修复与 Phase B 前置摸底
+
+以下整段可直接作为内网 DeepSeek 的本轮执行说明：
+
+````markdown
+#### 1. Sync #3 验收结论：Phase A 正式全绿收口
+- **T1（确定性去校验）四门禁全 PASS**：`deter_native nv ct1/ct2` 10/10 步 loss / grad_norm 逐行一致、有效压缩率 **`28.64%`**、宿主峰值 **`-25.87%`**（`1133.44 → 840.16 MiB`）、同窗口 p50 **`3.333 s`（`ct1`）/ `3.060 s`（`ct2`）** 追平并优于基线 `3.361 s`，彻底闭环 Sync #2 遗留的 `+1.86 s` 缺口。
+- **T2（异步容量甜点区）锁定默认配置**：**`native_arena + capacity_mb=128 + enable_prefetch=true + codec_threads=2`** 让 `88.0%` 卸载进入压缩、有效压缩率 **`28.54%`**、宿主峰值 **`854.69 MiB`**（`-24.59%`，仅比 `cap0` 多 `+14.5 MiB`，重复运行四项内存峰值逐字节一致）、同窗口 p50 **`2.752–2.761 s`**（相对 `baseline_cap128` `3.088 s` 提速 `-10.6%` 至 `-10.9%`）。
+- Stage 3 + Sync #2 + Sync #3 全部实测与 Phase B 路线图已归档至 `docs/ascend/ascend_910b_swapcore_experiment_report.md`（同步规范：报告与表格一律用「实验组」而非「实验臂」，且每组附带「配置说明」）。
+
+#### 2. `verify_roundtrip` 470× 回退修复（无需重打 MindSpeed-MM 补丁！）
+- **精准定位致谢**：你侧抓出的 `memoryview(ctypes '<B') == memoryview(bytearray 'B')` 格式串不匹配导致 CPython 放弃 `memcmp` 快路径、退化 470×（64 MiB `24.902 s`）非常精准（本地进一步实测发现即使 `.cast('B')` 仍耗时 `127.75 ms`）。
+- **已修复**：`src/act_cpu_offload/ascend/swap_codec.py` 已改用原生 **`libc.memcmp(src_ptr, v_ptr, raw_window_bytes)`**（本地 64 MiB 实测 **`1.66 ms` / `38.5 GB/s`**），并在 `tests/test_ascend_swapcore.py` 新增 16 MiB 耗时上限回归单测（`< 1.0 s`）及首/尾字节篡改拦截单测。
+- **同步命令（MindSpeed-MM Patch v2 无需改动）**：
+```bash
+cd /workspace/actCpuOffload
+git pull --ff-only origin feat/ascend-mindspeed-mm-swapcore
+PYTHONPATH=src $PY -m unittest tests/test_ascend_swapcore.py tests/test_ascend_experiment_kit.py tests/test_doc_compression_metric_rule.py -v
+```
+
+#### 3. Sync #4 前置摸底任务（为 Phase B 提供精确输入，全在 4 卡执行）
+- **Task T1（约 3 分钟，高优先级）— `libc.memcmp` 2 步校验冒烟**：
+  - 用 `deter_native`（`ct1` 或 `ct2`，`cutoff_len=4096`，仅跑 `train_iters=2` 或 `3` 步）开启 `verify_roundtrip: true`，确认首步正常完成不卡死，并采集 `SWAPCORE_METRICS` 中的 `codec_step.step_delta.verify_time_s`、`verify_calls` 与 `steady_state.median_verify_time_s`。
+- **Task T2（约 5 分钟，最高架构价值）— 定位每步 `27/63` 未被 `pop()` 消费的 Stash 来源**：
+  - 现有数据表明每步 `63 put` 仅有 `36 pop`（**42.9% 的压缩与卸载在反向从未被读回**）。
+  - 请在只读诊断脚本或临时环境变量钩子下（**严禁改动仓库已提交源码**，可通过外部 wrapper 包装 `SwapCache.put` / `SwapCache.clear` 打点）记录 1 步内那 **27 个在 `clear()` 时仍留在 `cache.handles` 的未消费句柄**的：`put_idx`、`shape`、`dtype`、`nbytes`、累计字节占总 `1133 MiB` 的比例，以及尽可能通过栈帧/模块名判断其来源（例如是否来自冻结的 Vision Encoder、非梯度路径或重复保存视图）。
+  - 该画像将直接决定 **Phase B Workstream B1（过滤冗余卸载/延迟压缩）** 能立刻白捡多少编码时间与宿主 DRAM。
+- **Task T3（约 10 分钟，高载荷压力摸底）— `cutoff_len=8192`（或 `micro_batch=2`）大载荷探针**：
+  - 在 4 卡空闲芯片上用推荐默认配置（`native_arena + capacity_mb=128 + enable_prefetch=true + codec_threads=2 + verify_roundtrip=false`）对比相邻组 **`baseline_cap128`** vs **`native_cap128`**，将单卡卸载工作集推至 **`2.5–4.5 GiB/rank`**（若 `cutoff_len=8192` 触发 NPU HBM OOM，改用 `cutoff_len=4096` + `micro_batch=2` 或 `cutoff_len=6144`）。
+  - 重点记录：有效压缩率、`host_total_peak_bytes`、`pinned_peak_bytes`、`native_arena_committed_peak_bytes`、`process_rss`（对比大载荷下 `native_arena` 与 `baseline` 的 RSS 差额是否反转！）以及同窗口相邻对的稳态 p50 / mean 步时。
+
+#### 4. 回传要求
+- 按第 2 部分模板回传，遵守红线 #9（唯一压缩率口径 `(1 - 压后大小 / 压前大小) × 100%`）、统一称「实验组」并附「配置说明」、跨组内存用 `host_total_peak_bytes`，步时严格采用**同窗口相邻配对**并同时报 p50 / mean / p95 / max。
 ````

@@ -1,8 +1,10 @@
-# 昇腾 910B + 鲲鹏 ARM64 MindSpeed MM SwapCore AdaCode 实测实验报告（Stage 3 + Sync #2）
+# 昇腾 910B + 鲲鹏 ARM64 MindSpeed MM SwapCore AdaCode 实测实验报告（Stage 3 + Sync #2 + Sync #3）
 
-> **口径声明**：本文严格执行 [AGENTS.md](../../AGENTS.md) 的唯一压缩率口径 **$\left(1 - \frac{\text{压后大小}}{\text{压前大小}}\right) \times 100\%$**（压后大小计入 `allocated_bytes + metadata_bytes + raw_fallback_bytes`，无压缩 `0.00%`，膨胀记负值）；跨组主机内存对比唯一使用 **`host_total_peak_bytes`**（`pinned_peak_bytes` 仅反映 DMA 暂存槽，不可替代宿主总内存）。
+> **口径声明**：本文严格执行 [AGENTS.md](../../AGENTS.md) 的唯一压缩率口径 **$\left(1 - \frac{\text{压后大小}}{\text{压前大小}}\right) \times 100\%$**（压后大小计入 `allocated_bytes + metadata_bytes + raw_fallback_bytes`，无压缩 `0.00%`，膨胀记负值）；跨组主机内存对比唯一使用 **`host_total_peak_bytes`**（`pinned_peak_bytes` 仅反映 DMA 暂存槽，不可替代宿主总内存）；受同机 vLLM 租户 CPU 抖动影响，所有步时结论仅采用**同窗口相邻对照**。
 >
-> **状态总评**：**Phase A 全部核心门禁通过（GO to Phase B）**。在 Qwen3-VL-8B 真权重 4 卡 FSDP2（`NON_MEGATRON=true`）训练中，工作集由 `46.69 MiB/rank`（`cutoff_len=1024`）放量 24 倍至 **`1133.44 MiB/rank`**（`cutoff_len=4096`）后，AdaCode 保持 **100% 逐位无损（10/10 步确定性完全一致、2520/2520 块逐字节校验零错误、零回退）**、稳定 **`28.64%`** 有效压缩率与 **`25.87%`** 宿主总峰值降幅，且 `native_arena` 在 `capacity_mb=0` 下稳态步时 p50 **全面反超未压缩按需基线**（`3.245 → 2.853 s` vs 基线 `3.521–3.886 s`）。
+> **状态总评**：**Phase A 全部门禁完整闭环（四门禁全 PASS，正式 GO to Phase B）**。在 Qwen3-VL-8B 真权重 4 卡 FSDP2（`NON_MEGATRON=true`）训练中，工作集由 `46.69 MiB/rank`（`cutoff_len=1024`）放量 24 倍至 **`1133.44 MiB/rank`**（`cutoff_len=4096`）后：
+> 1. **确定性去校验四门禁全 PASS（Sync #3 T1）**：`deter_native`（`verify_roundtrip=false`）10/10 步 loss 与 grad_norm 逐行完全一致，有效压缩率 **`28.64%`**，宿主总峰值降幅 **`-25.87%`**（`1133.44 → 840.16 MiB`），且同窗口稳态 p50 **`3.333 s`**（`ct1`）/ **`3.060 s`**（`ct2`）全面追平并优于确定性基线 **`3.361 s`**，彻底闭环 Sync #2 的 `+1.86 s` 缺口；
+> 2. **异步容量甜点区锁定（Sync #3 T2）**：推荐默认配置 **`native_arena + capacity_mb=128 + enable_prefetch=true + codec_threads=2`**，使 **`88.0%`** 卸载量进入压缩、有效压缩率 **`28.54%`**、宿主峰值 **`854.69 MiB`**（`-24.59%`，仅比 `cap0` 多 `+14.5 MiB / +1.73%`，且复现运行逐字节一致），同窗口稳态步时 p50 **`2.752–2.761 s`**（相对 `baseline_cap128` `3.088 s` 提速 **`-10.6%` 至 `-10.9%`**）。
 
 ---
 
@@ -109,35 +111,93 @@
 
 ---
 
-## 4. 四项核心工程根因分析
+## 4. 阶段三实测：Sync #3 确定性去校验闭环与 `capacity_mb=128/256` 甜点区验证
 
-### 4.1 确定性 + `verify_roundtrip` 多出 `+1.86 s` 的确切根因（已修复）
-- 在旧版 [swap_codec.py](../../src/act_cpu_offload/ascend/swap_codec.py) 中，`self._encode_time_s += encode_s` 在 `if self.config.verify_roundtrip:` **之前**结算，导致校验耗时完全未出现在 `encode_time_s` 或 `decode_time_s` 中（因此实测 `encode` 显示 `0.702 s` vs `0.729 s`，曾被误判为校验开销可忽略）。
-- 实际每 rank 每步 `_verify_block_roundtrip_locked()` 执行了：**全部 63 块解码**（按 36 块耗时 `0.650 s` 推算约 `1.14 s`）+ **2× 全量 Python `bytes` 堆拷贝与比对**（`2 × 1133 MiB = 2.27 GiB/rank/步`，约 `0.7 s`）≈ **`1.84 s`**，与 `deter_native + verify` 相对 `deter_baseline` 多出的 `+3.19 s - 1.33 s = +1.86 s` 严丝合缝。
-- **已落地修复**：`swap_codec.py` 现已单独统计 `verify_time_s` / `verify_calls`（入 `timing`、`step_delta`、`steady_state`），并将逐字节比对改为零拷贝 `memoryview` 比较。
+统一条件：`actCpuOffload@4b1d562`（本地 28/28 UT 通过）、`MindSpeed-MM` 维持 Patch v2（5 文件均 `PATCHED`），4 卡 FSDP（`chips 4–7`，`0–3` 卡持续被同机 vLLM 各占约 `30.25 GiB` 显存并持续占用宿主 CPU），`cutoff_len=4096`（`3856 tokens`）、10 步、`micro_batch=1`。
 
-### 4.2 `native_cap1024` 仅省 `2.36%` 宿主内存的机制原因
-- 当 `capacity_mb=1024`、`keep_rate=0` 时，`SwapCache` 仅在 `hbm_bytes > 1024 MiB` 时才会调用 `_wait_oldest_d2h()` 触发 `_compress_cpu_buf()` 释放锁页槽。
-- 本负载每 rank 总卸载量仅 `1133.44 MiB`，因此 `~1024 MiB`（约 `90%`）滞留在 `D2H_IN_PROGRESS` 拿着未压缩 pinned `_cpu_buf` 直至反向 `consume()` 走快捷路径跳过压缩，仅超出的 `1133.44 - 1024 ≈ 109.44 MiB/rank`（4 卡 ≈ `438 MiB`，实测 `~440 MiB`）进入压缩。
-- **工程启示**：异步容量窗口 `capacity_mb` 应取卸载工作集的 **`10%–25%`**（本负载下 **`128–256 MiB`**），才能兼得异步重叠与真实 Host 内存收益；同时 Phase B 应支持后台主动压缩已完成的 `D2H_IN_PROGRESS` 槽位。
+### 4.1 确定性去校验闭环（Task T1）与官方门禁结果
 
-### 4.3 为何 `adacode_native` 在 `capacity_mb=0` 下步时反超 `baseline_ondemand`
-- `baseline_ondemand` 每步并发持有 `1133.44 MiB` 锁页槽；`adacode_native` 将锁页工作集压至 **`31.06 MiB`**（降幅 `97.26%`，持续复用 PyTorch `CachingHostAllocator` 的 L3 热块），且压缩数据写入预提交复用的 `16 MiB` `SharedArenaPool`（`848 MiB` committed，零 `malloc`/缺页开销）。
-- 省下的主机锁页管理与冷页触碰开销抵消并超过了 `ARM64-NEON` 编解码耗时；在 `ct4` 下（`2.853 s`）已基本追平 `native_cap1024`（`2.820 s`），却同时省下了 `1 GiB/rank` HBM 与 `267 MiB/rank` Host DRAM。
+| 实验组 | 配置说明 | 首步 Loss / Grad | 末步 Loss / Grad | 有效压缩率 | 稳态步时 p50 (s) | 官方 `04_parse_ab_results` 判定 |
+|---|---|---|---|---:|---:|---|
+| `T1 baseline` | 无压缩，`slab=null`，`cap=0`，`prefetch=false`，确定性 | `5.424102 / 462.292` | `1.123470e-3 / 0.724` | `0.00%` | 3.361 | 基线（同窗口） |
+| `T1 baseline_rep` | 同 `T1 baseline`（跨时段重复，用于量化租户 CPU 抖动） | `5.424102 / 462.292` | `1.123470e-3 / 0.724` | `0.00%` | 4.431 | 基线复现（`+32%` 噪声） |
+| `T1 native_nv_ct1` | 压缩开，`storage=native_arena`，`cap=0`，`ct=1`，确定性，`verify_roundtrip=false` | `5.424102 / 462.292` | `1.123470e-3 / 0.724` | **`28.64%`** | **3.333**（`-0.8%`） | **四门禁全 PASS** |
+| `T1 native_nv_ct2` | 压缩开，`storage=native_arena`，`cap=0`，`ct=2`，确定性，`verify_roundtrip=false` | `5.424102 / 462.292` | `1.123470e-3 / 0.724` | **`28.64%`** | **3.060**（`-9.0%`） | **四门禁全 PASS** |
 
-### 4.4 `63 put / 36 pop` 暴露的 43% 冗余编码空间
-- 每步 63 个被 `ActStash` 卸载并压缩的激活张量中，有 **27 个（`42.9%`）在反向从未被 `pop()` 读回**，直到 `step_end()` 随 `cache.clear()` 丢弃。
-- 这不仅彻底解释了 Stage 3 微基准（63 块 `79.4 ms`）与真机（36 块 `22.8 ms`）的解码口径差异，也指出后续若能在 `ActStash` 侧过滤掉无反向消费的 stash 位点，可立省约 `43%` 编码耗时与 D2H 流量。
+- 关闭 `verify_roundtrip` 后，10 步确定性 loss 与 grad_norm 依然**逐行完全一致**，而 Sync #2 中确定性组多出的整段 `+1.86 s` 耗时彻底消失（`ct1` p50 `3.333 s` vs 同窗口基线 `3.361 s`），正式实证了 §5.1 的根因定位。
+
+### 4.2 `capacity_mb=128 / 256` 压缩覆盖率与主机内存对比（Task T2，每 rank，MiB）
+
+| 实验组 | 配置说明 | 进入压缩 raw / 占比 | 压缩块数 / 回退 | 有效压缩率（末步 / 生命周期） | `pinned_peak` | **`host_total_peak`** | 相对基线降幅 | `native_arena` committed 峰 | 压缩存储峰 | 进程 RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline` (`cap0`) | 无压缩，`slab=null`，`cap=0`，`prefetch=false` | `0 / 0.0%` | `0 / 0` | `0.00%` | 1133.44 | **1133.44** | — | — | 0.0 | 3484.2 |
+| `native_cap0` (`T1`) | 压缩开，`storage=native_arena`，`cap=0`，`prefetch=false`，`ct=1/2` | `1120.0 / 98.8%` | `2520 / 0` | `28.66% / 28.64%` | 31.06 | **840.16** | **`-25.87%`** | 848.0 | 809.1 | 4412.1 |
+| `native_cap128`（含 `rep`） | 压缩开，`storage=native_arena`，`cap=128 MiB`，`prefetch=true`，`ct=2` | **`997.2 / 88.0%`** | `2360 / 0` | **`28.56% / 28.54%`** | 158.88 | **854.69** | **`-24.59%`** | 760.0 | 721.4 | 3812.8 |
+| `native_cap256` | 压缩开，`storage=native_arena`，`cap=256 MiB`，`prefetch=true`，`ct=2` | `874.5 / 77.1%` | `2200 / 0` | `28.52% / 28.50%` | 286.88 | **890.24** | **`-21.46%`** | 668.0 | 632.9 | 3648.9 |
+
+- **内存甜点区结论**：`native_cap128` 让 **`88.0%`** 卸载工作集进入压缩，有效压缩率 **`28.54%`**、`0` 回退、步末滞留 `0`，`host_total_peak` 仅比 `cap0` 多 **`+14.5 MiB`（`+1.73%`）**；重复组 `native_cap128_rep` 的四项内存峰值与首跑**逐字节完全一致**（`854.69 / 158.88 / 760.00 / 721.36 MiB`）。`cap256` 则比 `cap0` 多 `+50.1 MiB`（`+5.96%`），进入压缩的占比降至 `77.1%`。
+- **RSS 观测**：`native_arena` 下进程 RSS（`cap0: 4412.1 → cap128: 3812.8 → cap256: 3648.9 MiB`）随 `native_arena_committed_peak`（`848 → 760 → 668 MiB`）同步下降，但仍略高于 `baseline`（`3484.2 MiB`），指向 C++ `posix_memalign` 分配的 16 MiB 块常驻 glibc 堆且不归还 OS，以及双侧缓冲（pinned 缓存 + arena 池）叠加效应，留待 Phase B 大载荷穿刺进一步剖析。
+
+### 4.3 端到端步时与 Codec 稳态拆解（Sync #3，rank 0，秒）
+
+| 实验组 | 配置说明 | 首步 | **稳态 p50** | 稳态 mean | p95 / max | Encode（p50 / mean / p95 / max） | Decode（p50 / mean / p95 / max） | 同窗口相对基线 |
+|---|---|---:|---:|---:|---:|---|---|---|
+| `T1 baseline` | 无压缩，`cap=0`，`prefetch=false`，确定性 | 5.271 | 3.361 | 3.373 | 4.650 | — | — | 确定性基准 |
+| `T1 baseline_rep` | 同 `T1 baseline`（跨时段复现） | 6.404 | 4.431 | 3.972 | 4.919 | — | — | `+32%` 环境抖动 |
+| `T1 native_nv_ct1` | `native_arena`，`cap=0`，`ct=1`，确定性，`verify=false` | 7.729 | **3.333** | 3.533 | 5.263 | `0.750 / 0.779 / 0.958 / 1.000` | `0.725 / 0.713 / 0.770 / 0.772` | p50 `-0.8%`（PASS） |
+| `T1 native_nv_ct2` | `native_arena`，`cap=0`，`ct=2`，确定性，`verify=false` | 7.467 | **3.060** | 3.242 | 4.484 | `0.513 / 0.527 / 0.610 / 0.628` | `0.491 / 0.486 / 0.549 / 0.576` | p50 `-9.0%`（PASS） |
+| `T2 baseline_cap128` | 无压缩，`cap=128 MiB`，`prefetch=true`，非确定性 | 5.762 | 3.088 | 3.324 | 5.490 | — | — | `cap128` 基准 |
+| `T2 native_cap128` | `native_arena`，`cap=128 MiB`，`prefetch=true`，`ct=2`，非确定性 | 6.961 | **2.752** | 2.943 | 4.154 | `0.574 / 0.577 / 0.657 / 0.679` | `0.417 / 0.433 / 0.493 / 0.498` | p50 **`-10.9%`** / mean **`-11.4%`** |
+| `T2 native_cap128_rep` | 同 `T2 native_cap128`（相邻复现对，验证稳定性） | 6.415 | **2.761** | 2.946 | 4.154 | `0.651 / 0.639 / 0.694 / 0.699` | `0.490 / 0.494 / 0.533 / 0.541` | p50 **`-10.6%`**（与首跑差 `9 ms`） |
+| `T2 baseline_cap256` | 无压缩，`cap=256 MiB`，`prefetch=true`，非确定性 | 5.867 | 3.607 | 3.521 | 4.693 | — | — | `cap256` 基准 |
+| `T2 native_cap256` | `native_arena`，`cap=256 MiB`，`prefetch=true`，`ct=2`，非确定性 | 6.639 | **2.630** | 2.783 | 3.747 | `0.461 / 0.461 / 0.509 / 0.528` | `0.343 / 0.352 / 0.405 / 0.422` | mean **`-21.0%`**（WARN 仅因非确定性尾漂移） |
+
+- 官方 `04_parse_ab_results.py --non-deterministic` 对 `cap128` / `cap256` 压缩、内存、步时三门禁全 **PASS**，`correctness` 按预期仅报 `WARN`（无 NaN/Inf）。
+- **推荐默认生产配置**：**`storage_mode: native_arena` + `capacity_mb: 128` + `enable_prefetch: true` + `codec_threads: 2` + `cpu_arena_slab_size_mb: null`**（兼得 `-24.59%` 宿主峰值缩减与 `-10.6%` 至 `-11.4%` 同窗口步时加速）。
+
+### 4.4 故障插曲定界：`verify_roundtrip` 零拷贝 `memoryview` 470× 回退与修复
+- Sync #3 `verify_roundtrip=true` 冒烟时，4 个 rank 在 `710 s` 内未完成首步（CPU 持续 `115–119%`），`py-spy` 定位至 `swap_codec.py` 的 `memoryview(src_arr) == memoryview(vbuf)[:n]`。
+- **根因**：`ctypes.c_uint8 * N` 导出的缓冲格式串为 `'<B'`，而 `bytearray` 为 `'B'`；格式串不等导致 CPython 放弃 C `memcmp` 快路径、退化为逐字节 Python 循环（同解释器 64 MiB 复现：`24.902 s` vs `bytes` `0.053 s`，**慢约 470×**；且实测即使 `.cast('B')` 在 CPython 仍走慢路径耗时 `127.75 ms`）。
+- **修复**：已改用原生 **`libc.memcmp(src_ptr, v_ptr, raw_window_bytes)`**（经 `ctypes.CDLL(None)` 解析，Windows 回退 `msvcrt`，异常回退 `bytes`；本地 64 MiB 实测 **`1.66 ms` / `38.5 GB/s`**，较 `memoryview` 快 ~15,000×、较 2× `bytes` 拷贝快 8×），并在 `tests/test_ascend_swapcore.py` 增补 16 MiB 耗时上限回归测试（`< 1.0 s`）及首/尾字节篡改检测，彻底杜绝此类回退。
 
 ---
 
-## 5. 适用边界与 Phase B 推进路线
+## 5. 五项核心工程根因总结
 
-- **当前实测边界**：单机 4 卡 FSDP（`0–3` 卡被同机 vLLM 占用，尚待 8 卡空闲后复验 8 卡扩展）、10 步合成长序列样本（验证无损与吞吐，长跑收敛留待真实语料）、`capacity_mb=128/256` 甜点区待 Sync #3 补测。
-- **Sync #3 轻量收口**（详见 [deepseek_handoff_and_feedback_protocol.md](deepseek_handoff_and_feedback_protocol.md) 第 4 部分 `Sync #3`）：
-  1. 关 `verify_roundtrip` 复跑 `deter_native`，实证 `+1.86 s` 消失；同时实测 `verify_time_s` 新字段；
-  2. 补测 `capacity_mb=128` / `256` + `enable_prefetch=true`（`codec_threads=2`），定位异步重叠 + 省内存甜点区；
-  3. 8 卡空闲时补跑 8 卡 `cutoff_len=4096`（`codec_threads=2`）；否则以现有 4 卡证据直接启动 **Phase B（后台异步压缩已完成 D2H 槽 + 预取链异步预解码）**。
+### 5.1 确定性 + `verify_roundtrip` 多出 `+1.86 s`（已实证闭环）
+- 在早期 [swap_codec.py](../../src/act_cpu_offload/ascend/swap_codec.py) 中，`self._encode_time_s += encode_s` 在 `if self.config.verify_roundtrip:` **之前**结算，导致校验耗时未计入 `encode_time_s` 或 `decode_time_s`。
+- 实际每 rank 每步 `_verify_block_roundtrip_locked()` 的 63 块全量解码（`~1.14 s`）+ 2× Python `bytes` 拷贝比对（`~0.7 s`）≈ `1.84 s`，与 Sync #2 缺失的 `+1.86 s` 完全吻合；Sync #3 T1 关校验后该缺口完全消失（`3.333 s` vs `3.361 s`）。现已单独统计 `verify_time_s` / `verify_calls` 并切换为原生 `libc.memcmp`。
+
+### 5.2 `capacity_mb` 比例对压缩覆盖率的决定性影响
+- 当 `keep_rate=0` 时，`SwapCache` 仅在 `hbm_bytes > capacity_mb` 时才触发 `_wait_oldest_d2h()` 进入压缩；未超上限的句柄滞留在 `D2H_IN_PROGRESS` 直到反向 `consume()` 走快捷路径跳过压缩。
+- 四档容量梯度在 `1133.44 MiB/rank` 负载下呈现完美单调规律：`cap=0`（`98.8%` 压缩，宿主 `-25.87%`）→ **`cap=128`（`88.0%` 压缩，宿主 `-24.59%`，步时 `-10.9%`）** → `cap=256`（`77.1%` 压缩，宿主 `-21.46%`）→ `cap=1024`（仅 `~10%` 压缩，宿主 `-2.36%`）。异步窗口取工作集 **`10%–15%`** 效果最优。
+
+### 5.3 为何 `adacode_native` 在 `capacity_mb=0` 与 `cap128` 下均反超未压缩基线
+- `baseline_ondemand` 每步并发持有 `1133.44 MiB` 锁页槽；`adacode_native` 将锁页工作集压至 `31.06 MiB`（`cap0`，`-97.26%`）或 `158.88 MiB`（`cap128`，`-85.98%`），高频命中 PyTorch `CachingHostAllocator` 的 L3 热块，配合预提交复用的 `16 MiB` `SharedArenaPool`（零 `malloc`/缺页开销），省下的主机锁页与冷页触碰开销大于 `ARM64-NEON` 编解码耗时。
+
+### 5.4 `63 put / 36 pop` 暴露的 42.9% 冗余编码空间
+- 每步 63 个被 `ActStash` 卸载并压缩的激活张量中，有 **27 个（`42.9%`）在反向从未被 `pop()` 读回**，直到 `step_end()` 随 `cache.clear()` 丢弃。这解释了 Stage 3 微基准与真机解码耗时差异，也是下一阶段（Workstream B1）最高性价比的优化靶点。
+
+### 5.5 共享宿主机噪声与同窗口相邻对照规范
+- Sync #3 实测同配置 `baseline_deter` 跨时段两次运行 p50 相差 `+32%`（`3.361 s` vs `4.431 s`），源于同机 `0–3` 卡 vLLM 进程（每卡 ~30 GiB）的突发 CPU 抢占；而相邻对照 `cap128` 与 `cap128_rep` p50 仅差 `9 ms`、内存峰值逐字节一致。后续所有性能评估须严格执行**同窗口相邻配对**。
+
+---
+
+## 6. 适用边界与下一步演进规划（Phase B 路线图）
+
+### 6.1 当前 Phase A 适用边界
+- 硬件规模为单机 4 卡 FSDP（`0–3` 卡长期被 vLLM 占用，8 卡扩展待空闲时补测）；
+- 载荷规模已验证至 `cutoff_len=4096`（`1133.44 MiB/rank`），尚未打到单卡 `2.5–4.5 GiB` 以上的宿主 DRAM/pinned 悬崖区间；
+- 训练步数为 10 步合成样本（已严格证明逐位无损与吞吐收益，50–100 步真实语料长跑收敛留待 Phase B 收口验证）。
+
+### 6.2 下一步分阶段规划（Sync #4 快速摸底 → Phase B 三条主线）
+
+| 阶段 / 工作流 | 核心目标 | 具体实施内容 | 预期收益与验收指标 |
+|---|---|---|---|
+| **Sync #4（轻量前置，约 10 分钟，不改 MindSpeed-MM 补丁）** | 修复验收 + 靶点摸底 | ① 拉取 `libc.memcmp` 修复，跑 2 步 `verify_roundtrip=true` 冒烟确认 `verify_time_s` 正常；<br>② 统计并输出每步 **27/63 未被 `pop()` 的 stash 位点**（shape / dtype / `put_idx` / 对应模块），查明来源；<br>③ 在 `native_cap128 (ct2)` 下探针 **`cutoff_len=8192`**（或 `micro_batch=2`）将单卡卸载推至 `2.5–4.5 GiB`，观察高载荷下 `host_total_peak` 与 `process_rss` 走势 | ① 2 步校验正常完赛且 `verify_time_s` 落入 `~1.1–1.3 s/步`；<br>② 明确 27 个冗余 stash 是否来自冻结/无梯度分支；<br>③ 摸清大载荷真实 DRAM 与 RSS 曲线 |
+| **Phase B — Workstream B1（高 ROI 优先）** | 消除 42.9% 冗余卸载与编码 | 基于 Sync #4 位点画像，利用 `SwapCache` 首步轨迹学习（或 `ActStash` 钩子过滤）识别整个反向永不消费的张量位点，跳过无用卸载与编码（仅在不影响反向正确性且确定性 10/10 一致前提下启用） | 单步编码耗时再降 **`~35%–43%`**（`~0.20–0.25 s/步`），同步缩减 D2H 流量与宿主压缩占用 |
+| **Phase B — Workstream B2（核心架构升级）** | 真异步两段流水线（释放 C++ 无 GIL 线程池） | 接入 `NativeHostStore` 已内建的异步 API（`submit_encode` / `submit_decode`）：<br>• **B2-a 异步后台编码**：对已完成 D2H 的 `D2H_IN_PROGRESS` 句柄异步提交 C++ 编码，编码完成后立即释放 pinned `_cpu_buf`，让 `~0.55 s` 编码与前向计算重叠并压低 `cap128` 锁页峰值；<br>• **B2-b 预取链异步预解码（2-Stage Prefetch）**：在 `SwapCache._prefetch_chain()` 提前 1–2 个节点触发 `submit_decode` 写入 `h2d_staging_buf`，等 `swap_in()` 到达直接发起 H2D，将 `~0.45 s` 解码移出反向关键路径 | 在 `cap128` 下进一步压低步时（目标较同步版再降 **`0.4–0.8 s/步`**）且确定性/无损与步末零滞留不变量 100% 保持 |
+| **Phase B — Workstream B3（规模与稳定性验收）** | 大载荷 / 8 卡 / 长跑收敛收口 | ① 8 卡空闲时用推荐默认配置（`native_arena + cap128 + prefetch + ct2`）跑 8 卡 `cutoff_len=4096/8192`；<br>② 对比 `native_arena` vs `baseline` 的 RSS 差额（排查 `posix_memalign` chunk 回收/归还策略，必要时评估按步释放空闲 chunk）；<br>③ 真实语料 50–100 步长跑，验证 RSS 跨步平稳无爬坡 | 8 卡同时点聚合内存与进程 RSS 稳定无泄漏，产出可直接合入上游的 `MindSpeed-MM` Phase B 补丁包 |
 
 ---
 
@@ -158,7 +218,9 @@
 | `load_format: hf` | `model.load_format` | 以 HuggingFace 权重格式加载 Qwen3-VL-8B 真权重（17 文件 sha256 校验通过） |
 | `slab=null` | `features.swap_plan.cpu_arena_slab_size_mb: null` | 不预分配 pinned slab 池，按需申请 DMA 暂存槽并在编码后释放（on-demand staging） |
 | `slab=2048 MiB` / `slab2g` | `features.swap_plan.cpu_arena_slab_size_mb: 2048` | 预分配 2 GiB pinned slab 池的对照组；池容量常驻导致 `pinned_peak` 达 `2048 MiB`，仅用于验证预分配行为，不用于跨组内存对比 |
-| `cap=0` / `cap=1024 MiB` | `features.swap_plan.capacity_mb` | HBM 侧驻留缓存容量上限；`0` 表示不留 HBM 缓存、每次 `pop` 都从 DDR 读并解码；`1024 MiB` 表示最多把 1 GiB 激活留在 HBM（配合 `prefetch`），仅超出部分进入压缩 |
+| `cap=0` / `cap=128` / `cap=256` / `cap=1024 MiB` | `features.swap_plan.capacity_mb` | HBM 侧驻留缓存容量上限；`0` 表示全部经 DDR 读并解码；`128 MiB` 为实测甜点区（`88.0%` 压缩，宿主 `-24.59%`，步时 `-10.9%`）；`1024 MiB` 占工作集 `90%` 仅约 `10%` 进入压缩 |
+| `nv` (`verify_roundtrip=false`) | 实验组缩写 / `cpu_compression.verify_roundtrip` | `nv` = no-verify，关闭逐块解码回环校验；生产与测速必须为 `false` |
+| `libc.memcmp` | C 标准库原生字节比较 | `verify_roundtrip=true` 使用的零拷贝校验原语（替代曾退化 470× 的 CPython `memoryview` 格式不匹配比较） |
 | `prefetch=false` / `true` | `features.swap_plan.enable_prefetch` | 是否开启反向预取；主矩阵用 `false` 做存储模式隔离，`cap1024` 组用 `true` 测试异步重叠 |
 | `ct=1` / `ct=2` / `ct=4` | `features.swap_plan.cpu_compression.codec_threads` | 单 rank 的 AdaCode 编解码线程数；`ct` 为表格内缩写，实测 `1 → 2 → 4` 线程可降低编码/解码耗时并缩短步时 |
 | `storage=cpu_bytes` | `features.swap_plan.cpu_compression.storage_mode: cpu_bytes` | 压缩块存放在普通 host `bytearray`；该模式常驻复用编码 scratch（`workspace_bytes`，`4096` 负载约 `31.1 MiB`，`1024` 负载约 `0.88 MiB`） |
@@ -196,7 +258,7 @@
 | `Patch v2` / `sha256` | 补丁包 `manifest.json` | MindSpeed-MM 集成补丁第二版及其校验摘要（`64053ac7e4fdccdf...`）；内网通过 `apply_to_mindspeed_mm.py --apply` 应用 |
 | `UT` / `ConfigManager` | MindSpeed-MM 测试与配置框架 | `UT` 指 4 套 SwapCore 单元测试；`ConfigManager` 为 YAML 配置解析与校验入口（Patch v2 下零警告） |
 | `FSDP` | 训练并行框架 | Fully Sharded Data Parallel；本轮为 4 卡 FSDP2（`chips 4–7`） |
-| `Stage 3` / `Sync #2` / `Sync #3` | 实验阶段与交接批次 | `Stage 3` 为 `cutoff_len=1024` 轻量穿刺；`Sync #2` 为 `cutoff_len=4096` 24× 放量实测；`Sync #3` 为后续关校验复验与 `capacity_mb=128/256` 甜点区测试 |
+| `Stage 3` / `Sync #2` / `Sync #3` / `Sync #4` | 实验阶段与交接批次 | `Stage 3` 为 `cutoff_len=1024` 轻量穿刺；`Sync #2` 为 `cutoff_len=4096` 24× 放量实测；`Sync #3` 为关校验闭环与 `cap128/256` 甜点区验证；`Sync #4` 为 `libc.memcmp` 冒烟、27/63 冗余 stash 定位与 `cutoff_len=8192` 大载荷摸底 |
 | `Phase A` / `Phase B` | 项目推进阶段 | `Phase A` 为核心机制可行性与无损保真门禁（已通过）；`Phase B` 为后台异步压缩与预取链异步预解码优化阶段 |
 | `baseline_rep` | 实验组标签 | `baseline` 的重复运行对照，用于量化非确定性模式下基线自身步时/loss 抖动 |
 | `adacode_*` / `native_*` | 实验组标签 | `adacode` 表示开启 AdaCode CPU 压缩；`native` 是 `storage=native_arena` 的表格缩写，`native_ct2/ct4` 为对应线程数变体 |

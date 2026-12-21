@@ -16,6 +16,26 @@ from ..codecs.adacode import ADAC_HEADER_SIZE
 from .layout import TensorLayoutDesc
 
 
+def _resolve_libc_memcmp() -> Any:
+    """Resolve native C ``memcmp`` for zero-copy O(N) byte verification."""
+    candidates: tuple[Any, ...] = (None,)
+    if os.name == "nt":
+        candidates = ("msvcrt", "ucrtbase", None)
+    for lib_name in candidates:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            fn = lib.memcmp
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            return fn
+        except Exception:
+            continue
+    return None
+
+
+_LIBC_MEMCMP = _resolve_libc_memcmp()
+
+
 class CompressionOutcome(str, Enum):
     """Explicit outcome classification for each SwapCore window compression attempt."""
 
@@ -390,13 +410,13 @@ class SwapCoreAdaCodeCodec:
                     del p_arr
                 if got != num_elements:
                     return False
-            src_arr = (ctypes.c_uint8 * raw_window_bytes).from_address(src_ptr)
-            try:
-                with memoryview(src_arr) as src_mv, memoryview(vbuf) as full_dst_mv:
-                    with full_dst_mv[:raw_window_bytes] as dst_mv:
-                        return src_mv == dst_mv
-            finally:
-                del src_arr
+            if raw_window_bytes == 0:
+                return True
+            if _LIBC_MEMCMP is not None:
+                return int(_LIBC_MEMCMP(src_ptr, v_ptr, raw_window_bytes)) == 0
+            expected = ctypes.string_at(src_ptr, raw_window_bytes)
+            actual = bytes(vbuf[:raw_window_bytes])
+            return expected == actual
         finally:
             del v_arr
 
