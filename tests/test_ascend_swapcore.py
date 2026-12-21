@@ -327,6 +327,17 @@ class TestSwapCodec(unittest.TestCase):
                     self.assertIn("total_raw_bytes", step1["step_delta"])
                     self.assertIn("effective_compression_rate_pct", step1["step_delta"])
                     self.assertGreater(step1["step_delta"]["effective_compression_rate_pct"], 0.0)
+                    # Verify verify_roundtrip timing & call counters are explicitly instrumented
+                    self.assertEqual(st["timing"]["verify_calls"], 2)
+                    self.assertGreater(st["timing"]["verify_time_s"], 0.0)
+                    self.assertEqual(step0["step_delta"]["verify_calls"], 1)
+                    self.assertEqual(step1["step_delta"]["verify_calls"], 1)
+                    self.assertGreater(step1["step_delta"]["verify_time_s"], 0.0)
+                    self.assertGreater(st["steady_state"]["median_verify_time_s"], 0.0)
+                    self.assertGreaterEqual(
+                        st["steady_state"]["max_verify_time_s"],
+                        st["steady_state"]["median_verify_time_s"],
+                    )
                     if storage_mode == "cpu_bytes":
                         self.assertGreater(st["bytes"]["workspace_bytes"], 0)
                         self.assertEqual(
@@ -389,6 +400,49 @@ class TestSwapCodec(unittest.TestCase):
             self.assertLessEqual(ss["p95_encode_time_s"], ss["max_encode_time_s"])
             self.assertAlmostEqual(ss["median_decode_time_s"], 0.0215, places=6)
             self.assertAlmostEqual(ss["max_decode_time_s"], 0.200, places=6)
+            self.assertEqual(ss["verify_time_s"], 0.0)
+            self.assertEqual(ss["median_verify_time_s"], 0.0)
+        finally:
+            codec.close()
+
+    def test_verify_roundtrip_zero_copy_detects_mismatch(self) -> None:
+        codec = SwapCoreAdaCodeCodec(
+            SwapCodecConfig(
+                enabled=True,
+                storage_mode="cpu_bytes",
+                min_tensor_bytes=4096,
+                verify_roundtrip=True,
+            ),
+            torch_mod=torch,
+        )
+        try:
+            t_bf16 = _bf16_tensor("qkv_proj", 8192, seed=43)
+            layout, _, _ = compute_storage_window(t_bf16)
+            u8_src = extract_window_u8_view(t_bf16, layout).clone()
+
+            # Force decode to corrupt one byte inside vbuf and confirm zero-copy check rejects it
+            native = codec._ensure_native_codec()
+            orig_decode = native.decode_ptr_into
+
+            def corrupt_decode(src_ptr: int, src_len: int, dst_ptr: int, count: int, **kw: Any) -> int:
+                got = orig_decode(src_ptr, src_len, dst_ptr, count, **kw)
+                import ctypes
+
+                byte0 = (ctypes.c_uint8 * 1).from_address(dst_ptr)
+                byte0[0] ^= 0xFF
+                return got
+
+            with mock.patch.object(native, "decode_ptr_into", side_effect=corrupt_decode):
+                out, blk = codec.compress_window(
+                    u8_src, orig_dtype=torch.bfloat16, site_key="corrupt", layout=layout
+                )
+            self.assertEqual(out, CompressionOutcome.FALLBACK_ERROR)
+            self.assertIsNone(blk)
+            st = codec.stats()
+            self.assertEqual(st["outcomes"]["fallback_error"], 1)
+            self.assertEqual(st["timing"]["verify_calls"], 1)
+            self.assertGreater(st["timing"]["verify_time_s"], 0.0)
+            self.assertIn("verify_roundtrip failed", st["last_error"] or "")
         finally:
             codec.close()
 

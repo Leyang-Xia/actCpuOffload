@@ -245,8 +245,10 @@ class SwapCoreAdaCodeCodec:
         # Timing counters
         self._encode_time_s = 0.0
         self._decode_time_s = 0.0
+        self._verify_time_s = 0.0
         self._encode_calls = 0
         self._decode_calls = 0
+        self._verify_calls = 0
 
         # Step tracking (step 0 vs steady-state >= 1)
         self._step_idx_auto = 0
@@ -388,9 +390,13 @@ class SwapCoreAdaCodeCodec:
                     del p_arr
                 if got != num_elements:
                     return False
-            expected = ctypes.string_at(src_ptr, raw_window_bytes)
-            actual = bytes(vbuf[:raw_window_bytes])
-            return expected == actual
+            src_arr = (ctypes.c_uint8 * raw_window_bytes).from_address(src_ptr)
+            try:
+                with memoryview(src_arr) as src_mv, memoryview(vbuf) as full_dst_mv:
+                    with full_dst_mv[:raw_window_bytes] as dst_mv:
+                        return src_mv == dst_mv
+            finally:
+                del src_arr
         finally:
             del v_arr
 
@@ -555,6 +561,7 @@ class SwapCoreAdaCodeCodec:
                     return CompressionOutcome.FALLBACK_INSUFFICIENT_SAVING, None
 
                 if self.config.verify_roundtrip:
+                    vt0 = time.perf_counter()
                     ok = self._verify_block_roundtrip_locked(
                         src_ptr=src_ptr,
                         raw_window_bytes=raw_window_bytes,
@@ -562,6 +569,8 @@ class SwapCoreAdaCodeCodec:
                         payload=payload_obj,
                         slot_id=slot_id,
                     )
+                    self._verify_time_s += time.perf_counter() - vt0
+                    self._verify_calls += 1
                     if not ok:
                         if slot_id != 0 and self._store is not None:
                             self._store.free_slot(slot_id)
@@ -682,8 +691,10 @@ class SwapCoreAdaCodeCodec:
             "fallback_error": self._fallback_error_count,
             "encode_calls": self._encode_calls,
             "decode_calls": self._decode_calls,
+            "verify_calls": self._verify_calls,
             "encode_time_s": self._encode_time_s,
             "decode_time_s": self._decode_time_s,
+            "verify_time_s": self._verify_time_s,
             "compressed_raw_bytes": self._compressed_raw_bytes,
             "raw_fallback_bytes": self._raw_fallback_bytes,
             "allocated_bytes": self._allocated_bytes,
@@ -722,8 +733,10 @@ class SwapCoreAdaCodeCodec:
                 "fallback_error": int(now["fallback_error"] - prev["fallback_error"]),
                 "encode_calls": int(now["encode_calls"] - prev["encode_calls"]),
                 "decode_calls": int(now["decode_calls"] - prev["decode_calls"]),
+                "verify_calls": int(now["verify_calls"] - prev["verify_calls"]),
                 "encode_time_s": float(now["encode_time_s"] - prev["encode_time_s"]),
                 "decode_time_s": float(now["decode_time_s"] - prev["decode_time_s"]),
+                "verify_time_s": float(now["verify_time_s"] - prev["verify_time_s"]),
                 "compressed_raw_bytes": step_comp_raw,
                 "raw_fallback_bytes": step_fb_raw,
                 "total_raw_bytes": step_total_raw,
@@ -756,33 +769,45 @@ class SwapCoreAdaCodeCodec:
                 "steps": 0,
                 "encode_time_s": 0.0,
                 "decode_time_s": 0.0,
+                "verify_time_s": 0.0,
                 "mean_encode_time_s": 0.0,
                 "mean_decode_time_s": 0.0,
+                "mean_verify_time_s": 0.0,
                 "median_encode_time_s": 0.0,
                 "median_decode_time_s": 0.0,
+                "median_verify_time_s": 0.0,
                 "p95_encode_time_s": 0.0,
                 "p95_decode_time_s": 0.0,
+                "p95_verify_time_s": 0.0,
                 "max_encode_time_s": 0.0,
                 "max_decode_time_s": 0.0,
+                "max_verify_time_s": 0.0,
                 "compressed": 0,
             }
         enc_vals = sorted(float(s["encode_time_s"]) for s in self._steady_steps)
         dec_vals = sorted(float(s["decode_time_s"]) for s in self._steady_steps)
+        ver_vals = sorted(float(s.get("verify_time_s", 0.0)) for s in self._steady_steps)
         tot_enc = sum(enc_vals)
         tot_dec = sum(dec_vals)
+        tot_ver = sum(ver_vals)
         tot_cmp = sum(int(s["compressed"]) for s in self._steady_steps)
         return {
             "steps": count,
             "encode_time_s": tot_enc,
             "decode_time_s": tot_dec,
+            "verify_time_s": tot_ver,
             "mean_encode_time_s": tot_enc / count,
             "mean_decode_time_s": tot_dec / count,
+            "mean_verify_time_s": tot_ver / count,
             "median_encode_time_s": _percentile(enc_vals, 50.0),
             "median_decode_time_s": _percentile(dec_vals, 50.0),
+            "median_verify_time_s": _percentile(ver_vals, 50.0),
             "p95_encode_time_s": _percentile(enc_vals, 95.0),
             "p95_decode_time_s": _percentile(dec_vals, 95.0),
+            "p95_verify_time_s": _percentile(ver_vals, 95.0),
             "max_encode_time_s": enc_vals[-1],
             "max_decode_time_s": dec_vals[-1],
+            "max_verify_time_s": ver_vals[-1],
             "compressed": tot_cmp,
         }
 
@@ -835,8 +860,10 @@ class SwapCoreAdaCodeCodec:
                 "timing": {
                     "encode_time_s": self._encode_time_s,
                     "decode_time_s": self._decode_time_s,
+                    "verify_time_s": self._verify_time_s,
                     "encode_calls": self._encode_calls,
                     "decode_calls": self._decode_calls,
+                    "verify_calls": self._verify_calls,
                 },
                 "site_prior_count": len(self._site_priors),
                 "last_error": self._last_error,

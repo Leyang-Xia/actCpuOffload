@@ -4,7 +4,7 @@
 > 1. **派发任务**：复制本文第 1 部分的 **《任务指令与操作红线》** 发给内网 DeepSeek；
 > 2. **回传诊断**：要求内网 DeepSeek 每完成一个 Stage 或遇到任何阻塞时，严格按照第 2 部分的 **《运行阶段与异常反馈报告模板》** 输出报告，再将完整报告粘贴回本架构对话中进行根因定位或补丁生成。
 >
-> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #2`（2026-12-21 / Patch v2 + Stage 3 验收 + 放量测试任务）**）。
+> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #3`（2026-12-21 / 4096 放量验收 + 1.86s 与 cap1024 根因闭环 + 轻量收口任务）**）。
 
 ---
 
@@ -229,6 +229,7 @@ done
 
 - 架构与不变量契约：[migration_architecture.md](migration_architecture.md)
 - 五阶段操作步骤与排障手册：[qwen3vl_8b_experiment_handbook.md](qwen3vl_8b_experiment_handbook.md)
+- 昇腾 910B 实测综合实验报告（Stage 3 + Sync #2）：[ascend_910b_swapcore_experiment_report.md](ascend_910b_swapcore_experiment_report.md)
 - 昇腾试验脚本与配置文件集：[experiments/ascend_qwen3vl_swapcore/](../../experiments/ascend_qwen3vl_swapcore/README.md)
 
 ---
@@ -316,4 +317,51 @@ python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspee
 - 所有压缩率必须按 **`(1 - 压后大小 / 压前大小) × 100%`** 上报（遵守红线 #9 与 `AGENTS.md`）；
 - 跨组内存对比唯一使用 **`host_total_peak_bytes`**（同时单独列出 `native_arena_committed_peak_bytes` 与 `pinned_peak_bytes`）；
 - 稳态步时与编解码耗时须同时报告 **中位数（p50）**、**均值**、**p95** 与 **max**。
+````
+
+### Sync #3（2026-12-21）：4096 放量结果验收、1.86 s 缺口与 `cap1024` 根因闭环及轻量收口任务
+
+以下整段可直接作为内网 DeepSeek 的本轮执行说明：
+
+````markdown
+#### 1. Sync #2 验收结论与正式归档
+- **Phase A 全面过关（GO to Phase B）**：Patch v2 在真机上 4 套 UT **`96 passed / 1 skipped / 0 failed`**、配置警告清零；`cutoff_len=4096`（`1133.44 MiB/rank`，24× 放量）下有效压缩率 **`28.64%`**、宿主总峰值降幅 **`25.87%`**（`adacode_native`: `1133.44 → 840.16 MiB`，`native_arena` committed `848.0 MiB` 仅高 `0.9%`）、确定性 10/10 步逐行一致、`2520/2520` 块零错误零回退，且 `adacode_native`（`ct1/ct2/ct4`）稳态 p50 **`3.245 → 3.075 → 2.853 s`** 全面反超未压缩基线（`3.521–3.886 s`）。
+- Stage 3 + Sync #2 全部实测结果已正式归档至 `docs/ascend/ascend_910b_swapcore_experiment_report.md`。
+
+#### 2. 三个源码级根因闭环（直接解答 Sync #2 遗留疑点）
+1. **「确定性 + 压缩多出 `+1.86 s`」已完全破案（无需再定向 profile 重叠问题，同时收回 T1.3「校验开销可忽略」结论）**：
+   - 核对 `src/act_cpu_offload/ascend/swap_codec.py`：`self._encode_time_s` 在 `if self.config.verify_roundtrip:` **之前**即已结算，所以 `encode_time_s`（`0.702 s`）从未包含校验耗时！
+   - 缺失的 **`+1.86 s`** 正是未入账的 `_verify_block_roundtrip_locked()`：63 块全量解码（约 `1.14 s`）+ 旧代码每步 `2 × 1133 MiB = 2.27 GiB/rank` Python `bytes` 堆拷贝与比对（约 `0.7 s`）≈ `1.84 s`。
+2. **`native_cap1024` 仅省 `2.36%` 主机内存的根因**：
+   - `capacity_mb=1024` 占了每 rank 总卸载量 `1133.44 MiB` 的 `90%`。在 `SwapCache`（`keep_rate=0`）中，未超硬上限的 `~1024 MiB` 留在 `D2H_IN_PROGRESS` 持有未压缩 pinned `_cpu_buf` 直至反向 `consume()` 走快捷路径跳过压缩，仅超出的 `109.44 MiB/rank`（4 卡 ≈ `438 MiB`，与实测 `~440 MiB` 一致）真正进入压缩。
+   - 合理测试异步容量管理 + 压缩时，`capacity_mb` 应取卸载工作集的 **`10%–25%`**（即 **`128–256 MiB`**）。
+3. **`04_parse_ab_results.py` 生产组 correctness=FAIL 根因**：
+   - 非确定性 10 步过拟合到 `loss ≈ 1e-3` 后，饱和尾部的极小 `grad_norm` 相对差被噪声放大。现已新增 `--non-deterministic` 参数，在保持 `NaN/Inf` 与 `bit_exact=False` 为硬 `FAIL` 的前提下，将非确定性末步漂移降级为 `WARN`。
+
+#### 3. 本轮代码小修与一键同步（无需重打 MindSpeed-MM 补丁！）
+- 本轮仅修改了 `actCpuOffload` 内的 Python 文件（`MindSpeed-MM` 补丁 **Patch v2 未变动**，不要重跑 `apply_to_mindspeed_mm.py`）：
+  1. `src/act_cpu_offload/ascend/swap_codec.py`：新增 `verify_time_s` / `verify_calls` 独立计时（入 `timing`、`step_delta` 与 `steady_state.{mean,median,p95,max}_verify_time_s`）；`_verify_block_roundtrip_locked()` 改用零拷贝 `memoryview` 替代 2× `bytes` 拷贝；
+  2. `experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py`：新增 `--non-deterministic` 选项。
+- 同步命令（因为 `actCpuOffload` 是 `-e .` 可编辑安装，拉取即生效）：
+```bash
+cd /workspace/actCpuOffload
+git pull --ff-only origin feat/ascend-mindspeed-mm-swapcore
+PYTHONPATH=src $PY -m unittest tests/test_ascend_swapcore.py tests/test_ascend_experiment_kit.py tests/test_doc_compression_metric_rule.py -q
+```
+
+#### 4. Sync #3 轻量收口测试任务（按优先级排序）
+- **Task T1（约 5 分钟，高优先级）— 实证 `+1.86 s` 消失 & `verify_time_s` 验收**：
+  1. 在 4 卡 `cutoff_len=4096` 确定性模式下，将 `deter_native` 的 `verify_roundtrip` 设为 **`false`** 跑一轮（`codec_threads=1` 和/或 `codec_threads=2`），确认稳态步时直接回落并与 `deter_baseline` 对齐，且 10 步 loss / grad_norm 仍逐行一致；
+  2. 可选顺手跑 2 步 `verify_roundtrip: true` 冒烟，确认 `SWAPCORE_METRICS` 中 `codec_step.step_delta.verify_time_s` 与零拷贝优化后的校验耗时下降幅度。
+- **Task T2（约 10 分钟，高优先级）— `capacity_mb=128` / `256` + `enable_prefetch=true` 甜点区验证**：
+  - 固定 `cutoff_len=4096`、`codec_threads=2`、`verify_roundtrip=false`，对比：
+    - `baseline_cap128` vs `adacode_native_cap128`
+    - `baseline_cap256` vs `adacode_native_cap256`
+  - 重点采集 `host_total_peak_bytes`、`pinned_peak_bytes`、`native_arena_committed_peak_bytes`、`step_raw_bytes`（验证大部分张量确实进入了压缩）、`step_effective_compression_rate_pct` 与稳态 p50 / mean 步时。
+  - 生产 A/B 汇总时使用 `04_parse_ab_results.py --non-deterministic`，确定性保真对保持默认严格模式。
+- **Task T3（条件执行，等 8 卡空闲时）— 8 卡 `cutoff_len=4096` 扩展复验**：
+  - 若 `0–3` 卡释放，用 `codec_threads=2` 跑 8 卡 `baseline_ondemand` vs `adacode_native` vs `adacode_native_cap256`；若短期仍仅 4 卡可用，完成 T1 + T2 后即可直接回传，准备进入 Phase B。
+
+#### 5. 回传要求
+- 仍按第 2 部分模板回传，严格遵守红线 #9（压缩率唯一公式 `(1 - 压后大小 / 压前大小) × 100%`）、跨组内存用 `host_total_peak_bytes`，步时同时报 p50 / mean / p95 / max。
 ````

@@ -801,7 +801,12 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
     }
 
 
-def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list[RankRecord]) -> dict[str, Any]:
+def evaluate_ab_results(
+    baseline_ranks: list[RankRecord],
+    compressed_ranks: list[RankRecord],
+    *,
+    non_deterministic: bool = False,
+) -> dict[str, Any]:
     base = summarize_group(baseline_ranks)
     comp = summarize_group(compressed_ranks)
     reasons: list[dict[str, str]] = []
@@ -841,14 +846,32 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
         correctness_status = "FAIL"
         _add_reason("correctness", "FAIL", f"Non-bit-exact restoration detected (bit_exact={bit_exact_all}, max_abs_diff={max_abs_diff}).")
     if loss_rel_diff is not None and loss_rel_diff > 1e-2:
-        correctness_status = "FAIL"
-        _add_reason("correctness", "FAIL", f"Final loss divergence {loss_rel_diff:.4%} exceeds 1.0% tolerance.")
+        if non_deterministic:
+            if correctness_status != "FAIL":
+                correctness_status = "WARN"
+            _add_reason(
+                "correctness",
+                "WARN",
+                f"Final loss difference {loss_rel_diff:.4%} (>1.0%) in non-deterministic mode; verify numerical fidelity with a deterministic A/B pair.",
+            )
+        else:
+            correctness_status = "FAIL"
+            _add_reason("correctness", "FAIL", f"Final loss divergence {loss_rel_diff:.4%} exceeds 1.0% tolerance.")
     elif loss_rel_diff is not None and loss_rel_diff > 1e-4 and correctness_status != "FAIL":
         correctness_status = "WARN"
         _add_reason("correctness", "WARN", f"Minor final loss difference {loss_rel_diff:.4%} (>0.01%, <=1.0%).")
     if gn_rel_diff is not None and gn_rel_diff > 5e-2:
-        correctness_status = "FAIL"
-        _add_reason("correctness", "FAIL", f"Final grad_norm divergence {gn_rel_diff:.4%} exceeds 5.0% tolerance.")
+        if non_deterministic:
+            if correctness_status != "FAIL":
+                correctness_status = "WARN"
+            _add_reason(
+                "correctness",
+                "WARN",
+                f"Final grad_norm difference {gn_rel_diff:.4%} (>5.0%) in non-deterministic mode (often amplified in tiny-loss saturation tail); verify fidelity with a deterministic A/B pair.",
+            )
+        else:
+            correctness_status = "FAIL"
+            _add_reason("correctness", "FAIL", f"Final grad_norm divergence {gn_rel_diff:.4%} exceeds 5.0% tolerance.")
     elif gn_rel_diff is not None and gn_rel_diff > 1e-3 and correctness_status == "PASS":
         correctness_status = "WARN"
         _add_reason("correctness", "WARN", f"Minor final grad_norm difference {gn_rel_diff:.4%}.")
@@ -979,6 +1002,7 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "acceptance_status": overall_status,
+        "non_deterministic": bool(non_deterministic),
         "gates": {
             "correctness": correctness_status,
             "compression": compression_status,
@@ -1072,6 +1096,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"- **Generated (UTC)**: `{report['timestamp_utc']}`",
         f"- **Ranks**: baseline={base['num_ranks']} (`{base['ranks']}`), compressed={comp['num_ranks']} (`{comp['ranks']}`)",
+        *(
+            ["- **Comparison Mode**: `non-deterministic` (NaN/Inf and `bit_exact=False` remain hard FAIL; end-of-run loss/grad_norm drift downgraded to WARN)"]
+            if report.get("non_deterministic")
+            else []
+        ),
         f"- **Acceptance Gates**: Correctness=`{gates['correctness']}`, Compression=`{gates['compression']}`, Memory=`{gates['memory']}`, Timing=`{gates['timing']}`",
         "",
         "## Gate Decisions",
@@ -1170,6 +1199,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-md", default="ab_report.md", help="Output Markdown report path.")
     parser.add_argument("--output-json", default="ab_report.json", help="Output JSON report path.")
     parser.add_argument(
+        "--non-deterministic",
+        action="store_true",
+        help="Downgrade end-of-run loss/grad_norm relative drift from FAIL to WARN for non-deterministic production runs (NaN/Inf and bit_exact=False still FAIL).",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit with code 1 if acceptance_status is FAIL.",
@@ -1191,7 +1225,11 @@ def main(argv: list[str] | None = None) -> int:
         for idx, p in enumerate(comp_paths)
     ]
 
-    report = evaluate_ab_results(baseline_ranks, compressed_ranks)
+    report = evaluate_ab_results(
+        baseline_ranks,
+        compressed_ranks,
+        non_deterministic=bool(args.non_deterministic),
+    )
     md_text = render_markdown(report)
 
     out_json = Path(args.output_json)

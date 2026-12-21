@@ -814,6 +814,63 @@ class TestParseAbResults(unittest.TestCase):
                 rep_fail, _ = self._run_parser(str(base_json), str(f_json), tmp_dir / f"out_fail_{label}")
                 self.assertEqual(rep_fail["acceptance_status"], "FAIL", f"Expected FAIL for {label}")
 
+            # 4. --non-deterministic downgrades loss/grad_norm drift to WARN, keeps NaN & bit_exact=False as FAIL
+            nd_drift_json = tmp_dir / "comp_nd_drift.json"
+            nd_drift_json.write_text(
+                json.dumps(
+                    self._make_rank_json(
+                        allocated_bytes=195_000_000,
+                        metadata_bytes=5_000_000,
+                        pinned_peak_bytes=16_000_000,
+                        host_total_peak_bytes=210_000_000,
+                        losses=[2.5, 2.3, 2.35],
+                        grad_norms=[1.2, 1.1, 1.18],
+                        first_step_time_s=1.5,
+                        steady_step_times_s=[1.05, 1.05],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            rep_nd_strict, _ = self._run_parser(str(base_json), str(nd_drift_json), tmp_dir / "out_nd_strict")
+            self.assertEqual(rep_nd_strict["gates"]["correctness"], "FAIL")
+
+            rep_nd_warn, md_nd_warn = self._run_parser(
+                str(base_json),
+                str(nd_drift_json),
+                tmp_dir / "out_nd_warn",
+                extra_args=["--non-deterministic"],
+            )
+            self.assertTrue(rep_nd_warn["non_deterministic"])
+            self.assertEqual(rep_nd_warn["gates"]["correctness"], "WARN")
+            self.assertEqual(rep_nd_warn["acceptance_status"], "WARN")
+            self.assertIn("non-deterministic", md_nd_warn)
+
+            nd_nan_json = tmp_dir / "comp_nd_nan.json"
+            nd_nan_json.write_text(
+                json.dumps(self._make_rank_json(losses=[2.5, float("nan")])),
+                encoding="utf-8",
+            )
+            rep_nd_nan, _ = self._run_parser(
+                str(base_json),
+                str(nd_nan_json),
+                tmp_dir / "out_nd_nan",
+                extra_args=["--non-deterministic"],
+            )
+            self.assertEqual(rep_nd_nan["gates"]["correctness"], "FAIL")
+
+            nd_bit_json = tmp_dir / "comp_nd_bit.json"
+            nd_bit_json.write_text(
+                json.dumps(self._make_rank_json(bit_exact=False, max_abs_diff=0.0625)),
+                encoding="utf-8",
+            )
+            rep_nd_bit, _ = self._run_parser(
+                str(base_json),
+                str(nd_bit_json),
+                tmp_dir / "out_nd_bit",
+                extra_args=["--non-deterministic"],
+            )
+            self.assertEqual(rep_nd_bit["gates"]["correctness"], "FAIL")
+
     def test_eight_rank_directory_comma_glob_and_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

@@ -30,7 +30,8 @@
 | **实验原始归档** | [docs/benchmarks/](docs/benchmarks/) | Colab T4 与 RTX 5070 Ti 的 `bench_phase0` 文本、5 模式 JSON/HTML（[T4 页面](docs/benchmarks/phase0_colab_t4_cuda_offload.html) / [5070 Ti 页面](docs/benchmarks/phase0_wsl_5070ti_cuda_offload.html)）、S2 与 1F1B JSON |
 | **昇腾迁移与架构** | [docs/ascend/migration_architecture.md](docs/ascend/migration_architecture.md) | Kunpeng ARM64 + 8× Ascend 910B MindSpeed MM SwapCore 迁移架构、六态机不变量与四文件改造蓝图 |
 | **昇腾实验手册** | [docs/ascend/qwen3vl_8b_experiment_handbook.md](docs/ascend/qwen3vl_8b_experiment_handbook.md) | Qwen3-VL 8B Stage 0–4 全流程实操手册、A/B 控制变量矩阵、Go/No-Go 门禁与 7 条排障指南 |
-| **内网协作协议** | [docs/ascend/deepseek_handoff_and_feedback_protocol.md](docs/ascend/deepseek_handoff_and_feedback_protocol.md) | 可直接复制发给内网 DeepSeek 的《任务指令与操作红线》及《运行阶段与异常反馈报告模板》 |
+| **昇腾 910B 实测报告** | [docs/ascend/ascend_910b_swapcore_experiment_report.md](docs/ascend/ascend_910b_swapcore_experiment_report.md) | Qwen3-VL-8B 真权重 4 卡 910B 实测报告（`cutoff_len=1024/4096`、压缩率 `28.64%`、宿主降幅 `25.87%`、稳态反超基线） |
+| **内网协作协议** | [docs/ascend/deepseek_handoff_and_feedback_protocol.md](docs/ascend/deepseek_handoff_and_feedback_protocol.md) | 可直接复制发给内网 DeepSeek 的《任务指令与操作红线》、增量同步日志（`Sync #1–#3`）及反馈报告模板 |
 | **昇腾试验套件** | [experiments/ascend_qwen3vl_swapcore/README.md](experiments/ascend_qwen3vl_swapcore/README.md) | 昇腾 Qwen3-VL 8B SwapCore 独立门禁脚本（`00`–`04`）与 4 份 A/B overlay 配置集 |
 
 ---
@@ -41,9 +42,10 @@
 actCpuOffload/
 ├── docs/
 │   ├── ascend/
-│   │   ├── migration_architecture.md               # Kunpeng ARM64 + 910B MindSpeed MM SwapCore 迁移架构与蓝图
-│   │   ├── qwen3vl_8b_experiment_handbook.md       # Qwen3-VL 8B Stage 0–4 实验手册、Go/No-Go 与排障指南
-│   │   └── deepseek_handoff_and_feedback_protocol.md # 内网 DeepSeek 操作红线与标准化反馈报告模板
+│   │   ├── migration_architecture.md                 # Kunpeng ARM64 + 910B MindSpeed MM SwapCore 迁移架构与蓝图
+│   │   ├── qwen3vl_8b_experiment_handbook.md         # Qwen3-VL 8B Stage 0–4 实验手册、Go/No-Go 与排障指南
+│   │   ├── ascend_910b_swapcore_experiment_report.md # 昇腾 910B Qwen3-VL-8B Stage 3 + Sync #2 实测实验报告
+│   │   └── deepseek_handoff_and_feedback_protocol.md # 内网 DeepSeek 操作红线、增量同步日志与标准化反馈模板
 │   ├── design/
 │   │   ├── background_and_algorithm.md       # 研究主线、DRAM 模型、Trace 规范、AdaCode 拆解与文献笔记
 │   │   └── megatron_adacode_integration.md   # Megatron-Core FGAO 融合设计、瓶颈定位与 Phase 0–2 路线图
