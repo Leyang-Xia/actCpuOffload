@@ -112,7 +112,7 @@ python3 experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py \
   --output-json ./ab_report.json
 ```
 
-Supports single files, comma-separated paths, glob patterns, or directories. Evaluates bit-exactness / loss & grad-norm alignment, 4-way compression outcomes and effective CR (`allocated_bytes + metadata_bytes`), pinned pool peak & step-end retention, host peak (per-rank + same-timestamp sum + sum-of-peaks upper bound) & process RSS delta, first-step vs steady-state step time overhead, and outputs `PASS` / `WARN` / `FAIL`.
+Supports single files, comma-separated paths, glob patterns, or directories. Evaluates bit-exactness / loss & grad-norm alignment, 4-way compression outcomes and effective compression rate (`(1 - (allocated_bytes + metadata_bytes) / raw_bytes) × 100%`), pinned pool peak & step-end retention, host peak (per-rank + same-timestamp sum + sum-of-peaks upper bound) & process RSS delta, first-step vs steady-state step time overhead, and outputs `PASS` / `WARN` / `FAIL`.
 
 ## Related Documentation
 

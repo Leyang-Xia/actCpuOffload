@@ -12,14 +12,14 @@
 | 指标 | 初步目标 | 说明 |
 |---|---|---|
 | 数据正确性 | **100% Bit-exact** | 精确保留 `+0.0`、`-0.0`、Subnormal、`±Inf`、NaN Payload 与共享 Storage 语义 |
-| Codec 压缩比 | **$\ge 1.45\times$** | 若 128 GB Activation + 4 GB Staging + 5% 池开销要达到 25% 峰值缩减，需约 $\ge 1.46\times$ |
+| Codec 压缩率 | **$\ge 31.0\%$** | 按唯一口径 $(1 - \text{压后}/\text{压前})\times 100\%$；若 128 GB Activation + 4 GB Staging + 5% 池开销要达到 25% 峰值缩减，需约 $\ge 31.5\%$ |
 | Activation 峰值 DRAM 缩减 | **$\ge 25\%$** | 以实际分配峰值（含 Arena 碎片、Overflow 与 Staging Buffer）衡量 |
 | 端到端训练吞吐损失 | **$\le 2\%$** | 在控制 Decode Deadline Miss 与 DRAM 带宽竞争的前提下 |
-| 压缩膨胀保护 | **强制 Raw Fallback** | 不可压缩或生命期过短张量直接保存 Raw，避免容量反增与 CPU 算力浪费 |
+| 压缩膨胀保护 | **强制 Raw Fallback** | 不可压缩或生命期过短张量直接保存 Raw，避免容量反增（负压缩率）与 CPU 算力浪费 |
 
 ### 1.2 工作包分解（WP0–WP5）
 
-- **WP0 — 场景价值与系统瓶颈建模**：对比 GPU SW / DMA HW / CPU SW / MC HW 四条路径；建立服务器内存收益模型、CPU DRAM 流量放大模型 $(4 + 2/r)D$ 与多卡 Codec 核心/带宽可行性预算。
+- **WP0 — 场景价值与系统瓶颈建模**：对比 GPU SW / DMA HW / CPU SW / MC HW 四条路径；建立服务器内存收益模型、CPU DRAM 流量放大模型 $(6 - 2p)D$（$p = 1 - C/D$）与多卡 Codec 核心/带宽可行性预算。
 - **WP1 — 真实 Activation 数据统计与生命周期 Trace**：优先通过 `saved_tensors_hooks` 与 Offload 模块捕获真正被卸载张量的 `H(E)`、Range-7、零值率、相邻相关性、历史码本 $D_{\text{KL}}(Q\|P)$ / $\Delta L$ 与生产/卸载/Prefetch/消费/释放时间戳。
 - **WP2 — 高吞吐 CPU 无损 Codec（Priority #1：AdaCode）**：实现并对比 `Raw`、`AdaCode`（`adacode_topk` / `contiguous_opt` / `zero_aware` + `OnlineAdjuster` + C++17 多线程并行解码）、`ExpHuffman`（含历史码本与 Escape）和 `BitPlane/IBP`。
 - **WP3 — 压缩感知变长内存管理**：按 `FixedTensorPool` → `IndependentCompressedPool` → `SharedArenaPool` → `LifoStackPool` 演进，结合 $Q_{0.99}$ 历史分位数预测预留空间与 Overflow 管理。
@@ -29,7 +29,7 @@
 ### 1.3 来自报告审阅的 P0 / P1 / P2 补充清单
 
 - **P0**：真实训练 CPU 内存构成与成本、四条压缩路径论证、CPU 核数与 DRAM 带宽预算、现代 LLM 实测 Trace、与 LCT / PlaneZip / AdaCode 的精确差异论证。
-- **P1**：理论压缩上限 $16 / (8 + H(E))$、历史码本 $D_{\text{KL}}(Q\|P)$ 与 $\Delta L$、$Q_{0.99}$ 分位数预分配与 Overflow、Deadline 与动态 Raw Fallback 调度、DIMM 通道带宽与服务器 TCO 分析。
+- **P1**：理论压缩率上限 $\frac{8 - H(E)}{16}\times 100\%$、历史码本 $D_{\text{KL}}(Q\|P)$ 与 $\Delta L$、$Q_{0.99}$ 分位数预分配与 Overflow、Deadline 与动态 Raw Fallback 调度、DIMM 通道带宽与服务器 TCO 分析。
 - **P2**：统一线程/NUMA/Chunk/Cache 公平对比基准、特殊浮点值与 `codebook_version` 生命周期正确性。
 
 ---
@@ -55,17 +55,17 @@
 
 ### 2.2 CPU DRAM 访问流量放大模型
 
-设单个被卸载 Activation 原始大小为 $D$，Codec 压缩比为 $r = D/C$（忽略 Cache 命中与 Write-Allocate 细微修正；关于 x86 冷写入 RFO 修正至 $(5+3/r)D$ 及 NT Store 取舍详见 [Megatron-Core 融合技术设计文档](megatron_adacode_integration.md)）：
+设单个被卸载 Activation 原始大小为 $D$，压后大小为 $C$，Codec 压缩率为 $p = 1 - C/D$（即 $C = (1 - p)D$；忽略 Cache 命中与 Write-Allocate 细微修正；关于 x86 冷写入 RFO 修正至 $(8 - 3p)D$ 及 NT Store 取舍详见 [Megatron-Core 融合技术设计文档](megatron_adacode_integration.md)）：
 
 | 阶段 | 原始 Offload | CPU 压缩 Offload | GPU 压缩 Offload |
 |---|---|---|---|
-| D2H 写入 DRAM | $D$ | $D$ | $D/r$ |
-| CPU 编码读 + 写 | $0$ | $D + D/r$ | $0$ |
-| CPU 解码读 + 写 | $0$ | $D/r + D$ | $0$ |
-| H2D 读取 DRAM | $D$ | $D$ | $D/r$ |
-| **DRAM 总流量** | **$2D$** | **$(4 + 2/r)D$** | **$(2/r)D$** |
+| D2H 写入 DRAM | $D$ | $D$ | $(1 - p)D$ |
+| CPU 编码读 + 写 | $0$ | $D + (1 - p)D$ | $0$ |
+| CPU 解码读 + 写 | $0$ | $(1 - p)D + D$ | $0$ |
+| H2D 读取 DRAM | $D$ | $D$ | $(1 - p)D$ |
+| **DRAM 总流量** | **$2D$** | **$(6 - 2p)D$** | **$2(1 - p)D$** |
 
-- 当 $r = 1.4\times$ 时，CPU 压缩的 DRAM 流量为 $5.43D$，相比原始 Offload ($2D$) **放大至 $2.71\times$**；而 GPU 压缩仅为 $1.43D$。
+- 当 $p = 28.6\%$（压后为压前的 $71.4\%$）时，CPU 压缩的 DRAM 流量为 $5.43D$，相比原始 Offload ($2D$) **放大至 $2.71\times$**；而 GPU 压缩仅为 $1.43D$。
 - 这决定了：**不可无差别压缩所有 Activation**，必须同时关注 DRAM 通道带宽预算（注意：减少服务器内存条数量以节省容量时，不能同步牺牲过多 DRAM 通道导致带宽不足）。
 
 ### 2.3 多卡吞吐可行性约束
@@ -73,7 +73,7 @@
 设单 Socket 服务 $N$ 张加速卡，每卡平均卸载速率为 $\lambda$ (GB/s)：
 - 稳态 CPU 编码总吞吐需求：$B_{\text{enc}} \ge N \cdot \lambda$
 - 稳态 CPU 解码总吞吐需求：$B_{\text{dec}} \ge N \cdot \lambda$
-- 稳态 DRAM 带宽需求：$BW_{\text{dram}} \ge (4 + 2/r) \cdot N \cdot \lambda$
+- 稳态 DRAM 带宽需求：$BW_{\text{dram}} \ge (6 - 2p) \cdot N \cdot \lambda$
 - 核心数约束：$\frac{N\lambda}{b_{\text{enc}}} + \frac{N\lambda}{b_{\text{dec}}} \le C_{\text{avail}}$
 
 可通过 `PYTHONPATH=src python3 -m act_cpu_offload wp0 --config configs/experiments/wp0_feasibility.json` 对上述公式进行参数扫描验证。
@@ -96,7 +96,7 @@ Trace 文件以 JSON Lines 存储，第一行为全局 Metadata，后续每行�
 |---|---|---|
 | 身份与拓扑 | `tensor_id`, `step`, `layer_idx`, `op_type`, `microbatch_id`, `rank`, `numa_node` | 定位算子来源、Pipeline Micro-batch 与 NUMA 归属 |
 | 形状与容量 | `shape`, `dtype`, `raw_bytes`, `compressed_bytes`, `allocated_bytes` | 区分原始大小、压缩载荷与内存池实际占用 |
-| 分布与可压缩性 | `exp_entropy`, `range7_coverage`, `zero_ratio`, `codebook_version` | 衡量理论压缩上限 $16/(8+H(E))$ 与码本版本 |
+| 分布与可压缩性 | `exp_entropy`, `range7_coverage`, `zero_ratio`, `codebook_version` | 衡量理论压缩率上限 $\frac{8 - H(E)}{16}\times 100\%$ 与码本版本 |
 | 生命周期时间戳 | `t_produce_ms`, `t_offload_ms`, `t_prefetch_ms`, `t_need_ms`, `t_free_ms` | 评估实际驻留时间 `t_need_ms - t_offload_ms` 与释放顺序（LIFO vs 1F1B） |
 
 ---
@@ -148,14 +148,14 @@ Trace 文件以 JSON Lines 存储，第一行为全局 Metadata，后续每行�
 #### 差异 A：`Top-K` 启发式选窗 vs 精确连续滑动窗口 (`adacode_topk` vs `contiguous_opt`)
 - **官方实现**：`float_cache_utils.py:analysis_best_bits` 先按频率降序取 **非连续 Top-$K$**（$K = 2^{\text{nbits}} - 1$）个指数，然后取 `right = max(topk)`。
 - **发现的问题**：官方运行时实际压缩的是**连续区间** $(right - (2^{\text{nbits}} - 1), right]$，而非 Top-$K$ 集合。当训练 Activation 存在双峰或远端异常峰（例如 `ReLU` 产生大量 `exp = 0`，主峰在 `exp = 124..128`；或少数通道产生较大激活 `exp = 135`）时，Top-$K$ 可能包含离群高/低指数，导致 `max(topk)` 偏移，连续窗口漏掉大量主峰元素。
-- **验证方法**：在 [`short_code_model.py`](../../src/act_cpu_offload/analysis/short_code_model.py) 与 `python3 -m act_cpu_offload adacode` 中同时实现官方 `adacode_topk` 与 $O(256)$ 精确滑动窗口 `contiguous_opt`，在 `relu_sparse`、`moe_expert` 等分布上直接对比两者实际压缩比。
+- **验证方法**：在 [`short_code_model.py`](../../src/act_cpu_offload/analysis/short_code_model.py) 与 `python3 -m act_cpu_offload adacode` 中同时实现官方 `adacode_topk` 与 $O(256)$ 精确滑动窗口 `contiguous_opt`，在 `relu_sparse`、`moe_expert` 等分布上直接对比两者实际压缩率。
 
 #### 差异 B：双峰零值场景 (`zero_aware`)
 - 对于 `ReLU` 等存在大量精确零值（`exp = 0`）且非零主峰在 `exp ≈ 124..128` 的 Activation，`exp = 0` 与主峰之间相隔 > 100 个指数，任何单一连续窗口都无法同时覆盖两者。
 - **改进设计**：在 `nbits >= 2` 时提供可选模式 `zero_aware`（`flags & 0x01`）：`code = 0` 仍为异常值哨兵，`code = 1` 专门映射 `exp == 0`，剩余 `2^nbits - 2` 个码字用于非零连续区间 `[base_exp, base_exp + 2^nbits - 3]`。
 
 #### 差异 C：最坏情况不可压缩数据的 Raw Fallback
-- 官方 AdaCode 若遇到高熵张量（如异常值比例 > 50%），`sign_mass(1B) + exp_data(nbits/8 B) + invalid_exp(q B)` 会导致体积**膨胀**（最坏接近 `1.5× ~ 2×`）。
+- 官方 AdaCode 若遇到高熵张量（如异常值比例 > 50%），`sign_mass(1B) + exp_data(nbits/8 B) + invalid_exp(q B)` 会导致体积**膨胀**（最坏压缩率可达 `-50% ~ -100%`）。
 - 我们的 `ADAC` v1 格式支持 `nbits = 0` **Raw Fallback**：一旦编码体积 $\ge$ 原始大小（或包含 header 后膨胀），立即回退至 `nbits = 0` 直接保存原始 BF16，将最坏额外开销严格锁定为 20 字节 Header。
 
 #### 差异 D：训练时 Codebook Versioning 与 CPU 内存带宽约束
@@ -208,7 +208,7 @@ ctest --test-dir native/build --output-on-failure
 - **文献核查注意**：
   1. 原文部分实验基于小 Batch Size CPU 训练迭代与精度转换得到的 BF16；
   2. 系统级加速多基于 Trace-driven Simulation；
-  3. GPT-2 报告 1.97× 压缩率中包含大量高压缩的 Attention 概率/Dropout/Mask 张量，排除后剩余激活约 **1.46×**。在现代 FlashAttention 训练中不能直接套用 1.71× 几何平均值作为预期。
+  3. GPT-2 报告 **49.2%** 压缩率中包含大量高压缩的 Attention 概率/Dropout/Mask 张量，排除后剩余激活约 **31.5%**。在现代 FlashAttention 训练中不能直接套用 **41.5%** 几何平均值作为预期。
 
 ### 5.5 ZipNN / NeuralZip / ZipCCL
 - 作为无损浮点压缩的熵编码（Huffman / ANS）基线，具有最高理论压缩率逼近度，但在 CPU 上需警惕变长位流串行解码与在线码本构建开销。

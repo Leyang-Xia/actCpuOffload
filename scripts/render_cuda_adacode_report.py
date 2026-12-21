@@ -128,7 +128,7 @@ def _svg_horizontal_bars(rows: list[tuple[str, float]], *, height: int | None = 
     right = 58
     top = 8
     chart_h = height or (top + row_h * len(rows) + 8)
-    ceiling = _nice_max(max(value for _, value in rows))
+    ceiling = _nice_max(max(max(value, 0.0) for _, value in rows))
     parts = [
         f'<svg viewBox="0 0 {width} {chart_h}" height="{chart_h}" role="img" preserveAspectRatio="xMidYMid meet">',
     ]
@@ -146,7 +146,7 @@ def _svg_horizontal_bars(rows: list[tuple[str, float]], *, height: int | None = 
         )
         parts.append(
             f'<text x="{left + bar_w + 6:.1f}" y="{y + 17}" '
-            f'fill="var(--muted-foreground, #57534e)" font-size="11">{value:.3f}×</text>'
+            f'fill="var(--muted-foreground, #57534e)" font-size="11">{value:.1f}%</text>'
         )
     parts.append("</svg>")
     return "".join(parts)
@@ -203,7 +203,13 @@ def render_html(payload: dict[str, Any]) -> str:
 
     gpu_saved = comparison.get("peak_gpu_offload_saved_mib")
     host_saved = comparison.get("peak_host_saved_mib")
+    def _rate_pct(val: float | None) -> float | None:
+        if val is None or val <= 0:
+            return None
+        return (1.0 - 1.0 / float(val)) * 100.0
+
     ratio = comparison.get("adacode_compression_ratio") or comparison.get("async_adacode_compression_ratio")
+    rate_pct = _rate_pct(ratio)
     loss_delta = comparison.get("loss_end_abs_delta_raw_vs_adacode")
     if loss_delta is None:
         loss_delta = comparison.get("loss_end_abs_delta_async_raw_vs_async_adacode")
@@ -219,9 +225,9 @@ def render_html(payload: dict[str, Any]) -> str:
             "原始卸载 − AdaCode。正值表示压缩降低了主机驻留。",
         ),
         _kpi(
-            "AdaCode 压缩比",
-            "—" if ratio is None else f"{ratio:.3f}×",
-            "原始激活字节 / 主机存储字节，header 算在存储里。",
+            "AdaCode 压缩率",
+            "—" if rate_pct is None else f"{rate_pct:.1f}%",
+            "(1 − 主机存储字节 / 原始激活字节) × 100%，header 算在存储里。",
         ),
         _kpi(
             "末端 loss 绝对差",
@@ -246,7 +252,7 @@ def render_html(payload: dict[str, Any]) -> str:
             f"<td>{_fmt_mib(stats['peak_host_bytes'])}</td>"
             f"<td>{_fmt_mib(stats['peak_pinned_bytes'])}</td>"
             f"<td>{_fmt_mib(stats['peak_compressed_bytes'])}</td>"
-            f"<td>{stats['compression_ratio']:.3f}×</td>"
+            f"<td>{(_rate_pct(stats['compression_ratio']) or 0.0):.1f}%</td>"
             f"<td>{train['step_time_mean_s'] * 1000:.1f}</td>"
             f"{p50_cell}{p95_cell}"
             f"<td>{train['loss_end']:.4f}</td>"
@@ -259,7 +265,8 @@ def render_html(payload: dict[str, Any]) -> str:
     for item in operators:
         if item.get("bit_exact"):
             exact += 1
-        op_bars.append((str(item["operator"]), float(item["compression_ratio"])))
+        op_rate = _rate_pct(float(item["compression_ratio"])) or 0.0
+        op_bars.append((str(item["operator"]), op_rate))
         fallback = "是" if item.get("raw_fallback") else "否"
         op_rows.append(
             "<tr>"
@@ -269,7 +276,7 @@ def render_html(payload: dict[str, Any]) -> str:
             f"<td>{item['header_bytes']}</td>"
             f"<td>{item['nbits']}</td>"
             f"<td>{fallback}</td>"
-            f"<td>{item['compression_ratio']:.3f}×</td>"
+            f"<td>{op_rate:.1f}%</td>"
             f"<td>{'通过' if item.get('bit_exact') else '失败'}</td>"
             "</tr>"
         )
@@ -366,7 +373,7 @@ def render_html(payload: dict[str, Any]) -> str:
           <p class="note">同一条 saved-tensor hook 搬运合成 BF16 激活。D2H 流量等于原始字节，header 只出现在主机存储里。bit-exact {exact}/{len(op_rows)}。</p>
           <div class="ops">{_svg_horizontal_bars(op_bars)}</div>
           <div class="table-wrap"><table>
-            <thead><tr><th>算子</th><th>原始 KiB</th><th>存储 KiB</th><th>header B</th><th>nbits</th><th>raw fallback</th><th>压缩比</th><th>往返</th></tr></thead>
+            <thead><tr><th>算子</th><th>原始 KiB</th><th>存储 KiB</th><th>header B</th><th>nbits</th><th>raw fallback</th><th>压缩率</th><th>往返</th></tr></thead>
             <tbody>{''.join(op_rows)}</tbody>
           </table></div>
         </section>
@@ -445,17 +452,17 @@ def render_html(payload: dict[str, Any]) -> str:
       <article class="card">
         <h2>计量边界</h2>
         <p class="note">训练步里的 AdaCode 码宽：{html.escape(nbits_text)}。BF16 编码 {ada_count} 个，非 BF16 或不足阈值仍走锁页 {raw_count} 个，raw fallback {fallback_count} 个。</p>
-        <p style="margin-top:8px">D2H / H2D 按未压缩激活累计，不把 20 字节 ADAC header 算进搬运。header 只计入主机存储和压缩比分母。GPU 峰值来自 caching allocator 的分配高水位，原始卸载和 AdaCode 都会丢掉 saved tensor 的 GPU 引用，所以两组显存应接近，压缩收益在主机侧。</p>
+        <p style="margin-top:8px">D2H / H2D 按未压缩激活累计，不把 20 字节 ADAC header 算进搬运。header 只计入主机存储和压缩率分子（压缩率 = (1 − 压后/压前) × 100%）。GPU 峰值来自 caching allocator 的分配高水位，原始卸载和 AdaCode 都会丢掉 saved tensor 的 GPU 引用，所以两组显存应接近，压缩收益在主机侧。</p>
       </article>
     </section>
     <section class="card">
       <h2>{table_title}</h2>
-      <p class="note">主机峰值是锁页与压缩块同时在场的最大值。D2H 按步平均后与原始卸载的主机峰值一致，header 不在其中。压缩比的分母含 header。</p>
+      <p class="note">主机峰值是锁页与压缩块同时在场的最大值。D2H 按步平均后与原始卸载的主机峰值一致，header 不在其中。压缩率 = (1 − 压后/压前) × 100%，压后含 header。</p>
       <div class="table-wrap"><table>
         <thead>
           <tr>
             <th>模式</th><th>GPU MiB</th><th>主机 MiB</th><th>锁页 MiB</th><th>压缩块 MiB</th>
-            <th>压缩比</th><th>步时 ms</th>{p_headers}<th>loss</th>
+            <th>压缩率</th><th>步时 ms</th>{p_headers}<th>loss</th>
           </tr>
         </thead>
         <tbody>{''.join(rows)}</tbody>

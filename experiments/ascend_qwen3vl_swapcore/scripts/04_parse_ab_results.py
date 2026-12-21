@@ -192,6 +192,12 @@ class RankRecord:
         return float(self.raw_bytes) / float(stored)
 
     @property
+    def effective_compression_rate_pct(self) -> float:
+        if self.raw_bytes <= 0:
+            return 0.0
+        return (1.0 - float(self.effective_stored_bytes) / float(self.raw_bytes)) * 100.0
+
+    @property
     def steady_mean_s(self) -> float | None:
         if self.steady_step_times_s:
             return sum(self.steady_step_times_s) / len(self.steady_step_times_s)
@@ -674,6 +680,7 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
     meta_total = sum(r.metadata_bytes for r in ranks)
     stored_total = alloc_total + meta_total
     eff_cr = (raw_total / stored_total) if (raw_total > 0 and stored_total > 0) else 1.0
+    eff_rate_pct = (1.0 - stored_total / raw_total) * 100.0 if raw_total > 0 else 0.0
 
     comp_cnt = sum(r.compressed_count for r in ranks)
     fb_unsup = sum(r.fallback_unsupported for r in ranks)
@@ -708,6 +715,7 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
             "metadata_bytes": meta_total,
             "effective_stored_bytes": stored_total,
             "effective_compression_ratio": eff_cr,
+            "effective_compression_rate_pct": eff_rate_pct,
             "fallback_rate": ((fb_unsup + fb_insuff + fb_err) / total_outcomes) if total_outcomes > 0 else 0.0,
         },
         "pinned_pool": {
@@ -750,6 +758,7 @@ def summarize_group(ranks: list[RankRecord]) -> dict[str, Any]:
                 "loss_end": r.losses[-1] if r.losses else None,
                 "grad_norm_end": r.grad_norms[-1] if r.grad_norms else None,
                 "effective_cr": r.effective_cr,
+                "effective_compression_rate_pct": r.effective_compression_rate_pct,
                 "pinned_peak_bytes": r.pinned_peak_bytes,
                 "pinned_step_end_bytes": r.pinned_step_end_bytes,
                 "pinned_active_step_end_bytes": r.pinned_active_step_end_bytes,
@@ -822,6 +831,7 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
     # 2. Compression gate
     c_comp = comp["compression"]
     eff_cr = float(c_comp["effective_compression_ratio"])
+    eff_rate_pct = float(c_comp["effective_compression_rate_pct"])
     fb_err = int(c_comp["outcomes"]["fallback_error"])
     comp_cnt = int(c_comp["outcomes"]["compressed"])
     fb_rate = float(c_comp["fallback_rate"])
@@ -833,17 +843,25 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
     elif comp_cnt == 0 and c_comp["raw_bytes"] > 0:
         compression_status = "FAIL"
         _add_reason("compression", "FAIL", "Zero tensors were compressed (compressed_count == 0).")
-    elif eff_cr <= 1.0 and c_comp["raw_bytes"] > 0:
+    elif eff_rate_pct <= 0.0 and c_comp["raw_bytes"] > 0:
         compression_status = "FAIL"
-        _add_reason("compression", "FAIL", f"Effective compression ratio {eff_cr:.3f}x <= 1.0 (net expansion).")
-    elif eff_cr < 1.15 and c_comp["raw_bytes"] > 0:
+        _add_reason(
+            "compression",
+            "FAIL",
+            f"Effective compression rate {eff_rate_pct:.2f}% <= 0.00% (no net saving or expansion).",
+        )
+    elif eff_rate_pct < (1.0 - 1.0 / 1.15) * 100.0 and c_comp["raw_bytes"] > 0:
         compression_status = "WARN"
-        _add_reason("compression", "WARN", f"Effective compression ratio {eff_cr:.3f}x is modest (< 1.15x).")
+        _add_reason(
+            "compression",
+            "WARN",
+            f"Effective compression rate {eff_rate_pct:.2f}% is modest (< 13.04%).",
+        )
     if fb_rate > 0.25 and compression_status == "PASS":
         compression_status = "WARN"
         _add_reason("compression", "WARN", f"Fallback rate {fb_rate:.1%} exceeds 25%.")
     if compression_status == "PASS":
-        _add_reason("compression", "PASS", f"Effective CR={eff_cr:.3f}x with 0 codec errors.")
+        _add_reason("compression", "PASS", f"Effective compression rate={eff_rate_pct:.2f}% with 0 codec errors.")
 
     # 3. Memory & Pinned Pool Retention gate
     base_host_ub = int(base["host_total"]["sum_of_peaks_upper_bound_bytes"])
@@ -952,6 +970,7 @@ def evaluate_ab_results(baseline_ranks: list[RankRecord], compressed_ranks: list
                 "metadata_bytes": c_comp["metadata_bytes"],
                 "effective_stored_bytes": c_comp["effective_stored_bytes"],
                 "effective_compression_ratio": eff_cr,
+                "effective_compression_rate_pct": eff_rate_pct,
                 "fallback_rate": fb_rate,
             },
             "memory": {
@@ -1040,14 +1059,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| Loss end abs / rel diff | `{corr['loss_end_abs_diff']}` / `{corr['loss_end_rel_diff']}` |",
             f"| Grad-norm end abs / rel diff | `{corr['grad_norm_end_abs_diff']}` / `{corr['grad_norm_end_rel_diff']}` |",
             "",
-            "## 2. Compression Outcomes & Effective Ratio",
+            "## 2. Compression Outcomes & Effective Compression Rate",
             "",
             "| Metric | Value |",
             "|---|---|",
             f"| Outcomes (`compressed` / `unsup` / `insuff` / `error`) | `{c_comp['outcomes']['compressed']}` / `{c_comp['outcomes']['fallback_unsupported']}` / `{c_comp['outcomes']['fallback_insufficient_saving']}` / `{c_comp['outcomes']['fallback_error']}` |",
             f"| Raw bytes | {_fmt_mib(c_comp['raw_bytes'])} (`{c_comp['raw_bytes']}` B) |",
             f"| Stored (`allocated + metadata`) | {_fmt_mib(c_comp['effective_stored_bytes'])} (`{c_comp['allocated_bytes']}` + `{c_comp['metadata_bytes']}` B) |",
-            f"| Effective CR | **{c_comp['effective_compression_ratio']:.3f}x** |",
+            f"| Effective compression rate ((1 - compressed/raw) × 100%) | **{c_comp['effective_compression_rate_pct']:.2f}%** |",
             f"| Fallback rate | `{c_comp['fallback_rate']:.2%}` |",
             "",
             "## 3. Host Total, Pinned Pool & Process RSS Memory",
@@ -1137,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"A/B Acceptance Status: {report['acceptance_status']} "
-        f"(gates={report['gates']}, eff_CR={report['comparison']['compression']['effective_compression_ratio']:.3f}x)"
+        f"(gates={report['gates']}, eff_rate={report['comparison']['compression']['effective_compression_rate_pct']:.2f}%)"
     )
     print(f"Wrote Markdown: {out_md}")
     print(f"Wrote JSON:     {out_json}")

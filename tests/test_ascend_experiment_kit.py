@@ -564,9 +564,11 @@ for forbidden in ("torch", "act_cpu_offload.ascend", "act_cpu_offload.offload.de
                 by_name["baseline_ondemand"]["pinned_peak_bytes"],
             )
             self.assertGreater(by_name["adacode_ondemand"]["effective_compression_ratio"], 1.2)
+            self.assertGreater(by_name["adacode_ondemand"]["effective_compression_rate_pct"], 16.0)
             self.assertEqual(by_name["adacode_slab2g"]["pinned_step_end_bytes"], 2048 * 1024 * 1024)
             self.assertEqual(by_name["adacode_ondemand"]["pinned_step_end_bytes"], 0)
             self.assertGreater(by_name["adacode_native_arena"]["effective_compression_ratio"], 1.2)
+            self.assertGreater(by_name["adacode_native_arena"]["effective_compression_rate_pct"], 16.0)
 
             # Verify 04_parse_ab_results.py parses the real bench_cpu.json bundle cleanly
             rep_json = tmp_dir / "slab2g_ab.json"
@@ -599,6 +601,7 @@ for forbidden in ("torch", "act_cpu_offload.ascend", "act_cpu_offload.offload.de
             self.assertEqual(parsed["gates"]["compression"], "PASS")
             self.assertEqual(parsed["gates"]["memory"], "WARN")
             self.assertGreater(parsed["comparison"]["compression"]["effective_compression_ratio"], 1.2)
+            self.assertGreater(parsed["comparison"]["compression"]["effective_compression_rate_pct"], 16.0)
 
 
 class TestParseAbResults(unittest.TestCase):
@@ -730,9 +733,16 @@ class TestParseAbResults(unittest.TestCase):
             rep_pass, md_pass = self._run_parser(str(base_json), str(pass_json), tmp_dir / "out_pass")
             self.assertEqual(rep_pass["acceptance_status"], "PASS")
             self.assertAlmostEqual(rep_pass["comparison"]["compression"]["effective_compression_ratio"], 1.5)
+            self.assertAlmostEqual(
+                rep_pass["comparison"]["compression"]["effective_compression_rate_pct"],
+                (1.0 - 200_000_000 / 300_000_000) * 100.0,
+            )
             self.assertAlmostEqual(rep_pass["comparison"]["timing"]["first_step_overhead_pct"], 25.0)
             self.assertAlmostEqual(rep_pass["comparison"]["timing"]["steady_step_overhead_pct"], 8.0)
             self.assertIn("PASS", md_pass)
+            self.assertIn("Effective compression rate", md_pass)
+            self.assertIn("33.33%", md_pass)
+            self.assertNotIn("Effective CR", md_pass)
 
             # 2. WARN (slab2g idle retention + 25% steady overhead)
             warn_json = tmp_dir / "comp_warn.json"
@@ -927,6 +937,10 @@ class TestParseAbResults(unittest.TestCase):
             rep, _ = self._run_parser(str(bundle_path), str(bundle_path), tmp_dir / "out_bundle")
             self.assertEqual(rep["acceptance_status"], "PASS")
             self.assertAlmostEqual(rep["comparison"]["compression"]["effective_compression_ratio"], 1.5)
+            self.assertAlmostEqual(
+                rep["comparison"]["compression"]["effective_compression_rate_pct"],
+                (1.0 - 200_000_000 / 300_000_000) * 100.0,
+            )
             self.assertAlmostEqual(rep["comparison"]["timing"]["steady_step_overhead_pct"], 5.0)
 
 

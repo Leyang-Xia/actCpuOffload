@@ -728,6 +728,11 @@ class SwapCoreAdaCodeCodec:
             eff_cr = (
                 self._compressed_raw_bytes / total_stored if total_stored > 0 else 1.0
             )
+            eff_rate_pct = (
+                (1.0 - total_stored / self._compressed_raw_bytes) * 100.0
+                if self._compressed_raw_bytes > 0
+                else 0.0
+            )
             native_stats = self._store.stats() if self._store is not None else None
             return {
                 "enabled": self.config.enabled,
@@ -757,6 +762,7 @@ class SwapCoreAdaCodeCodec:
                     "peak_workspace_bytes": self._peak_workspace_bytes,
                     "net_saved_bytes": self._compressed_raw_bytes - total_stored,
                     "effective_compression_ratio": eff_cr,
+                    "effective_compression_rate_pct": eff_rate_pct,
                 },
                 "timing": {
                     "encode_time_s": self._encode_time_s,

@@ -141,7 +141,7 @@ PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/03_run_npu_st
    - 不可压缩张量精确触发 `fallback_insufficient_saving` / `fallback_unsupported`；
    - `REPLICATED` 状态无拷贝再驱逐（`evict_from_replicated` -> `DDR_ONLY`）；
    - 在途 D2H 命中 `consume()` 快捷路径跳过压缩与 H2D + 幂等 `clear()`。
-2. **Suite B（36 层合成穿刺）在 `cpu_bytes` 与 `native_arena` 下均保持 `max_abs_diff == 0.0`**，且完整记录 `baseline_ondemand`、`adacode_ondemand`、`baseline_slab2g`、`adacode_slab2g`、`adacode_native_arena` 的压缩比、锁页峰值、进程 RSS 与首步/稳态步时。
+2. **Suite B（36 层合成穿刺）在 `cpu_bytes` 与 `native_arena` 下均保持 `max_abs_diff == 0.0`**，且完整记录 `baseline_ondemand`、`adacode_ondemand`、`baseline_slab2g`、`adacode_slab2g`、`adacode_native_arena` 的压缩率（`(1 - 压后/压前) × 100%`）、锁页峰值、进程 RSS 与首步/稳态步时。
 3. **Suite C（`--run-offload-modes`）** 在 `device_type="npu"` 下通过 `CudaAdaCodeOffload` / `AsyncCudaAdaCodeOffload` 5 模式无报错完成。
 
 ---
@@ -221,7 +221,7 @@ export NON_MEGATRON=true
 
 | 试验编号 | 卡数 | 对比组（Baseline vs Treatment） | 试验目的 |
 |---|---|---|---|
-| **Exp 1：单卡按需对照** | `1 NPU` | `baseline_ondemand` vs `adacode_ondemand` | 排除多卡通信噪声，验证端到端 Loss / Grad-Norm 一致性、净压缩比、`fallback_*` 分布与真实激活主机峰值缩减 |
+| **Exp 1：单卡按需对照** | `1 NPU` | `baseline_ondemand` vs `adacode_ondemand` | 排除多卡通信噪声，验证端到端 Loss / Grad-Norm 一致性、净压缩率、`fallback_*` 分布与真实激活主机峰值缩减 |
 | **Exp 2：8 卡按需扩展** | `8 NPUs` | `baseline_ondemand` vs `adacode_ondemand` | 在 `codec_threads: 1` 核数隔离下检验 8 卡聚合内存（同时点 vs 上界和）、8 进程 RSS 增量与多卡扩展效率 |
 | **Exp 3：8 卡 2048 MiB 默认池对照** | `8 NPUs` | 2048 MiB 基线（仅改 `cpu_arena_slab_size_mb: 2048`）vs `adacode_slab2g`（并横向对比 Exp 2） | 量化默认 2 GiB slab 整块归零复用陷阱与 `idle_std_slab_count` / `active_slot_bytes` 差额 |
 | **Exp 4（可选）：`native_arena` / 长序列探针** | `1 或 8 NPUs` | `adacode_ondemand` vs `adacode_native_arena`（或放大序列长度） | 验证 `NativeHostStore` (`SharedArenaPool`) 对 `cpu_bytes` 的 RSS 抑制与高压缩载荷收益放大效应 |
@@ -249,7 +249,7 @@ PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_r
 | 指标大类 | 具体核查字段与口径 | 工程解读要点 |
 |---|---|---|
 | **1. 正确性与数值对齐** | 独立门禁 `max_abs_diff`；端到端每步 `loss`、`grad_norm` 差值 | 独立门禁须严格 `0.0`；真实训练 Loss / Grad-Norm 须对齐基线（并记录 NPU 算子非确定性范围） |
-| **2. 压缩分布与有效压缩比** | 四类结果计数：`compressed`、`fallback_unsupported`、`fallback_insufficient_saving`、`fallback_error`；**有效 CR** | **有效 CR 必须按 `raw_bytes / (allocated_bytes + metadata_bytes + uncompressed_fallback_bytes)` 计算**，严禁剔除回退张量或元数据虚报 |
+| **2. 压缩分布与有效压缩率** | 四类结果计数：`compressed`、`fallback_unsupported`、`fallback_insufficient_saving`、`fallback_error`；**有效压缩率** | **有效压缩率必须按 `(1 - (allocated_bytes + metadata_bytes + uncompressed_fallback_bytes) / raw_bytes) × 100%` 计算**（无压缩记 `0.00%`，膨胀记负值），严禁剔除回退张量或元数据虚报 |
 | **3. 主机内存与进程 RSS** | `pinned_arena` 峰值与步末滞留（`active_slot_bytes` / `idle_std_slab_count`）；Host 总驻留；`get_process_rss_bytes()`（`rss_bytes` / `hwm_bytes`） | 多卡必须区分 **单 rank 峰值**、**8 卡同时点聚合（`same_timestamp_sum`）** 与 **各 rank 峰值之和上界（`sum_of_peaks`）**，并用独立进程 RSS 验证无隐性泄漏 |
 | **4. 步时分期拆解** | **首步（Step 0）** vs **稳态步（Step >= 1）**步时；同步编解码增量时间占比 | 必须剥离 Step 0 图编译/算子缓存/先验冷启动开销，以稳态步均值/中位数衡量真实吞吐影响 |
 
@@ -260,7 +260,7 @@ PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_r
 | 判定维度 | **GO（可推进 Phase B）** | **CONDITIONAL / WARN（先调参再决定）** | **NO-GO / FAIL（立即停步排查）** |
 |---|---|---|---|
 | **数值正确性** | `fallback_error == 0`，独立门禁 `max_abs_diff == 0.0`，训练 Loss/Grad-Norm 与基线高度对齐 | Loss 有轻微漂移但基线自身存在同量级非确定性（需固定确定性开关复验） | 出现任何 `NaN` / Loss 飞逸 / `max_abs_diff > 0` / `fallback_error > 0` |
-| **压缩收益与净节省** | 有效 CR 达到可观正收益（建议整网有效 CR $\ge 1.25\times$，`compressed` 占比高，且按需模式下主机峰值明显下降） | 有效 CR 在 $1.08\times\text{–}1.25\times$（需复核 `min_tensor_bytes`、`selector` 与 `fallback_insufficient_saving` 占比） | 有效 CR $\le 1.05\times$ 或几乎全量回退（说明当前模型/配置下激活熵分布或张量粒度不适配） |
+| **压缩收益与净节省** | 有效压缩率达到可观正收益（建议整网有效压缩率 $\ge 20.0\%$，`compressed` 占比高，且按需模式下主机峰值明显下降） | 有效压缩率在 $7.4\%\text{–}20.0\%$（需复核 `min_tensor_bytes`、`selector` 与 `fallback_insufficient_saving` 占比） | 有效压缩率 $\le 4.8\%$ 或几乎全量回退（说明当前模型/配置下激活熵分布或张量粒度不适配） |
 | **内存与句柄卫生** | 步末 `active_slot_bytes == 0`，进程 RSS 跨步平稳不漂移；8 卡 `same_timestamp_sum` 明确低于对照组 | 仅在 `2048 MiB` slab 模式下出现空洞滞留（可优先靠 `native_arena` / 更小 chunk 解决） | 跨步 RSS 持续爬坡泄漏，或压缩后 Host 内存峰值反超基线 |
 | **步时与异步掩盖潜力** | 稳态步同步编解码新增耗时处于可被多线程 + 2-Stage 异步预解码掩盖的区间（`native_arena` 下无 GIL 阻塞） | 单核 `cpu_bytes` 耗时偏高，但对比 `native_arena` 探针有明确降本空间 | `ARM64-NEON` 未生效或同步编解码单核开销过大且无法靠线程扩展改善 |
 

@@ -174,6 +174,14 @@ def compute_ab_comparison(cases: list[dict[str, Any]]) -> dict[str, Any]:
             "pinned_peak_saved_bytes": int(pinned_saved_bytes),
             "pinned_peak_saved_mib": bytes_to_mib(pinned_saved_bytes),
             "effective_compression_ratio": float(comp["effective_compression_ratio"]),
+            "effective_compression_rate_pct": float(
+                comp.get(
+                    "effective_compression_rate_pct",
+                    (1.0 - 1.0 / float(comp["effective_compression_ratio"])) * 100.0
+                    if float(comp["effective_compression_ratio"]) > 0
+                    else 0.0,
+                )
+            ),
             "first_step_overhead_pct": first_overhead_pct,
             "steady_step_overhead_pct": steady_overhead_pct,
             "bit_exact": bool(comp["bit_exact"]),
@@ -417,6 +425,7 @@ def _build_codec_metrics_summary(codec_stats: dict[str, Any]) -> dict[str, Any]:
     )
     stored_total = alloc_bytes + meta_bytes
     eff_cr = (raw_bytes / stored_total) if (raw_bytes > 0 and stored_total > 0) else 1.0
+    eff_rate_pct = (1.0 - stored_total / raw_bytes) * 100.0 if raw_bytes > 0 else 0.0
     return {
         "outcomes": {
             "compressed": compressed,
@@ -430,6 +439,7 @@ def _build_codec_metrics_summary(codec_stats: dict[str, Any]) -> dict[str, Any]:
         "metadata_bytes": meta_bytes,
         "effective_stored_bytes": stored_total,
         "effective_compression_ratio": eff_cr,
+        "effective_compression_rate_pct": eff_rate_pct,
     }
 
 
@@ -514,6 +524,7 @@ def run_suite_a(
                 "stride": list(orig.stride()),
                 "window_byte_offset": layout.window_byte_offset,
                 "effective_cr": c_summary["effective_compression_ratio"],
+                "effective_compression_rate_pct": c_summary["effective_compression_rate_pct"],
                 "outcomes": c_summary["outcomes"],
             }
         )
@@ -902,6 +913,7 @@ def _run_suite_b_case(
             "metadata_bytes": 0,
             "effective_stored_bytes": total_raw_per_step * total_steps,
             "effective_compression_ratio": 1.0,
+            "effective_compression_rate_pct": 0.0,
         }
 
     pinned_peak_bytes = int(
@@ -941,6 +953,7 @@ def _run_suite_b_case(
         "bit_exact": bool(bit_exact),
         "max_abs_diff": float(max_abs_diff),
         "effective_compression_ratio": float(c_summary["effective_compression_ratio"]),
+        "effective_compression_rate_pct": float(c_summary["effective_compression_rate_pct"]),
         "compression": c_summary,
         "pinned_peak_bytes": pinned_peak_bytes,
         "pinned_peak_mib": bytes_to_mib(pinned_peak_bytes),
@@ -1285,7 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
     for case in suite_b["cases"]:
         print(
             f"[Suite B] {case['name']:22s}: bit_exact={case['bit_exact']}, "
-            f"eff_CR={case['effective_compression_ratio']:.3f}x, "
+            f"eff_rate={case['effective_compression_rate_pct']:.2f}%, "
             f"pinned_peak={case['pinned_peak_mib']:.1f} MiB, "
             f"host_peak={case['host_total_peak_mib']:.1f} MiB, "
             f"first={case['timing']['first_step_time_s']*1000:.1f} ms, "

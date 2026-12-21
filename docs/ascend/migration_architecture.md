@@ -166,8 +166,9 @@ stateDiagram-v2
 | `REPLICATED` / `HBM_ONLY` / `DDR_ONLY` | `consume()` / `pop()` | 消费张量后幂等清理剩余 Host 资源 | `EMPTY` | 交付消费 | 已释放 | 已释放（`release_block`） | 已释放 |
 | 任意状态 | `clear()` | 幂等同步并释放所有尚存 `pinned_slot` / `h2d_staging_slot` / `compressed_block` | `EMPTY` | 无 | 无 | 无 | 无 |
 
-> **两大资源所有权铁律（Ownership Invariants）**：
-> 1. **原始锁页槽位 `pinned_slot` 与压缩块 `compressed_block` 绝不共存**：压缩成功返回 `CompressedBlock` 的同一临界区（或紧随其后）必须立即归还 `pinned_slot`；若允许两者同时存活，峰值 Host 内存不降反升（`1 + 1/r` 倍）。
+> **1. 压缩率口径（死限制）**：本文件与全仓库统一使用 **$\text{压缩率} = (1 - \text{压后大小} / \text{压前大小}) \times 100\%$**（无压缩记 `0.00%`，膨胀记负值；见 [AGENTS.md](../../AGENTS.md)）。
+> **2. 资源所有权铁律（Ownership Invariants）**：
+> 1. **原始锁页槽位 `pinned_slot` 与压缩块 `compressed_block` 绝不共存**：压缩成功返回 `CompressedBlock` 的同一临界区（或紧随其后）必须立即归还 `pinned_slot`；若允许两者同时存活，峰值 Host 内存不降反升（$(2 - p)D$）。
 > 2. **仅 `H2D_IN_PROGRESS` 阶段允许 `h2d_staging_slot` 与 `compressed_block` 瞬态共存**：必须在 H2D DMA 完成并经主机侧同步后立刻释放 `h2d_staging_slot`，保留 `compressed_block` 以支持后续可能的 `REPLICATED -> DDR_ONLY` 无拷贝再驱逐；直到 `consume()` 或 `clear()` 才调用 `release_block()` 释放 `compressed_block`。
 
 ---
@@ -236,7 +237,7 @@ stateDiagram-v2
 
 $$\neg \text{raw\_fallback} \;\land\; (\text{allocated\_bytes} + \text{metadata\_bytes}) \le \text{raw\_window\_bytes} \times (1 - \text{min\_net\_saving\_ratio}) \;\land\; (\text{raw\_window\_bytes} - \text{allocated\_bytes} - \text{metadata\_bytes}) \ge \text{min\_net\_saving\_bytes}$$
 
-其中默认 `min_net_saving_ratio = 0.05`（至少净省 5%）、`min_net_saving_bytes = 0`；未达标时立刻调用底层释放（`free_slot` / 丢弃 `payload`）并返回 `(CompressionOutcome.FALLBACK_INSUFFICIENT_SAVING, None)`。在整网有效压缩比汇报（[04_parse_ab_results.py](../../experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py)）中，有效压缩比定义为 $\text{CR}_{\text{eff}} = \text{raw\_bytes} / (\text{allocated\_bytes} + \text{metadata\_bytes} + \text{raw\_fallback\_bytes})$，即**分子为原始卸载窗口字节之和，分母必须计入 `allocated_bytes + metadata_bytes` 与回退未压缩字节之和**。
+其中默认 `min_net_saving_ratio = 0.05`（至少净省 5%）、`min_net_saving_bytes = 0`；未达标时立刻调用底层释放（`free_slot` / 丢弃 `payload`）并返回 `(CompressionOutcome.FALLBACK_INSUFFICIENT_SAVING, None)`。在整网有效压缩率汇报（[04_parse_ab_results.py](../../experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py)）中，有效压缩率唯一定义为 $\left(1 - \frac{\text{allocated\_bytes} + \text{metadata\_bytes} + \text{raw\_fallback\_bytes}}{\text{raw\_bytes}}\right) \times 100\%$（无压缩为 `0.00%`，膨胀为负百分比；**压后分子必须计入 `allocated_bytes + metadata_bytes` 与回退未压缩字节之和**）。
 
 ---
 
@@ -253,7 +254,7 @@ $$\neg \text{raw\_fallback} \;\land\; (\text{allocated\_bytes} + \text{metadata\
 
 | 演进阶段 | 核心配置与路径 | 验证重点 | 进入下一阶段的门禁 |
 |---|---|---|---|
-| **Phase A（当前落地）：同步穿刺 `cpu_bytes`** | `storage_mode: cpu_bytes`<br>`codec_threads: 1`<br>`capacity_mb: 0`<br>`enable_prefetch: false`<br>`cpu_arena_slab_size_mb: null`（Exp 1/2）与 `2048`（Exp 3） | 1) 100% Bit-Exact（`max_abs_diff == 0.0`）与 Loss/Grad-Norm 对齐；<br>2) 实测真实 Qwen3-VL 8B 激活在 `ARM64-NEON` 下的净压缩比与 4 类结果分布；<br>3) 定量测量 `null` vs `2048` 主机峰值与同步步时增量 | 由 [04_parse_ab_results.py](../../experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py) 评估达到 Go/No-Go 标准（见 [实验手册 Stage 4](qwen3vl_8b_experiment_handbook.md)） |
+| **Phase A（当前落地）：同步穿刺 `cpu_bytes`** | `storage_mode: cpu_bytes`<br>`codec_threads: 1`<br>`capacity_mb: 0`<br>`enable_prefetch: false`<br>`cpu_arena_slab_size_mb: null`（Exp 1/2）与 `2048`（Exp 3） | 1) 100% Bit-Exact（`max_abs_diff == 0.0`）与 Loss/Grad-Norm 对齐；<br>2) 实测真实 Qwen3-VL 8B 激活在 `ARM64-NEON` 下的净压缩率与 4 类结果分布；<br>3) 定量测量 `null` vs `2048` 主机峰值与同步步时增量 | 由 [04_parse_ab_results.py](../../experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py) 评估达到 Go/No-Go 标准（见 [实验手册 Stage 4](qwen3vl_8b_experiment_handbook.md)） |
 | **Phase B（后续演进）：`native_arena` + 异步流水线预解码** | `storage_mode: native_arena`（`arena_chunk_bytes: 16777216`, `nt_store_policy: auto`）+<br>跨层/跨微批次两段式异步预解码（`enable_prefetch: true`） | 1) 消除 `cpu_bytes` 模式下 Python `bytearray` 分配/清零/切片与 GIL 串行；<br>2) 用 C++ `SharedArenaPool` 抑制碎片与大块归零滞留；<br>3) 后台提前解码至 `h2d_staging_slot`，将 CPU 编解码掩盖进前/反向计算与通信窗口 | 实测有效 DRAM 缩减达标且端到端稳态步时接近或优于未压缩异步基线 |
 
 ---

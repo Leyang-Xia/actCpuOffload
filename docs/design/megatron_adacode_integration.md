@@ -18,7 +18,7 @@
    - **缺失算子语义边界与线性逆序假设失效**：当前 [PrefetchScheduler](../../src/act_cpu_offload/offload/async_pipeline.py#L100-L169) 在 `request_with_priority` 中硬编码线性逆序 `range(index, index - d - 1, -1)`（[async_pipeline.py:143-149](../../src/act_cpu_offload/offload/async_pipeline.py#L143-L149)），一旦进入 Megatron 1F1B（`mb=0` 反向插在 `mb=1..P-1` 前向之后、`mb=P` 前向之前）、交错式 VPP 或 Selective Recomputation，线性索引假设彻底崩塌。
    - **误捕获与静态图不兼容**：通用 `saved_tensors_hooks` 难以优雅过滤重计算中间输出和工作区临时张量，且动态调用 `torch.empty(..., pin_memory=True)`（[async_cuda_adacode.py:577](../../src/act_cpu_offload/offload/async_cuda_adacode.py#L577)）直接破坏 CUDA Graph 地址稳定性。
 2. **Megatron 1F1B / VPP / MoE 是激活压缩最契合的主战场**
-   - 在 $P$ 级流水线并行 1F1B 中，Stage $0$ 需跨越 $P$ 个微批次生命周期（Interleaved VPP 再放大，早期 Stage 与晚期 Stage 存在显著非对称滞留）；稀疏 MoE（如 `TEGroupedMLP`）的 `expert_fc1` / `moe_act` 激活随 Top-$k$ 路由膨胀且重算代价高，正是 AdaCode 在 [activation_adacode_report.md](../reports/activation_adacode_report.md#L16) 实测取得 **`1.3485×`–`1.4559×`** 压缩比（`Granite-MoE-1B` / `Qwen3-1.7B` / `OPT-1.3B`）的高价值载荷。
+   - 在 $P$ 级流水线并行 1F1B 中，Stage $0$ 需跨越 $P$ 个微批次生命周期（Interleaved VPP 再放大，早期 Stage 与晚期 Stage 存在显著非对称滞留）；稀疏 MoE（如 `TEGroupedMLP`）的 `expert_fc1` / `moe_act` 激活随 Top-$k$ 路由膨胀且重算代价高，正是 AdaCode 在 [activation_adacode_report.md](../reports/activation_adacode_report.md#L16) 实测取得 **`25.8%–31.3%`** 压缩率（`Granite-MoE-1B` / `Qwen3-1.7B` / `OPT-1.3B`）的高价值载荷。
    - 同时，必须避免“重型框架耦合拖慢算法与 C++ 内核迭代”：在当前硬件（WSL2 22.87 GiB RAM + RTX 5070 Ti `sm_120` + CUDA 12.8）下直接把完整 Megatron+TE 作为唯一开发底座，会因源码编译时间、1-GPU 无多微批次堆叠和驱动锁页上限严重降低开发效率。
 
 ---
@@ -44,7 +44,7 @@
 
 基于上述评估，确立本项目的三段式工程演进结论：
 
-1. **内核提速先行（Zero-Framework-Dependency）**：无论最终挂载在 Megatron-Core、TE 还是 TorchTitan 之下，CPU 编解码吞吐、DRAM 流量放大 $(4+2/r)D$ 与锁页缓冲复用都是决定端到端步时的共同下界。因此 **Phase 0 必须在本仓库零分布式依赖下彻底解决 5 层内核与包装瓶颈**，并在 9800X3D + RTX 5070 Ti S2 基准上实证单核有效速率与端到端步时达标，再进入框架集成。
+1. **内核提速先行（Zero-Framework-Dependency）**：无论最终挂载在 Megatron-Core、TE 还是 TorchTitan 之下，CPU 编解码吞吐、DRAM 流量放大 $(6-2p)D$ 与锁页缓冲复用都是决定端到端步时的共同下界。因此 **Phase 0 必须在本仓库零分布式依赖下彻底解决 5 层内核与包装瓶颈**，并在 9800X3D + RTX 5070 Ti S2 基准上实证单核有效速率与端到端步时达标，再进入框架集成。
 2. **构建通用压缩存储抽象（`CompressedHostStore` / `ChunkCodecSession`）**：不把 AdaCode 逻辑硬编码写死在 Megatron 的内部类里，而是将本仓库重构为面向**张量组/块（Group/Chunk）生命周期**的通用压缩存储后端，核心包含 C++ 无 GIL 优先级线程池、有界 `PinnedStagingPool`、带真实物理内存的 `SharedArenaPool`、按 `(stage, group, op)` 键控的 `NativeAdjusterTable` 与 Deadline-Aware 准入控制器。该抽象对 Megatron `ChunkOffloadHandler`、TE `TensorGroup` 与 TorchTitan `ActivationStore` 均可提供薄适配器（Adapter）。
 3. **系统评测首选接入 Megatron-Core FGAO**：在大规模系统级评测阶段，以 Megatron-Core FGAO 作为首要宿主，复用其成熟的 `PipelineOffloadManager`、1F1B/VPP 调度生命周期、`OffloadTensorGroup` 粒度控制、参数排除与重计算/CUDA Graph 协同校验；同时在单卡日常验证中保留 **独立 1F1B 调度模拟垫片**，保证核心调度与内存池语义不被重型分布式编译与部署门槛拖慢。
 
@@ -89,7 +89,7 @@
 
 3. **Rank #3：Cache-busting 工作集 + x86 Write-Allocate (RFO) 真实 DRAM 流量放大 + 无池化 `cudaHostAlloc`**（[async_cuda_adacode.py:489](../../src/act_cpu_offload/offload/async_cuda_adacode.py#L489)、[async_cuda_adacode.py:577](../../src/act_cpu_offload/offload/async_cuda_adacode.py#L577)、[background_and_algorithm.md](background_and_algorithm.md)）
    - S2 中单个张量达 `48–192 MiB`，8 个工作线程各自并发独立编码不同大张量时同时持有 **`~1.5–4 GiB`** 活跃工作集，彻底击穿 9800X3D 的 L2（每核 1 MiB、合计 8 MiB）与 96 MiB 共享 L3 缓存。
-   - **真实 DRAM 流量放大（修正理想模型）**：理想单次无冗余写模型记为 $(4+2/r)D \approx 5.43D$（[background_and_algorithm.md](background_and_algorithm.md)），但在 x86 上对击穿 L3 的冷张量使用普通写（而非 Non-Temporal Streaming Store）会触发 **Write-Allocate（RFO，Read-For-Ownership）**——写 1B 目标内存先读回 1B 缓存行，导致单遍编码写 `D/r` 消耗 `(1 + 2/r)D`、单遍解码写 `D` 消耗 `(2 + 1/r)D`，加上 D2H 写入 `D`（注：若驱动经 PCIe DMA 写分配进 LLC 则与无 RFO 接近，否则主机端另计）与 H2D 读取 `D`，实际主机侧读写总流量升至 **`(5 + 3/r)D ≈ 7.15D`**（较理想 `5.43D` 高出 **+31.7%**）；再叠加当前 `bytearray` 清零、`std::vector` 分配/拷贝与 `bytes` 切片后，现状端到端真实 DRAM 流量高达 **`~9–12D`**。并发期间每张量调用 `torch.empty(..., pin_memory=True)` 进一步放大 `cudaHostAlloc` 与 WSL2 `mmap_lock` 锁争用。因此 Phase 0 必须结合 **Non-Temporal Streaming Store（`_mm256_stream_si256`）** 与 **2–4 MiB L3 友好分块协同** 控制 RFO。
+   - **真实 DRAM 流量放大（修正理想模型）**：设压缩率 $p = 1 - C/D$，理想单次无冗余写模型记为 $(6-2p)D \approx 5.43D$（[background_and_algorithm.md](background_and_algorithm.md)），但在 x86 上对击穿 L3 的冷张量使用普通写（而非 Non-Temporal Streaming Store）会触发 **Write-Allocate（RFO，Read-For-Ownership）**——写 1B 目标内存先读回 1B 缓存行，导致单遍编码写 $(1-p)D$ 消耗 $(3 - 2p)D$、单遍解码写 $D$ 消耗 $(3 - p)D$，加上 D2H 写入 $D$（注：若驱动经 PCIe DMA 写分配进 LLC 则与无 RFO 接近，否则主机端另计）与 H2D 读取 $D$，实际主机侧读写总流量升至 **`(8 - 3p)D ≈ 7.15D`**（较理想 `5.43D` 高出 **+31.7%**）；再叠加当前 `bytearray` 清零、`std::vector` 分配/拷贝与 `bytes` 切片后，现状端到端真实 DRAM 流量高达 **`~9–12D`**。并发期间每张量调用 `torch.empty(..., pin_memory=True)` 进一步放大 `cudaHostAlloc` 与 WSL2 `mmap_lock` 锁争用。因此 Phase 0 必须结合 **Non-Temporal Streaming Store（`_mm256_stream_si256`）** 与 **2–4 MiB L3 友好分块协同** 控制 RFO。
 
 4. **Rank #4：`WorkerPool::call_mtx_` 全局串行锁、优先级反转与失效的早停剪枝**（[adacode.cpp:140-146](../../native/src/adacode.cpp#L140-L146)、[adacode.cpp:203](../../native/src/adacode.cpp#L203)、[adacode.cpp:218-221](../../native/src/adacode.cpp#L218-L221)、[adacode.cpp:1805-1806](../../native/src/adacode.cpp#L1805-L1806)、[async_cuda_adacode.py:206-208](../../src/act_cpu_offload/offload/async_cuda_adacode.py#L206-L208)）
    - 当未显式限制 `--codec-threads 1` 时（`codec_threads=0` 默认解析为 `cpu_total // max_workers >= 2`），所有并发 `encode_parallel`/`decode_parallel`（见 [adacode.cpp:1744](../../native/src/adacode.cpp#L1744)、[adacode.cpp:1979](../../native/src/adacode.cpp#L1979)）都会争抢单实例静态 `WorkerPool` 内的 `std::recursive_mutex call_mtx_`。这不仅造成 S2 `2×0`/`2×4`/`2×8` 下 `encode_queue_wait_s` 高达 **`3212.1–3441.5 s`**（[phase0_phase1_evaluation.md](../reports/phase0_phase1_evaluation.md)），更破坏调度器优先级：高优 `PRIORITY_DEMAND_DECODE = 0` 任务在池外被持有 `call_mtx_` 的 `PRIORITY_ENCODE = 2` 阻塞，形成**优先级反转**。
@@ -135,11 +135,11 @@ P0-4 的步尾 `_reap_completed_h2d(wait=True)` 与 `_records` 清理已通过 `
 
 ### 2.4 1×RTX 5070 Ti 与 8×H100 的 `GB/s` 与 DRAM 带宽预算（含 RFO 修正与 Phase 0 门槛）
 
-依据本仓库带宽与核数可行性模型（[system_model.py:111-167](../../src/act_cpu_offload/analysis/system_model.py#L111-L167)、[background_and_algorithm.md](background_and_algorithm.md)），设 $N$ 张 GPU 卡、每卡平均卸载流率为 $\lambda$（GB/s）、压缩比 $r = D/C$（S2 实测 $r \approx 1.394\times$，WP0 目标 $r \approx 1.45\times$）：
+依据本仓库带宽与核数可行性模型（[system_model.py:111-167](../../src/act_cpu_offload/analysis/system_model.py#L111-L167)、[background_and_algorithm.md](background_and_algorithm.md)），设 $N$ 张 GPU 卡、每卡平均卸载流率为 $\lambda$（GB/s）、压缩率 $p = 1 - C/D$（S2 实测 $p \approx 28.3\%$，WP0 目标 $p \approx 31.0\%$）：
 
 - **稳态总 DRAM 带宽需求**：
-  - **理想无 Write-Allocate（开启 NT Streaming Store / L3 分块驻留）**：$BW_{\text{dram, NT}} = (4 + 2/r)\cdot N\lambda \approx 5.43\,N\lambda$（$r=1.394$）或 $5.38\,N\lambda$（$r=1.45$）；
-  - **x86 冷写入 RFO 修正（普通 AVX2 store 击穿 L3）**：$BW_{\text{dram, RFO}} = (5 + 3/r)\cdot N\lambda \approx 7.15\,N\lambda$（$r=1.394$）或 $7.07\,N\lambda$（$r=1.45$），比理想模型高出 **~31.5%**；
+  - **理想无 Write-Allocate（开启 NT Streaming Store / L3 分块驻留）**：$BW_{\text{dram, NT}} = (6 - 2p)\cdot N\lambda \approx 5.43\,N\lambda$（$p=28.3\%$）或 $5.38\,N\lambda$（$p=31.0\%$）；
+  - **x86 冷写入 RFO 修正（普通 AVX2 store 击穿 L3）**：$BW_{\text{dram, RFO}} = (8 - 3p)\cdot N\lambda \approx 7.15\,N\lambda$（$p=28.3\%$）或 $7.07\,N\lambda$（$p=31.0\%$），比理想模型高出 **~31.5%**；
 - **稳态核心数约束（编/解并行共享 $C_{\text{avail}}$ 核）**：$C_{\text{req}} = \frac{N\lambda}{b_{\text{enc}}} + \frac{N\lambda}{b_{\text{dec}}} \le C_{\text{avail}}$。
 
 | 目标平台 | 硬件供给能力 | 卸载工作点（$\lambda$） | 稳态并发编/解需求 | 单核最低速率要求 | 稳态 DRAM 带宽需求（NT/L3 理想 vs RFO 常规写） | 工程可行性判断与约束 |
@@ -147,7 +147,7 @@ P0-4 的步尾 `_reap_completed_h2d(wait=True)` 与 `_records` 清理已通过 `
 | **1× RTX 5070 Ti**（WSL2 9800X3D） | 8 逻辑核（`x86-AVX2`），双通道 DDR5 实际可持续带宽 ~65–85 GB/s | **S2 全量未去重**（$10.52\text{ GB} / 0.491\text{ s}$ → $\lambda = 21.4\text{ GB/s}$） | `21.4 GB/s` 编 + `21.4 GB/s` 解 | **$\ge 5.35\text{ GB/s/core}$**（19× 于现状 `0.281`；若单微批次 LIFO 需在 ~0.16 s 前向排空则需 **~8.1 GB/s/core**） | **`116.3 GB/s`**（NT） / **`153.0 GB/s`**（RFO） | **不可全量硬扛**：DRAM 需求超出双通道 DDR5，且单卡无多微批次长期窗口 |
 | **1× RTX 5070 Ti**（去重+选择性） | 同上 | **S2 去重（16.5 GB/s）+ 选择性卸载**（控 $\lambda_{\text{comp}} \le 8\text{–}10\text{ GB/s}$） | `8–10 GB/s` 编 + `8–10 GB/s` 解 | **`2.5–3.0 GB/s/core`**（9×–11× 于现状） | **`43.4–54.3 GB/s`**（NT） / `57.2–71.5 GB/s`（RFO） | **可达标**：在 Phase 0 消除 GIL/拷贝/2-Pass 并启用 NT Store/L3 分块后，8 核与 DDR5 均可覆盖 |
 | **8× H100**（PCIe Gen5 x16 节点） | 双路 DDR5 服务器（~400–600 GB/s 实测，通常 64–128 核，每 4 卡 NUMA 约 200–300 GB/s） | **打满 PCIe 带宽**（$\lambda = 20\text{–}40\text{ GB/s/GPU}$） | `160–320 GB/s` 编 + `160–320 GB/s` 解 | — | **`869–1,738 GB/s`**（NT） / `1,144–2,288 GB/s`（RFO） | **物理不可行**：击穿双路 DDR5 带宽墙，**必须采用选择性卸载** |
-| **8× H100**（Megatron 选择性卸载） | 同上（对照 [wp0_feasibility.json:19](../../configs/experiments/wp0_feasibility.json#L19)） | **Megatron 选择性卸载**（$\lambda = 5\text{–}10\text{ GB/s/GPU}$） | **`40–80 GB/s` 编 + `40–80 GB/s` 解**（每 4 卡 Socket 各 `20–40 GB/s`） | **`~5–6 GB/s/core`**（占用 **~15–30 核**，18×–21× 于现状） | **`215–430 GB/s`**（NT，$r=1.45$） / **`283–566 GB/s`**（RFO） | **黄金工作区**：启用 NT Store + NUMA 绑定后双路 DDR5 可稳态隐藏；若无 NT Store 在 10 GB/s/GPU 下 RFO 将逼近 `570 GB/s` 饱和红线 |
+| **8× H100**（Megatron 选择性卸载） | 同上（对照 [wp0_feasibility.json:19](../../configs/experiments/wp0_feasibility.json#L19)） | **Megatron 选择性卸载**（$\lambda = 5\text{–}10\text{ GB/s/GPU}$） | **`40–80 GB/s` 编 + `40–80 GB/s` 解**（每 4 卡 Socket 各 `20–40 GB/s`） | **`~5–6 GB/s/core`**（占用 **~15–30 核**，18×–21× 于现状） | **`215–430 GB/s`**（NT，$p=31.0\%$） / **`283–566 GB/s`**（RFO） | **黄金工作区**：启用 NT Store + NUMA 绑定后双路 DDR5 可稳态隐藏；若无 NT Store 在 10 GB/s/GPU 下 RFO 将逼近 `570 GB/s` 饱和红线 |
 
 **Phase 0 必须先完成的 P0 / P1 优化项**：
 - **P0-1（消除 GIL 拷贝、CAPI 瞬态内存与 `tls_scratch` 驻留）**：新增直接读写目标地址指针的 C++/Extension API（直接写入 `SharedArenaPool` 预留块或调用方预分配缓冲区），彻底删除 `bytearray(capacity)`、`bytes(encoded[:written])` 和 C API 内部临时 `std::vector` 分配/拷贝；单线程编码直接把异常流写至 `out + fixed_size`（仅超余量时溢出），移除 `tls_scratch().ensure(n + 32)` 隐性内存滞留与末尾 `memcpy`。
@@ -196,7 +196,7 @@ flowchart TB
         DEDUP --> ADMIT
         ADMIT -->|"高价值且满足死线"| WAITQ
         WAITQ -->|"D2H 事件就绪后入堆"| QPOOL
-        ADMIT -->|"短生命期或低 CR：留有界 raw_pinned_quota"| STAGE
+        ADMIT -->|"短生命期或低压缩率：留有界 raw_pinned_quota"| STAGE
         ADMIT -->|"Staging 满：D2H 背压等待或留 GPU"| SEAM_A
         QPOOL --> ADJ
         QPOOL <-->|"零拷贝读写"| STAGE
@@ -242,7 +242,7 @@ flowchart TB
      - **事件就绪解耦（禁止 Worker 内同步等 GPU 事件）**：为防止 8 个编码 worker 齐齐阻塞在 `cudaEventSynchronize(_offload_event)` 上导致高优 `DEMAND_DECODE` 饿死（优先级反转）、空转烧核或未设 `cudaSetDevice` 默认命中 GPU 0，接缝 A 将队列拆为 **`pending_d2h` 与 `ready_encode`**：D2H 发射后通过 `_d2h_stream` 上的 `cudaLaunchHostFunc` 回调（或单轻线程 `cudaEventQuery` 轮询器）在 `_offload_event` 就绪后才把任务投入 C++ 优先级堆，worker 线程永不阻塞在 CUDA 事件上；
      - **三路准入与背压分流**：
        1. *高价值且满足死线*：`QuantilePredictor` 按 $Q_{0.99}(\text{exc\_ratio})$ 在 **`SharedArenaPool`** 预留紧凑变长槽位，C++ 1-Pass 引擎按 2–4 MiB block-range 并行从锁页 staging 编码直写 Arena（溢出按契约切分或重分配），**编码完成即刻释放 `PinnedStagingPool` slab 槽位**；
-       2. *短生命期/低收益组*（cooldown 末微批次、低 CR 组）：留在 `PinnedStagingPool` 内设独立上限的 **`raw_pinned_quota`** 分区直至 H2D（真 `2D` 带宽，零多余拷贝）；
+       2. *短生命期/低收益组*（cooldown 末微批次、低压缩率组）：留在 `PinnedStagingPool` 内设独立上限的 **`raw_pinned_quota`** 分区直至 H2D（真 `2D` 带宽，零多余拷贝）；
        3. *Staging 高水位/编码积压*：**严禁把“锁页满”回退成“继续长留锁页”**（会锁死池子），也不默认往可分页 `SharedArenaPool` 做主机拷贝（会产生 `6D` 流量放大或同步可分页 H2D），而是触发 **D2H 背压**（复用 `--fine-grained-offloading-max-inflight-offloads` 等待最老编码释放 slab，或显存余量充足时直接跳过卸载留 GPU）；仅在防宿主 OOM 兜底时才启用显式计费的可分页 Raw 溢写。
 
 2. **接缝 B（两段式解耦预取与无竞态 H2D）——挂接于 `pre_reload_last_layer` / `on_group_start_backward` / `bulk_reload_group`**
@@ -279,7 +279,7 @@ flowchart TB
 | 重计算模块 (`recompute_modules`) | 与 FGAO + AdaCode 协同行为 | 约束处理方式 |
 |---|---|---|
 | `layernorm` | **互补可共存**：`CheckpointWithoutOutput` 在输出上标记 `_mcore_checkpoint_without_output`，`is_checkpoint_without_output_tensor` 阻止 FGAO 拷贝/释放重算输出，而 `_InputStash` 保留的输入交由 FGAO 卸载压缩 | 正常开启；`CompressedHostStore` 尊重 `_mcore_checkpoint_without_output` 跳过标记 |
-| `moe_act` / `shared_experts` | **互补可共存**：`moe_act` commit 位于 `linear_fc2` 之后，因此 `fc1_output` 在 `moe_act` 重算前重载解码，紧随 `fc2` 消费 | 正常开启；注意如 [activation_adacode_report.md:388](../reports/activation_adacode_report.md#L388) 所示，省去低熵 `norm`/`act` 后剩余重算子的 AdaCode CR 会温和收敛到 `~1.33×–1.35×` |
+| `moe_act` / `shared_experts` | **互补可共存**：`moe_act` commit 位于 `linear_fc2` 之后，因此 `fc1_output` 在 `moe_act` 重算前重载解码，紧随 `fc2` 消费 | 正常开启；注意如 [activation_adacode_report.md:388](../reports/activation_adacode_report.md#L388) 所示，省去低熵 `norm`/`act` 后剩余重算子的 AdaCode 压缩率会温和收敛到 `~24.8%–25.9%` |
 | `mhc` | **硬冲突**：mHC 钩子在反向 chunk 初始化之前触发，抛出 `NotImplementedError` | 启动配置校验直接拒绝 |
 | `moe` | **硬互斥**：禁止同时开启 `{expert_fc1, moe_act, fused_group_mlp, fused_moe_op}` 卸载 | 配置校验互斥拦截 |
 | `gdp_in_proj` | **硬互斥**：禁止同时开启 `gdp_qkv` 卸载 | 配置校验互斥拦截 |
@@ -291,7 +291,7 @@ flowchart TB
 1. **TE CUDA Graphs（`cuda_graph_impl="transformer_engine"`）——首选支持**：
    - 依赖条件：`torch >= 2.9.0`、`transformer_engine >= 2.14.0`、`cuda_graph_warmup_steps > 0`、`cuda_graph_scope` 必须包含 `attn` 与 `moe_router`（跨图边界时 `attn_norm`/`mlp_norm` 自动禁用，`mlp_norm` 仅在 dense 全层捕获生效；禁用 `cuda_graph_pair_hybrid_layers`）。
    - **静态地址与图外压缩协同机制（破除“按在途微批次静态保留”的内存悖论）**：`TECudaGraphHelper` 在 warmup 期屏蔽卸载；正式进入捕获后，`TECudaGraphOffloadingInterface` 通过 `_cuda_graph_stream` + `cuda_graph_event(external=True)` 与 `_d2h_stream`/`_h2d_stream` 同步（反向通过 `TECudaGraphBackwardReloadSyncFunction` 同步）。注意两点硬约束：
-     1. **严禁为每个在途 `(mb, layer, group)` 分配互不重叠的 `graph_reserved_bytes`**：若在锁页静态保留区给每个在途微批次都预留 `100%` 原始激活槽位，再压缩存入 `SharedArenaPool` 只会让主机内存不降反升至 $(1 + 1/r)D$！正确融合拓扑有两条路径：
+     1. **严禁为每个在途 `(mb, layer, group)` 分配互不重叠的 `graph_reserved_bytes`**：若在锁页静态保留区给每个在途微批次都预留 `100%` 原始激活槽位，再压缩存入 `SharedArenaPool` 只会让主机内存不降反升至 $(2-p)D$！正确融合拓扑有两条路径：
         - **路径 i（推荐）：开启 `--delay-offload-until-cuda-graph`**，使 D2H 移出 CUDA Graph、在 `cudaGraphLaunch` 后的 `flush_delayed_groups()` 中走动态 `PinnedStagingPool` slab 提交（顺带复用 MoE EP All-to-All host 间隙），反向重放前若 H2D 也走图外或静态槽位复用即可完全解放压缩主存收益；
         - **路径 ii（图内静态地址跨微批次槽位复用）**：对每层仅在 `PinnedActivationBuffer` 的 `graph_reserved_bytes` 预留固定 $K$ 组 **Ping-Pong 静态复用槽位**（按 `mb % K` 复用，而非每微批次独享），且**前向 D2H 槽位与反向 H2D 槽位物理隔离**，配合严格**槽位所有权栅栏**：发射第 `mb=k` 轮前向 `cudaGraphLaunch` 前 CPU 侧必须确认 `mb=k-K` 的旧槽位已编码落盘进 `SharedArenaPool`；
      2. **`external=True` 事件方向纠正**：`cudaEvent(external=True)` 仅用于 **GPU 流之间同步**（`_cuda_graph_stream` ↔ `_d2h_stream`/`_h2d_stream`），CPU 后台解码线程**无法**直接 signal 一个 `cudaEvent_t` 让 GPU 图等待。因此当图内包含 H2D 读取静态锁页槽位时，必须在主机侧发起该反向层 `cudaGraphLaunch` 之前**由 CPU 显式等待对应 Stage 1 CPU 解码完成**（或采用 `cuStreamWaitValue32` 设备等待标志），才能确保图外压缩/解压与图内静态地址拷贝无竞态协同。
@@ -309,10 +309,10 @@ flowchart TB
    - **改造 `QuantilePredictor` 按异常比例 `exc_ratio` 预测（解决 MoE 变长问题）**：当前 [predictor.py:56-100](../../src/act_cpu_offload/memory/predictor.py#L56-L100) 预测绝对 `actual_compressed_bytes`，在 MoE 每步动态 token 数下会完全失效。事实上 `ADAC v1` 的固定头部与底长 $\text{fixed\_size} = 20 + n + \lceil n/8 \rceil \cdot \text{nbits} + 4 \cdot \text{num\_blocks}$ 在编码前已 **100% 精确已知**，真正呈随机分布的仅是异常值数量。因此 C++ `QuantilePredictor` 改为按五元组 key 跟踪经验 **`exc_ratio = num_exceptions / n`** 的滚动 $Q_{0.99}$ 分位数，向 `SharedArenaPool` 预留 `slot_cap = fixed_size + ceil(Q_0.99(exc_ratio) * n * (1 + margin))`，在 `nbits` 切换与 MoE token 跳变时均可立即精确预留且单次直写、并直接把异常流写往 `out + fixed_size`（彻底消掉 `tls_scratch().ensure(n + 32)` 的 8 核 ~800 MiB 隐性内存膨胀与末尾 `memcpy`）。
    - **显式定义 `ADAC v1` 溢出与 Raw Fallback 契约（含 32-bit 上限防护）**：鉴于现有 `decode_parallel`（[adacode.cpp:1936-1939](../../native/src/adacode.cpp#L1936-L1939)）要求单块连续内存，设计明确两种二选一处理：(a) 扩展 C++ 解码端支持两段式输入 `(primary_buf, exc_overflow_buf)`，在 `invalid_exp` 写满 `slot_cap - fixed_size` 后把尾部溢出直接落入小型 overflow 槽位（零重拷贝）；(b) 对 `<1%` 偶发溢出重新申请一次紧凑整块并拷贝，同时更新 $Q_{0.99}(\text{exc\_ratio})$。若编码中触发 `fallback_on_expansion`（[adacode.cpp:1687-1696](../../native/src/adacode.cpp#L1687-L1696)），直接释放压缩槽位并把原始锁页数据走 `raw_pinned_quota` 或直接透传，不往小槽位塞 `2n + 20` 字节。此外对 `Header.num_elements`（`uint32_t`，见 [adacode.hpp:34](../../native/include/act_codec/adacode.hpp#L34) 与 [adacode.cpp:1705](../../native/src/adacode.cpp#L1705)）添加超 `4 Gi` 元素上限检查与自动分片，避免长序列平铺 storage 静默截断。
 2. **用在线 Warmup Profiler 替代先知 `ActivationRecord` 字段**：
-   - [engine.py:16-29](../../src/act_cpu_offload/simulator/engine.py#L16-L29) 的 `compute_compression_score`（$\text{Score}_i = \frac{(D_i - C_i)\cdot \text{Lifetime}_i}{T_{\text{enc}} + T_{\text{dec}}}$）与 [engine.py:235-259](../../src/act_cpu_offload/simulator/engine.py#L235-L259) 的 `should_compress_on_admit`（CR 门限、`lifetime >= 2*(enc+dec)`、staging 预算上限、队列排空死线检查）假设已知 `ActivationRecord.{compressed_bytes, t_need_ms, lifetime_ms}`。
+   - [engine.py:16-29](../../src/act_cpu_offload/simulator/engine.py#L16-L29) 的 `compute_compression_score`（$\text{Score}_i = \frac{(D_i - C_i)\cdot \text{Lifetime}_i}{T_{\text{enc}} + T_{\text{dec}}}$）与 [engine.py:235-259](../../src/act_cpu_offload/simulator/engine.py#L235-L259) 的 `should_compress_on_admit`（压缩率门限、`lifetime >= 2*(enc+dec)`、staging 预算上限、队列排空死线检查）假设已知 `ActivationRecord.{compressed_bytes, t_need_ms, lifetime_ms}`。
    - **落地设计**：依托 Megatron 原生的 **Step 1 Warmup 阶段**（配合 `post_warmup_callback()`），按 **`(pp_stage, vp_stage, mb_idx, layer_id, module_group)`** 在线测量并建立滚动标定表（`layer_id` 不可省，因为同 Stage 下 Layer 0 存活整趟前反向而末层寿命趋近于 0 ms）：
      - 实际 `lifetime_ms`（从前向 `on_group_commit_forward` 到反向 `on_group_start_backward` 的真实墙钟差）；
-     - 滚动 `CR`（`raw_bytes / compressed_bytes`）与实测单核/分片 `enc_ms` / `dec_ms`；
+     - 滚动压缩率（`(1 - compressed_bytes / raw_bytes) × 100%`）与实测单核/分片 `enc_ms` / `dec_ms`；
      - 在每个新前向 group 提交时推算绝对死线 `t_need_est = now_ms + lifetime_ms[key]`。
      - **1F1B 差异化效应自然显现**：在 `PP=P` 稳态下，早期微批次（如 `mb=0`）与浅层组历经最大窗口、`lifetime_ms` 最大、`Score` 最高，几乎全部准入压缩；而在 cooldown 末尾微批次、最后几层或队列积压临近死线（`now + est_queue_wait + enc + dec + h2d > t_need_est`）时，`should_compress_on_admit` 将该组路由至有界 `raw_pinned_quota` 锁页直存，保障端到端步时不受反拖；若整个 `PinnedStagingPool` 接近高水位，则走 D2H 背压保护。
 3. **统一 Block-Range 抢占式 C++ 优先队列取代 `PrefetchScheduler`**：
@@ -346,7 +346,7 @@ flowchart TB
      3. **内核微基准与 S2 去重端到端 Pareto 双档门槛（拆开纯内核速率与端到端策略权衡）**：
         - **3a（纯内核 1-Pass 零拷贝微基准）**：9800X3D 8 核对 48/192 MiB 载荷走 1-Pass 零拷贝（含 NT Store / L3 分块）聚合有效编码速率由 `~1.6 GB/s` 跃升至 **`>= 20–24 GB/s`**（单核有效速率从 `0.266–0.281 GB/s/core` 提升至 **`>= 2.5–3.5 GB/s/core`**，提升 **9×–13×**）。
         - **3b（S2 去重后 7.55 GiB BF16 端到端 Pareto 双档）**：
-          - *全压缩保 CR 档（`Strict-CR`）*：保持 **`~1.39×`** 压缩比与 **`~24%+`** 主机内存节省，步时从 `9.07–9.74 s` 压降至受 8 核双通道 DDR5（`~65–85 GB/s`）物理带宽约束的 **`~1.5–2.5 s/step`**；
+          - *全压缩保压缩率档（`Strict-Compress`）*：保持 **`~28.1%`** 压缩率与 **`~24%+`** 主机内存节省，步时从 `9.07–9.74 s` 压降至受 8 核双通道 DDR5（`~65–85 GB/s`）物理带宽约束的 **`~1.5–2.5 s/step`**；
           - *Deadline 旁路保步时档（`Deadline-Aware`）*：通过控制器动态限流将压缩载荷控制在 DDR5 预算内、短寿命/溢出流走 `raw_pinned_quota`，将端到端步时压降至趋近 **`raw`/`async_raw` 量级（`~1.0–1.5 s/step`）**，同时保持显著可测的主机峰值与锁页节省，形成清晰 Pareto 前沿。
 3. **Phase 0 收口终验总结（`6ebc4c0`，全项达标 ✅）**
    - **工程交付与正确性闭环**：P0-1..P0-4 与 P1-1..P1-2 全量合入并在跨平台完成终验。本地 9800X3D + RTX 5070 Ti（`6ebc4c0`）下 `./native/build/test_adacode`（`x86-AVX2`）、`./native/build/test_runtime` 与 `unittest` **`63/63`**（0 跳过）全过；`c1506d9` 亦在 Colab T4（`64/64`）与 Apple M5（`ARM64-NEON`）全过。全模式满足 `loss_delta == 0.0`、`packed_tensors == unpacked_tensors`、`8/8` 算子回放 `bit_exact=true`。
@@ -428,7 +428,7 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
    - **Baseline-1（Native FGAO Raw, Pool Mode）**：Megatron 原生 `--fine-grained-activation-offloading`（`buffer_size_gib=0`）。
    - **Baseline-2（Native FGAO Raw, Fixed Buffer）**：Megatron 原生 FGAO + `--fine-grained-offloading-buffer-size-gib`（固定锁页大池）。
    - **Baseline-3（SAC + FGAO Raw）**：Megatron Selective Recomputation（`layernorm`, `moe_act`）+ FGAO Raw。
-   - **Ours-Strict（Megatron-AdaCode Strict CR）**：全选定模块压缩，关闭动态旁路（检验峰值 Host DRAM 极限降幅）。
+   - **Ours-Strict（Megatron-AdaCode Strict Compress）**：全选定模块压缩，关闭动态旁路（检验峰值 Host DRAM 极限降幅）。
    - **Ours-Deadline（Megatron-AdaCode `score_deadline_aware`）**：启用 `SharedArenaPool` + $Q_{0.99}$ 预留 + 有界 `PinnedStagingPool` + `1F1B t_need` 在线旁路与 EDF 解码提级（主力生产配置）。
 2. **模型、并行负载矩阵与多 Rank 部署约束**
    - **Dense Llama / Qwen 系列（7B–32B 级代表性拓扑）**：`TP=1..4, PP=2..4, VPP=1..4`，扫描上下文长度 `S ∈ {4K, 16K, 32K, 64K}` 与 `activation_offload_fraction ∈ {0.5, 1.0}`，验证 1F1B Stage 0 与 VPP 下长 `lifetime` 压缩效益。
@@ -439,11 +439,11 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
      - **按 `pp_rank` 非对称主机配额**：在 1F1B 下早期 Stage 滞留微批次数是末 Stage 的 $P$ 倍，`SharedArenaPool` 与 `raw_pinned_quota` 上限须按 `pp_rank` 非对称切分；
      - **FP8 混合精度适用边界**：AdaCode 专为 BF16 的 8-bit 指数域设计，主战场是 BF16 混合精度激活；在 `--fp8-format hybrid/e4m3` 训练下，TE 线性层已直接保存 1-byte FP8 张量，接缝 A 将其跳过编码留作 Raw，仅对仍以 BF16 保存的 `core_attn`/`norm`/残差/BF16 MoE 激活启用压缩。
 3. **核心评测指标与验收门槛**
-   - **Host DRAM 峰值与锁页峰值（按模型架构指数熵边界分层验收）**：依据 [system_model.py:92-108](../../src/act_cpu_offload/analysis/system_model.py#L92-L108) 与 [background_and_algorithm.md](background_and_algorithm.md)（计入 5% 池开销与 staging 后净降 `25%` 需约 `CR >= 1.46×`）及 [activation_adacode_report.md:373-388](../reports/activation_adacode_report.md#L373-L388)（SwiGLU `1.327×–1.350×`、MoE `1.337×–1.349×`、ReLU `1.456×–1.590×`）：
+   - **Host DRAM 峰值与锁页峰值（按模型架构指数熵边界分层验收）**：依据 [system_model.py:92-108](../../src/act_cpu_offload/analysis/system_model.py#L92-L108) 与 [background_and_algorithm.md](background_and_algorithm.md)（计入 5% 池开销与 staging 后净降 `25%` 需约 `压缩率 >= 31.5%`）及 [activation_adacode_report.md:373-388](../reports/activation_adacode_report.md#L373-L388)（SwiGLU `24.6%–25.9%`、MoE `25.2%–25.9%`、ReLU `31.3%–37.1%`）：
      - **Dense SwiGLU（Llama/Qwen）与 Sparse MoE**：`peak_host_bytes` 相比 Native FGAO Raw 净缩减 **`>= 18%–22%`**（`Ours-Strict`）与 **`>= 15%–20%`**（`Ours-Deadline`，计入 staging、碎片与非 BF16 张量后）；
      - **ReLU / 高稀疏模型（如 OPT 类结构）**：`peak_host_bytes` 净缩减 **`>= 25%–30%`**；
      - **共性锁页收敛指标**：所有架构下 `peak_pinned_bytes` 相比 Native FGAO Raw（pool 模式）暴降 **`>= 70%–85%`**，且恒定收敛于预设 `PinnedStagingPool` 配额（MoE 场景无跨步增长）。
-   - **有效 DRAM 带宽放大率**：实测 CPU 内存总线流量受 `score_deadline_aware` 门限与 NT Store 控制，不因盲目压缩导致带宽打穿内存通道，总体控制在预设 $(4+2/r)D$ 预算内。
+   - **有效 DRAM 带宽放大率**：实测 CPU 内存总线流量受 `score_deadline_aware` 门限与 NT Store 控制，不因盲目压缩导致带宽打穿内存通道，总体控制在预设 $(6-2p)D$ 预算内。
    - **步时重叠率与端到端吞吐损失**：相较于 Baseline-2/3，`Ours-Deadline` 在目标 $\lambda = 5\text{–}10\text{ GB/s/GPU}$ 工作区实现 **`>= 85%–95%` 后台解码预取命中率**，端到端训练步时损失控制在 **$\le 2\%$**（[background_and_algorithm.md](background_and_algorithm.md) 既定目标）。
    - **容量换规模净收益（同等 Host DRAM 预算）**：在固定主机内存上限（如每节点受限内存预算）下，量化展示 Megatron-AdaCode 相较 Raw FGAO 可额外承载的**最大微批次数 $M$**、**最大序列长度 $S$** 或 **减少重计算后带来的端到端步时净加速**。
 
@@ -455,10 +455,10 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 
 | 风险类别 | 触发场景与技术根因 | 工程缓解措施 |
 |---|---|---|
-| **1. 主机 DRAM 通道饱和与 RFO 放大风险** | 8×GPU 高并发卸载下 x86 RFO 将实际流量推至 $(5+3/r)D \approx 7.15D$（10 GB/s/GPU 逼近 `570 GB/s`），叠加 8 进程线程超订或跨 Socket 访存拖慢 `decode` 反噬 GPU 步时 | 启用自适应 `nt_store_policy=auto`（`> LLC` 大张量/大工作集自动切换 **Non-Temporal Streaming Store**，小块保持常规写避开 WC 争用）与 2–4 MiB L3 分块把流量压回 $(4+2/r)D$；严格启用 `DeadlineAdmitController` 控 $\lambda_{\text{compress}}$；统一线程池以 `<1 ms` 切片级 `DEMAND_DECODE > PREFETCH_DECODE > ENCODE` 抢占保护反向；按 `cores_per_socket / gpus_per_socket - reserve` 建池并绑定 GPU 同侧 NUMA（`pthread_setaffinity_np` + `mbind`） |
+| **1. 主机 DRAM 通道饱和与 RFO 放大风险** | 8×GPU 高并发卸载下 x86 RFO 将实际流量推至 $(8-3p)D \approx 7.15D$（10 GB/s/GPU 逼近 `570 GB/s`），叠加 8 进程线程超订或跨 Socket 访存拖慢 `decode` 反噬 GPU 步时 | 启用自适应 `nt_store_policy=auto`（`> LLC` 大张量/大工作集自动切换 **Non-Temporal Streaming Store**，小块保持常规写避开 WC 争用）与 2–4 MiB L3 分块把流量压回 $(6-2p)D$；严格启用 `DeadlineAdmitController` 控 $\lambda_{\text{compress}}$；统一线程池以 `<1 ms` 切片级 `DEMAND_DECODE > PREFETCH_DECODE > ENCODE` 抢占保护反向；按 `cores_per_socket / gpus_per_socket - reserve` 建池并绑定 GPU 同侧 NUMA（`pthread_setaffinity_np` + `mbind`） |
 | **2. MoE 动态 Shape 与 `PinnedActivationBuffer` 冲突** | MoE 路由导致每步 `expert_fc1`/`moe_act` 长度跳变：`OffloadTensorPool` 不缓存该组导致内存涨，原生 `PinnedActivationBuffer` `_live == 0` 才归零的 bump 机制在 1F1B 稳态无法局部归还 | 压缩载荷存于支持变长合并的 `SharedArenaPool`；`PinnedStagingPool` 已升级为单一连续 4 KiB 对齐**双端地址有序首适应合并锁页 Arena**（短寿命 D2H 需求由低端分配，长寿命推测/`raw_quota` 由高端分配，`misses == 1`、`0` 溢出已在 RTX 5070 Ti WSL2 动态 `0.5×/0.75×/1.0×` MoE 实证）；`QuantilePredictor` 按 **shape 无关的 `exc_ratio`** 预测 $Q_{0.99}$ 预留；`NativeAdjusterTable` 按 `(pp, vp, layer_id, group, op_role)` 键控 |
 | **3. CUDA Graph 与 PyTorch 版本演进限制** | `full_iteration` CG 依赖 PyTorch `set_override_stale_capture_stream`（PyTorch 2.11 缺失）；TE CG 要求静态锁页地址且 CPU 不能 signal `cudaEvent_t` | 运行时检测 API 存在性自动屏蔽 `full_iteration` CG；TE CG 优先走 `--delay-offload-until-cuda-graph`，若图内使用静态锁页则采用**跨微批次 Ping-Pong 槽位复用** + **D2H/H2D 槽位隔离** + **`cudaGraphLaunch` 前 CPU 等待解/编码完成的栅栏** |
-| **4. 压缩率漂移、FP8 边界与 32-bit 长度溢出** | 不同模型/层分布差异大（SwiGLU `1.33×–1.35×` vs ReLU `1.46×–1.59×` vs FP8/高熵张量）；`Header.num_elements` 为 `uint32_t` | 接缝 A 严格门控 `dtype == torch.bfloat16`（FP8 线性输入自动走 Raw 零浪费）；保持 C++ `nbits=0` 膨胀即退回与 `score_deadline_aware`；保留 `codebook_version` 与周期 1%–5% 采样校准；对超 `uint32_t` 平铺张量强制校验并自动分片 |
+| **4. 压缩率漂移、FP8 边界与 32-bit 长度溢出** | 不同模型/层分布差异大（SwiGLU `24.8%–25.9%` vs ReLU `31.5%–37.1%` vs FP8/高熵张量）；`Header.num_elements` 为 `uint32_t` | 接缝 A 严格门控 `dtype == torch.bfloat16`（FP8 线性输入自动走 Raw 零浪费）；保持 C++ `nbits=0` 膨胀即退回与 `score_deadline_aware`；保留 `codebook_version` 与周期 1%–5% 采样校准；对超 `uint32_t` 平铺张量强制校验并自动分片 |
 
 ---
 
@@ -473,7 +473,7 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 
 2. **决策二：在线异步压缩与调度的默认运行策略**
    - **选项 A（推荐）：默认严格 Deadline 保步时（`score_deadline_aware`）** — 只要队列积压或剩余 `lifetime_ms` 预测无法在 `t_need_est` 前完成编解码，短寿命组走有界 `raw_pinned_quota` 锁页直存，高水位积压走 D2H 背压，确保端到端训练吞吐损失 $\le 2\%$。
-   - **选项 B：默认强保主机内存压缩比（类似 `--no-encode-bypass`）** — 强制对所有符合 `CR` 阈值的张量执行压缩，即使偶尔错过 `t_need` 引发少量反向等待也在所不惜。
+   - **选项 B：默认强保主机内存压缩率（类似 `--no-encode-bypass`）** — 强制对所有符合压缩率阈值的张量执行压缩，即使偶尔错过 `t_need` 引发少量反向等待也在所不惜。
    - **权衡建议**：训练系统首要硬指标通常是训练吞吐（Token/s），突发步时毛刺在分布式同步时会通过 AllReduce 放大到全部 GPU，**推荐默认选项 A**，同时保留命令行 `--strict-compress` 开关服务于极端主机内存受限场景。
 
 3. **决策三：C++ 运行时与 Python/PyTorch 绑定层演进方式**
@@ -484,4 +484,4 @@ Phase 1 在本地 **RTX 5070 Ti（`sm_120`, `16,303 MiB` 总显存 / `~12.3 GiB`
 4. **决策四：Megatron 主机锁页池与压缩存储池的协同方式**
    - **选项 A（推荐）：固定小配额 Slab `PinnedStagingPool` + 可分页 `SharedArenaPool` 分离架构** — 仅保留 `1–2 GiB`（或 `--fine-grained-offloading-buffer-size-gib` 切出的）锁页区间，在内部运行可即时回收的 **Slab/TLSF 自由链表** 专做 D2H/H2D 周转与有限 `raw_pinned_quota`，压缩后的 `ADAC v1` 载荷全部落入可分页的 `SharedArenaPool`（`malloc`/`mmap` 实内存）；在 WSL2（`16.50 GiB` 锁页 ceiling）和容器化/受限锁页配额节点上最安全，且能使 `peak_pinned_bytes` 相比 Raw FGAO 暴降 70%–85%。
    - **选项 B：直接将整块 Megatron `PinnedActivationBuffer` 改为全锁页压缩池** — 所有压缩载荷与 raw staging 共享同一块大 `cudaHostAlloc` 区域（仅当在 Bare-metal Linux 大锁页节点上时可评估，仍需替换其 `_live == 0` bump 分配器为 TLSF 才可回收复用）。
-   - **权衡建议**：**推荐默认采用选项 A**，因为“只让活跃 DMA 窗口锁页、大量长寿命冷压缩块驻留普通物理 DRAM”才符合服务器内存分层经济学；在裸机多卡大内存节点开启 TE CUDA Graph 时，遵循第 3.4.4 节“跨微批次 Ping-Pong 静态槽位复用 + D2H/H2D 隔离 + `cudaGraphLaunch` 前 CPU 所有权栅栏”映射至 `PinnedActivationBuffer` 的 `graph_reserved_bytes` 区间，既保静态地址又避免 $(1+1/r)D$ 内存膨胀。
+   - **权衡建议**：**推荐默认采用选项 A**，因为“只让活跃 DMA 窗口锁页、大量长寿命冷压缩块驻留普通物理 DRAM”才符合服务器内存分层经济学；在裸机多卡大内存节点开启 TE CUDA Graph 时，遵循第 3.4.4 节“跨微批次 Ping-Pong 静态槽位复用 + D2H/H2D 隔离 + `cudaGraphLaunch` 前 CPU 所有权栅栏”映射至 `PinnedActivationBuffer` 的 `graph_reserved_bytes` 区间，既保静态地址又避免 $(2-p)D$ 内存膨胀。

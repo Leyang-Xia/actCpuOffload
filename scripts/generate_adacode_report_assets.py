@@ -743,6 +743,10 @@ def md_table(headers: list[str], alignments: list[str], rows: list[list[str]]) -
     return "\n".join([head, sep, *body])
 
 
+def _rate_pct(ratio: float) -> float:
+    return (1.0 - 1.0 / ratio) * 100.0 if ratio > 0 else 0.0
+
+
 def write_unified_report(
     base: dict[str, Any],
     qwen17: dict[str, Any],
@@ -765,9 +769,9 @@ def write_unified_report(
             "Dense SwiGLU + GQA + QK-Norm",
             "CPU BF16 前向",
             "—",
-            "1.3728×",
-            "1.3731×",
-            "—（前向 1.3731×）",
+            f"{_rate_pct(1.3728):.2f}%",
+            f"{_rate_pct(1.3731):.2f}%",
+            f"—（前向 {_rate_pct(1.3731):.2f}%）",
             "—",
             "—",
             "—",
@@ -791,13 +795,13 @@ def write_unified_report(
             arch_tag,
             f"5070 Ti BF16 ({tr['steps']} 步, bs={tr['batch_size']}, seq={tr['seq_len']})",
             f"{tr['peak_vram_gib']:.2f} GiB",
-            f"{fwd['adacode_topk']['compression_ratio']:.4f}×",
-            f"{fwd['contiguous_opt']['compression_ratio']:.4f}×",
-            f"{mc['zero_aware']:.4f}×",
+            f"{_rate_pct(fwd['adacode_topk']['compression_ratio']):.2f}%",
+            f"{_rate_pct(fwd['contiguous_opt']['compression_ratio']):.2f}%",
+            f"{_rate_pct(mc['zero_aware']):.2f}%",
             f"{sv['unique_activation_bytes'] / 1e6:,.1f} MB ({sv['dedup_ratio']:.2f}× 去重)",
             f"{sv['bf16_share_of_unique_activation'] * 100:.1f}%",
-            f"{mc['huffman_exp']:.4f}×",
-            f"{mc['bitplane']:.4f}×",
+            f"{_rate_pct(mc['huffman_exp']):.2f}%",
+            f"{_rate_pct(mc['bitplane']):.2f}%",
             f"{fwd['contiguous_opt']['bit_exact_passed']}/{fwd['n_combinations']}",
         ])
 
@@ -822,22 +826,22 @@ def write_unified_report(
 
     # Paper table
     paper_rows = [
-        [p["model"], f"{p['compressed_pct']:.2f}%", f"{p['cr']:.3f}×", f"{p['reduction_pct']:.2f}%"]
+        [p["model"], f"{p['compressed_pct']:.2f}%", f"{p['reduction_pct']:.2f}%"]
         for p in base["paper_models"]
     ]
     paper_table = md_table(
-        ["论文模型", "压缩后占比", "按本项目定义的压缩比", "容量缩减"],
-        ["---", "---:", "---:", "---:"],
+        ["论文模型", "原论文 `压后/压前` 占比", "压缩率 `(1 - 压后/压前) × 100%`"],
+        ["---", "---:", "---:"],
         paper_rows,
     )
 
     # Theory table
     theory_rows = [
-        [str(k), str(2**k - 1), f"{8 + k:.1f}", f"{16 / (8 + k):.3f}×", f"{16 / (8 + k + 8 * 0.06):.3f}×"]
+        [str(k), str(2**k - 1), f"{8 + k:.1f}", f"{(8 - k) / 16 * 100:.2f}%", f"{(8 - k - 8 * 0.06) / 16 * 100:.2f}%"]
         for k in (1, 2, 3, 4)
     ]
     theory_table = md_table(
-        ["`k`", "连续 exponent 数", "理想 bits/value", "理想压缩比 (`q=0%`)", "`q=6%` 压缩比"],
+        ["`k`", "连续 exponent 数", "理想 bits/value", "理想压缩率 (`q=0%`)", "`q=6%` 压缩率"],
         ["---:", "---:", "---:", "---:", "---:"],
         theory_rows,
     )
@@ -851,13 +855,13 @@ def write_unified_report(
             f"{r['range7_coverage']:.3f}",
             f"{r['adjacent_cosine_mean']:.3f}",
             f"{r['adjacent_delta_mean']:.3f}",
-            f"{r['adacode_cr']:.3f}x",
+            f"{_rate_pct(r['adacode_cr']):.1f}%",
             f"{r['mean_nbits']:.3f}",
         ]
         for r in base["by_operator"]
     ]
     q06_op_table = md_table(
-        ["Operator", "H(exp)", "Zero", "Range-7", "Adj. cosine", "Adj. delta", "AdaCode CR", "Mean nbits"],
+        ["Operator", "H(exp)", "Zero", "Range-7", "Adj. cosine", "Adj. delta", "AdaCode 压缩率", "Mean nbits"],
         ["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:"],
         q06_op_rows,
     )
@@ -868,13 +872,13 @@ def write_unified_report(
             f"{r['exp_entropy_bits']:.3f}",
             f"{r['zero_ratio'] * 100:.4f}%",
             f"{r['adjacent_cosine_mean']:.3f}",
-            f"{r['adacode_cr']:.3f}x",
+            f"{_rate_pct(r['adacode_cr']):.1f}%",
             f"{r['mean_nbits']:.3f}",
         ]
         for r in base["by_layer"]
     ]
     q06_layer_table = md_table(
-        ["Layer", "H(exp)", "Zero", "Adj. cosine", "AdaCode CR", "Mean nbits"],
+        ["Layer", "H(exp)", "Zero", "Adj. cosine", "AdaCode 压缩率", "Mean nbits"],
         ["---:", "---:", "---:", "---:", "---:", "---:"],
         q06_layer_rows,
     )
@@ -888,14 +892,14 @@ def write_unified_report(
         q06_q17_rows.append([
             op,
             f"{r06['exp_entropy_bits']:.3f}",
-            f"{r06['adacode_cr']:.3f}×",
+            f"{_rate_pct(r06['adacode_cr']):.1f}%",
             f"{r17['exp_entropy_bits']:.3f}",
             f"{r17['adjacent_cosine_mean']:.3f}",
-            f"{r17['adacode_compression_ratio_weighted']:.3f}×",
+            f"{_rate_pct(r17['adacode_compression_ratio_weighted']):.1f}%",
             f"{r17['mean_nbits']:.3f}",
         ])
     q06_q17_table = md_table(
-        ["Operator", "0.6B H(exp)", "0.6B CR", "1.7B H(exp)", "1.7B Adj. cos", "1.7B CR", "1.7B Mean nbits"],
+        ["Operator", "0.6B H(exp)", "0.6B 压缩率", "1.7B H(exp)", "1.7B Adj. cos", "1.7B 压缩率", "1.7B Mean nbits"],
         ["---", "---:", "---:", "---:", "---:", "---:", "---:"],
         q06_q17_rows,
     )
@@ -910,9 +914,9 @@ def write_unified_report(
             f"{r['zero_ratio'] * 100:.2f}%",
             f"{r['range7_coverage']:.3f}",
             cos,
-            f"{r['adacode_topk_cr']:.3f}×",
-            f"{r['adacode_compression_ratio_weighted']:.3f}×",
-            f"{r['zero_aware_cr']:.3f}×",
+            f"{_rate_pct(r['adacode_topk_cr']):.1f}%",
+            f"{_rate_pct(r['adacode_compression_ratio_weighted']):.1f}%",
+            f"{_rate_pct(r['zero_aware_cr']):.1f}%",
             str(r["raw_fallback_topk"]),
         ]
 
@@ -942,7 +946,7 @@ def write_unified_report(
         fmt_op_row("Mamba-1.4B", mamba_map["out_proj"]),
     ]
     cross_op_table = md_table(
-        ["模型", "Operator", "H(exp)", "Zero", "Range-7", "Adj. cos", "Top-K CR", "Contig CR", "Zero-Aware CR", "Top-K Fallback"],
+        ["模型", "Operator", "H(exp)", "Zero", "Range-7", "Adj. cos", "Top-K 压缩率", "Contig 压缩率", "Zero-Aware 压缩率", "Top-K Fallback"],
         ["---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"],
         cross_op_rows,
     )
@@ -966,13 +970,13 @@ def write_unified_report(
                 f"{c['unique_bf16_bytes'] / total_b * 100:.1f}%",
                 f"{m['exp_entropy_bits']:.3f}",
                 f"{m['zero_ratio'] * 100:.2f}%",
-                f"{mc['adacode_topk']['compression_ratio']:.3f}×",
-                f"{mc['contiguous_opt']['compression_ratio']:.3f}×",
-                f"{mc['huffman_exp']['compression_ratio']:.3f}×",
-                f"{mc['bitplane']['compression_ratio']:.3f}×",
+                f"{_rate_pct(mc['adacode_topk']['compression_ratio']):.1f}%",
+                f"{_rate_pct(mc['contiguous_opt']['compression_ratio']):.1f}%",
+                f"{_rate_pct(mc['huffman_exp']['compression_ratio']):.1f}%",
+                f"{_rate_pct(mc['bitplane']['compression_ratio']):.1f}%",
             ])
     saved_cat_table = md_table(
-        ["模型", "Saved 算子类", "逻辑引用(全精度)", "去重占用(全精度)", "去重 BF16", "BF16 占比", "H(exp)", "Zero", "Top-K CR", "Contig/ZA CR", "Huffman", "BitPlane"],
+        ["模型", "Saved 算子类", "逻辑引用(全精度)", "去重占用(全精度)", "去重 BF16", "BF16 占比", "H(exp)", "Zero", "Top-K 压缩率", "Contig/ZA 压缩率", "Huffman", "BitPlane"],
         ["---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"],
         saved_cat_rows,
     )
@@ -992,14 +996,13 @@ def write_unified_report(
                 policy_names[p["policy"]],
                 f"{p['unique_bf16_bytes'] / 1e6:,.1f} MB",
                 f"{p['share_of_saved_bf16'] * 100:.1f}%",
-                f"{p['adacode_topk_cr']:.4f}×",
-                f"{p['contiguous_opt_cr']:.4f}×",
-                f"{p['zero_aware_cr']:.4f}×",
-                f"{(1.0 - 1.0 / p['best_selector_cr']) * 100:.2f}%",
+                f"{_rate_pct(p['adacode_topk_cr']):.2f}%",
+                f"{_rate_pct(p['contiguous_opt_cr']):.2f}%",
+                f"{_rate_pct(p['zero_aware_cr']):.2f}%",
             ])
     policy_table = md_table(
-        ["模型", "框架卸载策略", "目标 BF16 字节", "占全量 BF16", "Top-K CR", "Contig CR", "Zero-Aware CR", "有效容量缩减"],
-        ["---", "---", "---:", "---:", "---:", "---:", "---:", "---:"],
+        ["模型", "框架卸载策略", "目标 BF16 字节", "占全量 BF16", "Top-K 压缩率", "Contig 压缩率", "Zero-Aware 压缩率"],
+        ["---", "---", "---:", "---:", "---:", "---:", "---:"],
         policy_rows,
     )
 
@@ -1013,14 +1016,14 @@ def write_unified_report(
             f"{d['training']['steps']} 步",
             f"{d['training']['loss_start']:.4f} → {d['training']['loss_end']:.4f}",
             f"{max_kl:.5f} bit",
-            f"{dr['steps'][0]['per_step_oracle_cr']:.4f}×",
-            f"{dr['final_frozen_cr']:.4f}×",
-            f"{dr['final_online_cr']:.4f}×",
-            f"{dr['final_oracle_cr']:.4f}×",
+            f"{_rate_pct(dr['steps'][0]['per_step_oracle_cr']):.2f}%",
+            f"{_rate_pct(dr['final_frozen_cr']):.2f}%",
+            f"{_rate_pct(dr['final_online_cr']):.2f}%",
+            f"{_rate_pct(dr['final_oracle_cr']):.2f}%",
             str(dr["total_online_updates"]),
         ])
     drift_table = md_table(
-        ["模型", "训练步数", "Loss 变化", "最大 KL 漂移", "Step-0 CR", "末步 Frozen", "末步 Online", "末步 Oracle", "在线更新次数"],
+        ["模型", "训练步数", "Loss 变化", "最大 KL 漂移", "Step-0 压缩率", "末步 Frozen", "末步 Online", "末步 Oracle", "在线更新次数"],
         ["---", "---:", "---", "---:", "---:", "---:", "---:", "---:", "---:"],
         drift_rows,
     )
@@ -1033,7 +1036,7 @@ def write_unified_report(
             r["workload"],
             r["selector"],
             r["mode"],
-            f"{r['cr']:.3f}×",
+            f"{_rate_pct(r['cr']):.1f}%",
             f"{r['enc_1t_gbps']:.2f}",
             f"{r['dec_1t_gbps']:.2f}",
             f"{r['dec_4t_gbps']:.2f}",
@@ -1041,7 +1044,7 @@ def write_unified_report(
             "PASS" if r["bit_exact"] else "FAIL",
         ])
     bench_table = md_table(
-        ["Workload (8 MiB)", "Selector", "Mode", "CR", "Enc 1T (GB/s)", "Dec 1T (GB/s)", "Dec 4T (GB/s)", "CPU DRAM 流量 `(4+2/r)D`", "BitExact"],
+        ["Workload (8 MiB)", "Selector", "Mode", "压缩率", "Enc 1T (GB/s)", "Dec 1T (GB/s)", "Dec 4T (GB/s)", "CPU DRAM 流量 `(6-2p)D`", "BitExact"],
         ["---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---"],
         bench_rows,
     )
@@ -1060,25 +1063,25 @@ def write_unified_report(
         "",
         exec_table,
         "",
-        "> *注：`Saved BF16 AdaCode*`、`ExpHuffman`、`BitPlane` 列采用各 `saved_tensors_hooks` 算子类别的 16,384 元素池化样本按真实物理去重 BF16 字节加权得出（100% Bit-Exact）；第 7.2 节策略仿真采用 32,768 元素样本（`all_saved_bf16` 对应为 `1.3500×` / `1.4561×` / `1.3494×` / `1.3237×`，两者口径差异 $\\le 0.0011\\times$）。在所有已测模型上 `contiguous_opt` 与 `zero_aware` 压缩比相等（而在 C++ `relu_sparse` 52% 零值场景下 `zero_aware` 显著领先）。",
+        "> *注：`Saved BF16 AdaCode*`、`ExpHuffman`、`BitPlane` 列采用各 `saved_tensors_hooks` 算子类别的 16,384 元素池化样本按真实物理去重 BF16 字节加权得出（100% Bit-Exact）；第 7.2 节策略仿真采用 32,768 元素样本（`all_saved_bf16` 对应为 `25.93%` / `31.32%` / `25.89%` / `24.45%`，两者口径差异 $\\le 0.06$ 个百分点）。在所有已测模型上 `contiguous_opt` 与 `zero_aware` 压缩率相等（而在 C++ `relu_sparse` 52% 零值场景下 `zero_aware` 显著领先）。",
         "",
         "### 核心发现速览",
         "",
         "1. **真实训练中 GPU→CPU Offload 的定位高度依赖互联与上下文长度**：在 PCIe Gen4/Gen5 集群上，FlashAttention + 选择性重计算（SAC）+ 序列并行仍是第一防线；但在**超长上下文（32K–1M）**、**流水线 1F1B/ZB 早期 Stage**、**稀疏 MoE**、**GH200/GB200 NVLink-C2C（900 GB/s–1.8 TB/s）** 以及 **16–24 GiB 显存受限微调/RLHF** 五大场景下，Activation Offload 正成为刚需甚至直接替代部分重计算（Poolside 实测 **+6%–13%** 吞吐，MaxText DeepSeek-V3 实测 **+57%**）。",
-        "2. **前向采样高估真实卸载压缩比——真实 `saved_tensors_hooks` 必须做字节加权与存储去重**：`Qwen3-0.6B`（`1.3731×`）与 `Qwen3-1.7B`（前向 `1.3970×`）的等权算子均值明显高于真实物理卸载流量（`Qwen3-1.7B` 16K 池化加权为 **`1.3489×`**，32K 全量策略口径为 **`1.3500×`**；`Granite-MoE-1B` 前向 `1.4050×` → 真实 **`1.3485×`**）。原因是真实卸载流量高度集中于 SwiGLU MLP 家族（4 类张量合计占 Qwen3-1.7B BF16 字节的 **63.2%**，其中 `mlp_gate_mul` 与 `mlp_down` 共占 **43.7%**）与 `moe_experts`（占 Granite-MoE BF16 字节的 **79.3%**），这些张量指数熵更高（`3.15–3.44 bit`）。",
-        "3. **官方 `adacode_topk` 在 ReLU 双峰分布上严重失效，`contiguous_opt`/`zero_aware` 提升至 1.4559×**：在 `OPT-1.3B`（ReLU+LayerNorm）真实训练中，`relu_act`/`mlp_act_fn` 精确零值率高达 **96.28%–96.32%**（占全模型 BF16 卸载字节的 **33.1%**），导致原版论文 `adacode_topk` 在 **24 / 24 层全部触发 Raw Fallback（1.000×）**，全局可卸载 BF16 压缩比跌至 **1.2143×**（32K 策略口径 **1.2144×**）；而修复窗口选择后的 `contiguous_opt`/`zero_aware` 在 `relu_act` 上达到 **1.714×**（池化 **1.702×**），将全局有效压缩比提升 **+0.242×** 至 **1.4559×**（32K 策略口径 **1.4561×**，容量降幅由 17.65% 增至 31.32%，扩大 **13.67 个百分点**；在 52% 零值的 C++ `relu_sparse` 中，`zero_aware` 更是以 **1.429×** 领先 `contiguous_opt` 1.243× 与 `adacode_topk` 0.999×）。",
-        "4. **非 Transformer 架构与混合精度暴露出 FP32 隐形流量瓶颈**：在 `Mamba-1.4B` 纯 PyTorch Selective Scan 训练中，83.5% 的唯一保存激活字节为 **FP32 跨时间步扫描隐状态**（40.19 GB / 48.13 GB），BF16 仅占 **16.5%** 且 `ssm_scan_proj` 指数熵达 `4.081 bit`（BF16 压缩比 `1.323×`）；即使在 `Qwen3-1.7B` 中，未融合 `Qwen3RMSNorm` 也保存了占 `norm` 总字节 66.7% 的 FP32 中间态。**Operator 融合与 FP32 压缩/消除必须与 BF16 Codec 协同设计。**",
-        "5. **多步漂移稳定且本地 C++17 并行解码可匹配中低速卸载流，但受制于 $(4+2/r)D$ DRAM 放大**：6–8 步真实训练内 KL 漂移不超过 **0.00445 bit**，Frozen Step-0 码本与 Oracle 几乎重合；Ryzen 7 9800X3D 上 C++17 单核编码 **1.11–1.92 GB/s**、4 线程并行解码 **5.25–8.48 GB/s**，工程部署必须配合策略级选择性卸载，避免无差别压缩引发 2.7× 主机 DRAM 流量放大。",
+        "2. **前向采样高估真实卸载压缩率——真实 `saved_tensors_hooks` 必须做字节加权与存储去重**：`Qwen3-0.6B`（`27.17%`）与 `Qwen3-1.7B`（前向 `28.42%`）的等权算子均值明显高于真实物理卸载流量（`Qwen3-1.7B` 16K 池化加权为 **`25.87%`**，32K 全量策略口径为 **`25.93%`**；`Granite-MoE-1B` 前向 `28.83%` → 真实 **`25.84%`**）。原因是真实卸载流量高度集中于 SwiGLU MLP 家族（4 类张量合计占 Qwen3-1.7B BF16 字节的 **63.2%**，其中 `mlp_gate_mul` 与 `mlp_down` 共占 **43.7%**）与 `moe_experts`（占 Granite-MoE BF16 字节的 **79.3%**），这些张量指数熵更高（`3.15–3.44 bit`）。",
+        "3. **官方 `adacode_topk` 在 ReLU 双峰分布上严重失效，`contiguous_opt`/`zero_aware` 提升至 31.31%**：在 `OPT-1.3B`（ReLU+LayerNorm）真实训练中，`relu_act`/`mlp_act_fn` 精确零值率高达 **96.28%–96.32%**（占全模型 BF16 卸载字节的 **33.1%**），导致原版论文 `adacode_topk` 在 **24 / 24 层全部触发 Raw Fallback（0.00%）**，全局可卸载 BF16 压缩率跌至 **17.65%**（32K 策略口径 **17.65%**）；而修复窗口选择后的 `contiguous_opt`/`zero_aware` 在 `relu_act` 上达到 **41.66%**（池化 **41.25%**），将全局有效压缩率提升 **+13.67 个百分点**至 **31.31%**（32K 策略口径 **31.32%**，从 17.65% 升至 31.32%；在 52% 零值的 C++ `relu_sparse` 中，`zero_aware` 更是以 **30.02%** 领先 `contiguous_opt` 19.55% 与 `adacode_topk` -0.10%）。",
+        "4. **非 Transformer 架构与混合精度暴露出 FP32 隐形流量瓶颈**：在 `Mamba-1.4B` 纯 PyTorch Selective Scan 训练中，83.5% 的唯一保存激活字节为 **FP32 跨时间步扫描隐状态**（40.19 GB / 48.13 GB），BF16 仅占 **16.5%** 且 `ssm_scan_proj` 指数熵达 `4.081 bit`（BF16 压缩率 `24.42%`）；即使在 `Qwen3-1.7B` 中，未融合 `Qwen3RMSNorm` 也保存了占 `norm` 总字节 66.7% 的 FP32 中间态。**Operator 融合与 FP32 压缩/消除必须与 BF16 Codec 协同设计。**",
+        "5. **多步漂移稳定且本地 C++17 并行解码可匹配中低速卸载流，但受制于 $(6-2p)D$ DRAM 放大**：6–8 步真实训练内 KL 漂移不超过 **0.00445 bit**，Frozen Step-0 码本与 Oracle 几乎重合；Ryzen 7 9800X3D 上 C++17 单核编码 **1.11–1.92 GB/s**、4 线程并行解码 **5.25–8.48 GB/s**，工程部署必须配合策略级选择性卸载，避免无差别压缩引发 2.7× 主机 DRAM 流量放大。",
         "",
         "### 1.1 AdaCode 论文定位与动态数据压缩动机",
         "",
-        "AdaCode 论文题目为 *AdaCode: Adaptive Lossless Compression for BFloat16 KV Cache*（[EMNLP 2026](https://aclanthology.org/2026.emnlp-main.269/)，作者 Changshi Li、Peiyu Liu、Liang Chen、Yuyao Zhai、Jerry Zhijian Yang，开源实现见 [`lichangshiwhu/Adacode`](https://github.com/lichangshiwhu/Adacode)）。论文针对推理期 KV Cache 报告多模型平均压缩后容量为原始的 **71.78%**（按本仓库 `原始字节 / 压缩字节` 口径对应 **1.393×**，容量缩减 **28.22%**），恢复结果 100% bit-exact。",
+        "AdaCode 论文题目为 *AdaCode: Adaptive Lossless Compression for BFloat16 KV Cache*（[EMNLP 2026](https://aclanthology.org/2026.emnlp-main.269/)，作者 Changshi Li、Peiyu Liu、Liang Chen、Yuyao Zhai、Jerry Zhijian Yang，开源实现见 [`lichangshiwhu/Adacode`](https://github.com/lichangshiwhu/Adacode)）。论文针对推理期 KV Cache 报告多模型平均压缩后容量为原始的 **71.78%**（`压后 / 压前` 剩余占比），按本仓库唯一口径 `(1 - 压后 / 压前) × 100%` 对应压缩率 **28.22%**，恢复结果 100% bit-exact。",
         "",
         paper_table,
         "",
-        "> **口径说明**：AdaCode 原论文中的 Compression Ratio 定义为 `压缩后大小 / 原始大小`（越小越好）；本仓库与本文统一使用 `compression_ratio = 原始字节数 / 压缩后字节数`（越大越好），二者互为倒数。",
+        "> **口径说明（死限制）**：AdaCode 原论文中的 Compression Ratio 定义为 `压后 / 压前`（剩余占比，越小越好）；本仓库与本文统一使用唯一口径 **`压缩率 = (1 - 压后 / 压前) × 100%`**（越大越好，无压缩为 `0.00%`，膨胀为负值），见 [AGENTS.md](../../AGENTS.md)。",
         "",
-        "论文附录指出，不同浮点格式的算术平均无损容量缩减为 **BF16 26.78%**、FP16 7.85%、FP8 E4M3 8.27%、FP8 E5M2 20.01%。BF16 的 exponent 占总位宽的一半（8/16 bit），使得只针对指数域编码即可获得显著无损收益；同时，LongBench 实测 exception rate 约 3%–8%（中位数 <6%），在 3-bit 短码模型下对应 **1.423×–1.375×**，3-bit 在各层配置中占绝对主流。",
+        "论文附录指出，不同浮点格式的算术平均无损容量缩减为 **BF16 26.78%**、FP16 7.85%、FP8 E4M3 8.27%、FP8 E5M2 20.01%。BF16 的 exponent 占总位宽的一半（8/16 bit），使得只针对指数域编码即可获得显著无损收益；同时，LongBench 实测 exception rate 约 3%–8%（中位数 <6%），在 3-bit 短码模型下对应 **29.75%–27.25%**，3-bit 在各层配置中占绝对主流。",
         "",
         "自回归推理需要持续追加历史 token 的 KV Cache：",
         "",
@@ -1180,7 +1183,7 @@ def write_unified_report(
         "| code | `100` | `110` | `000` | `001` | `111` | `101` | `000` | `011` |",
         "| outlier rank | — | — | 0 | — | — | — | 1 | — |",
         "",
-        "主体指数流占 3 byte，异常流保存 `[119, 130]` 共 2 byte，`sign_mass` 流占 8 byte，合计 13 byte（原始 16 byte，不计 header 为 81.25%）。异常值的全局索引由 block 基址与块内前缀和计算：",
+        "主体指数流占 3 byte，异常流保存 `[119, 130]` 共 2 byte，`sign_mass` 流占 8 byte，合计 13 byte（原始 16 byte，不计 header 时压缩率为 **18.75%**，剩余占比 81.25%）。异常值的全局索引由 block 基址与块内前缀和计算：",
         "",
         r"$$Rank_i=\sum_{j=0}^{i-1}\mathbf{1}(c_j=0)$$",
         "",
@@ -1190,9 +1193,9 @@ def write_unified_report(
         "",
         "### 3.2 固定短码比特预算、12.5% 切换阈值与信息熵上限",
         "",
-        "忽略 header、block metadata 与对齐时，设连续短码位宽为 $k$、窗口外异常比例为 $q=(n-m)/n$，则平均 bits/value 为 $B(k,q)=8+k+8q$，压缩比为：",
+        "忽略 header、block metadata 与对齐时，设连续短码位宽为 $k$、窗口外异常比例为 $q=(n-m)/n$，则平均 bits/value 为 $B(k,q)=8+k+8q$，压缩率为：",
         "",
-        r"$$CR_{ideal}(k)=\frac{16}{8+k},\qquad CR(k,q)=\frac{16}{8+k+8q},\qquad CR_{entropy}=\frac{16}{8+H(E)}$$",
+        r"$$R_{ideal}(k)=\frac{8-k}{16}\times 100\%,\qquad R(k,q)=\frac{8-k-8q}{16}\times 100\%,\qquad R_{entropy}=\frac{8-H(E)}{16}\times 100\%$$",
         "",
         "当将短码从 $L$ 增至 $L+1$ 时，只有异常率下降超过 **12.5 个百分点**（$q_L - q_{L+1} > 1/8 = 12.5\\%$）才划算。这一解析阈值直接解释了为何 3-bit 在正常密集分布中占主导，而在 ReLU 96% 零值分布中会切换至 $k=1$（或 `zero_aware` $k=3$）。",
         "",
@@ -1221,7 +1224,7 @@ def write_unified_report(
         "",
         "### 5.1 `Qwen3-0.6B` CPU BF16 前向基线（完整保留）",
         "",
-        f"原始 `Qwen3-0.6B` 实验覆盖 **28 层、16 类 Operator、448 个 `(layer, operator)` 组合**（总采样 {base['raw_sample_mib']:.2f} MiB，压缩后 {base['compressed_mib']:.2f} MiB，占 **{base['compressed_over_raw_pct']:.2f}%**），三选择器结果分别为 `adacode_topk` **{base['adacode_topk_cr']:.4f}×**、`contiguous_opt` **{base['contiguous_opt_cr']:.4f}×**、`zero_aware` **{base['zero_aware_cr']:.4f}×**（448/448 bit-exact，0 Raw Fallback，其中 3-bit 占 {base['nbits_3_count']} 个、4-bit 占 {base['nbits_4_count']} 个）。",
+        f"原始 `Qwen3-0.6B` 实验覆盖 **28 层、16 类 Operator、448 个 `(layer, operator)` 组合**（总采样 {base['raw_sample_mib']:.2f} MiB，压缩后 {base['compressed_mib']:.2f} MiB，压缩率 **{100.0 - base['compressed_over_raw_pct']:.2f}%**），三选择器结果分别为 `adacode_topk` **{_rate_pct(base['adacode_topk_cr']):.2f}%**、`contiguous_opt` **{_rate_pct(base['contiguous_opt_cr']):.2f}%**、`zero_aware` **{_rate_pct(base['zero_aware_cr']):.2f}%**（448/448 bit-exact，0 Raw Fallback，其中 3-bit 占 {base['nbits_3_count']} 个、4-bit 占 {base['nbits_4_count']} 个）。",
         "",
         "![Qwen3-0.6B operator compression](../assets/qwen3_operator_compression.svg)",
         "",
@@ -1237,8 +1240,8 @@ def write_unified_report(
         "",
         q06_q17_table,
         "",
-        "- **前向视角的一致性**：`Qwen3-1.7B` 在前向 448 个节点上的总压缩比为 **1.3970×**（略高于 0.6B 的 **1.3731×**），且算子相对排序保持高度稳定——`k_norm`（`1.331×`）与 `mlp_act`（`1.344×`）依然是最难压缩的算子，而 `attention_out`（`1.414×`）与残差流保持在 `~1.40×` 以上；局部相邻余弦仍无法单独预测压缩比（`k_norm` 在 0.6B/1.7B 上均具有高局部余弦但偏低的可压缩性）。",
-        "- **为什么真实 `saved_tensors_hooks` 压缩比从 `1.3970×` 降至 `1.3489×`？** 前向等权均值中，4 个小张量/残差规范节点与 MLP 节点权重相同；但在真实 `saved_tensors_hooks` 中，**SwiGLU MLP 家族占据去重 BF16 总字节的 63.2%**（其中 `mlp_gate_mul` 单项占 29.2% / `H=3.150 bit` / `1.323×`，`mlp_down` 占 14.6% / `H=3.444 bit` / `1.314×`），加上 `attn_core`（14.6% / `H=3.370 bit` / `1.326×`），直接把真实物理卸载流量加权压缩比拉低至 **1.3489×**（16K 池化口径，32K 全量策略口径为 **1.3500×**）。此外，未融合的 `Qwen3RMSNorm` 产生大量 FP32 中间张量（`3,333.8 MB` FP32 vs `1,660.9 MB` BF16）。",
+        "- **前向视角的一致性**：`Qwen3-1.7B` 在前向 448 个节点上的总压缩率为 **28.42%**（略高于 0.6B 的 **27.17%**），且算子相对排序保持高度稳定——`k_norm`（`24.9%`）与 `mlp_act`（`25.6%`）依然是最难压缩的算子，而 `attention_out`（`29.3%`）与残差流保持在 `~28.6%` 以上；局部相邻余弦仍无法单独预测压缩率（`k_norm` 在 0.6B/1.7B 上均具有高局部余弦但偏低的可压缩性）。",
+        "- **为什么真实 `saved_tensors_hooks` 压缩率从 `28.42%` 降至 `25.87%`？** 前向等权均值中，4 个小张量/残差规范节点与 MLP 节点权重相同；但在真实 `saved_tensors_hooks` 中，**SwiGLU MLP 家族占据去重 BF16 总字节的 63.2%**（其中 `mlp_gate_mul` 单项占 29.2% / `H=3.150 bit` / `24.4%`，`mlp_down` 占 14.6% / `H=3.444 bit` / `23.9%`），加上 `attn_core`（14.6% / `H=3.370 bit` / `24.6%`），直接把真实物理卸载流量加权压缩率拉低至 **25.87%**（16K 池化口径，32K 全量策略口径为 **25.93%**）。此外，未融合的 `Qwen3RMSNorm` 产生大量 FP32 中间张量（`3,333.8 MB` FP32 vs `1,660.9 MB` BF16）。",
         "",
         "---",
         "",
@@ -1255,21 +1258,21 @@ def write_unified_report(
         "![OPT-1.3B ReLU ablation](../assets/relu_zero_aware_ablation.svg)",
         "",
         "1. **96.32% 零值峰与逾百个稀疏/空指数桶断崖**：`OPT-1.3B` 在全连接层使用经典 **ReLU**，前向 `relu_act` 零值率高达 **96.28%**（`saved_tensors` `mlp_act_fn` 达 **96.32%**），且精确零值位于 `exp=0`，非零激活集中在 `exp=120..127`，中间 `exp=1..101` 严格为空（`102..119` 仅有极少尾值）。",
-        "2. **原版 `adacode_topk` 的结构性缺陷暴露无遗**：`adacode_topk` 按全局频次取 Top-$K$ 并以 `max(topk)` 作为连续窗口右边界（例如 126），导致实际编码窗口落在 `[120, 126]`，**完全遗漏了占比 96.32% 的 `exp=0` 主峰**！结果 `OPT-1.3B` 在 **`relu_act` 的全部 24 层 100% 触发 Raw Fallback（1.000×）**，拖累全模型 `saved_tensors` 有效压缩比跌至 **1.2143×**（32K 策略口径 **1.2144×**）。",
+        "2. **原版 `adacode_topk` 的结构性缺陷暴露无遗**：`adacode_topk` 按全局频次取 Top-$K$ 并以 `max(topk)` 作为连续窗口右边界（例如 126），导致实际编码窗口落在 `[120, 126]`，**完全遗漏了占比 96.32% 的 `exp=0` 主峰**！结果 `OPT-1.3B` 在 **`relu_act` 的全部 24 层 100% 触发 Raw Fallback（0.00%）**，拖累全模型 `saved_tensors` 有效压缩率跌至 **17.65%**（32K 策略口径 **17.65%**）。",
         "3. **`contiguous_opt` 与 `zero_aware` 的双重优势**：",
-        "   - 在 `OPT-1.3B`（96.3% 极端稀疏）上，`contiguous_opt` 通过滑动搜索发现 `k=1` 窗口 `[0, 0]` 即可覆盖 96.3% 元素（仅 3.7% 异常值），达到 **1.714×**（`saved_tensors` 16K 池化 **1.702×**），将全局 BF16 压缩比从 `1.2143×` 提升 **+0.242×** 至 **1.4559×**（32K 策略口径 **1.4561×**，容量降幅扩大 **13.67 个百分点**）。",
-        "   - 在零值率处于中等区间（如 C++ 基准 `relu_sparse` 的 **52.0% 零值 + 48.0% 正态非零主峰**）时，仅靠单一连续窗口 `contiguous_opt`（1b=1.243×）会丢失整片非零峰，唯有 **`zero_aware`（`code=1` 保留给 `exp=0`，剩余码字覆盖非零主峰）能够同时覆盖双峰，达到 1.429×**（`adacode_topk` 在该场景同样崩溃至 `RAW 0.999×`）。",
+        "   - 在 `OPT-1.3B`（96.3% 极端稀疏）上，`contiguous_opt` 通过滑动搜索发现 `k=1` 窗口 `[0, 0]` 即可覆盖 96.3% 元素（仅 3.7% 异常值），达到 **41.7%**（`saved_tensors` 16K 池化 **41.2%**），将全局 BF16 压缩率从 `17.65%` 提升 **+13.67 个百分点**至 **31.31%**（32K 策略口径 **31.32%**）。",
+        "   - 在零值率处于中等区间（如 C++ 基准 `relu_sparse` 的 **52.0% 零值 + 48.0% 正态非零主峰**）时，仅靠单一连续窗口 `contiguous_opt`（1b=19.5%）会丢失整片非零峰，唯有 **`zero_aware`（`code=1` 保留给 `exp=0`，剩余码字覆盖非零主峰）能够同时覆盖双峰，达到 30.0%**（`adacode_topk` 在该场景同样崩溃至 `RAW -0.1%`）。",
         "",
         "### 6.3 稀疏 MoE（`Granite-3.1-1B-A400M`）与 Selective SSM（`Mamba-1.4B`）独特规律",
         "",
-        "- **Sparse MoE（32 Experts, Top-8）的极化结构**：Router 权重输出（`moe_router_weights`）因 Softmax 高度集中，指数熵仅 **1.455 bit**（Range-7 覆盖率 **1.000**，AdaCode 高达 **1.543×**）；但 Router 张量字节微不足道。相反，经过 Token Permutation 与 Top-8 路由复制后的 **`moe_experts` 占据全模型去重 BF16 激活的 79.3%**（连同 `mlp_act_fn` 共 **89.6%**），其指数熵升至 **3.252 bit**，压缩比降至 **1.335×**——这从真实数据层面解释了为何 Megatron-Core 专门针对 `expert_fc1` / `moe_act` 提供细粒度卸载开关。",
-        "- **Selective SSM（Mamba-1.4B）的循环状态与混合精度挑战**：前向节点上看，Mamba 的 `norm`（`1.421×`）、`in_proj`（`1.418×`）、`out_proj`（`1.406×`）均可获得高压缩比；但在未安装融合 CUDA Scan 内核的纯 PyTorch 训练实现中，`MambaMixer` 沿时间步循环展开并把每步状态保存在 `ssm_scan_proj` 中，导致 **83.5% 的唯一保存字节是 FP32（40,185.5 MB）**，且混合在 `ssm_scan_proj` 中的 BF16 张量（`x_proj`/`dt_proj`/输出等跨越极宽尺度）全量直方图指数熵高达 **4.081 bit**（对应理论固定窗上限 **1.273×**、熵上限 **1.324×**，池化采样 AdaCode 实测 `1.320×`）。",
+        "- **Sparse MoE（32 Experts, Top-8）的极化结构**：Router 权重输出（`moe_router_weights`）因 Softmax 高度集中，指数熵仅 **1.455 bit**（Range-7 覆盖率 **1.000**，AdaCode 高达 **35.2%**）；但 Router 张量字节微不足道。相反，经过 Token Permutation 与 Top-8 路由复制后的 **`moe_experts` 占据全模型去重 BF16 激活的 79.3%**（连同 `mlp_act_fn` 共 **89.6%**），其指数熵升至 **3.252 bit**，压缩率降至 **25.1%**——这从真实数据层面解释了为何 Megatron-Core 专门针对 `expert_fc1` / `moe_act` 提供细粒度卸载开关。",
+        "- **Selective SSM（Mamba-1.4B）的循环状态与混合精度挑战**：前向节点上看，Mamba 的 `norm`（`29.6%`）、`in_proj`（`29.5%`）、`out_proj`（`28.9%`）均可获得高压缩率；但在未安装融合 CUDA Scan 内核的纯 PyTorch 训练实现中，`MambaMixer` 沿时间步循环展开并把每步状态保存在 `ssm_scan_proj` 中，导致 **83.5% 的唯一保存字节是 FP32（40,185.5 MB）**，且混合在 `ssm_scan_proj` 中的 BF16 张量（`x_proj`/`dt_proj`/输出等跨越极宽尺度）全量直方图指数熵高达 **4.081 bit**（对应理论固定窗上限 **21.4%**、熵上限 **24.5%**，池化采样 AdaCode 实测 `24.2%`）。",
         "",
         "### 6.4 跨架构层深演化特征",
         "",
         "![Layer depth and drift](../assets/training_drift_and_layers.svg)",
         "",
-        "所有 4 类架构均呈现**“浅层/首层更易压缩、中深层熵略升后趋稳”**的一致趋势：`Qwen3-0.6B` 第 0–2 层为 `1.393×–1.406×`、中段 L3–26 落于 `1.365×–1.377×`，`Qwen3-1.7B` 第 0–2 层为 `1.401×–1.403×`、后续层稳定在 `1.390×–1.401×`；`OPT-1.3B` 因每层都有 ReLU 96% 零值，整条层曲线抬升至 `~1.43×–1.45×`；`Granite-MoE` 24 层全程平稳在 `1.40×–1.41×`；`Mamba-1.4B` 48 层在 `1.40×–1.42×` 间保持窄带波动。总体上，**算子间差异（`1.31×–1.71×`）依然远大于层间差异（约 `0.01×–0.04×`）**。",
+        "所有 4 类架构均呈现**“浅层/首层更易压缩、中深层熵略升后趋稳”**的一致趋势：`Qwen3-0.6B` 第 0–2 层为 `28.2%–28.9%`、中段 L3–26 落于 `26.7%–27.4%`，`Qwen3-1.7B` 第 0–2 层为 `28.6%–28.7%`、后续层稳定在 `28.1%–28.6%`；`OPT-1.3B` 因每层都有 ReLU 96% 零值，整条层曲线抬升至 `~30.1%–31.0%`；`Granite-MoE` 24 层全程平稳在 `28.6%–29.1%`；`Mamba-1.4B` 48 层在 `28.6%–29.6%` 间保持窄带波动。总体上，**算子间差异（`23.7%–41.5%`）依然远大于层间差异（约 `0.5–2.1` 个百分点）**。",
         "",
         "---",
         "",
@@ -1292,8 +1295,8 @@ def write_unified_report(
         policy_table,
         "",
         "从策略表可以看出两个关键工程规律：",
-        "1. **“重计算简单算子 + 卸载重算子”策略（`SAC + Heavy Offload`）会温和拉低剩余卸载流的压缩比**：在 `Qwen3-1.7B` 上，选择性重计算丢弃了较易压缩的 `norm`（`1.397×`）和 `mlp_act_fn`（`1.409×`），使留给 CPU Offload 的 53.5% 字节压缩比从 `1.3500×` 降至 **`1.3270×`**；在 `Granite-MoE` 上，留下 81.9% 专家/GEMM 字节压缩比为 **`1.3370×`**。",
-        "2. **`OPT-1.3B` 中 `ReluBackward0` 与 `fc2` 输入共享的特殊红利**：在 `OPT-1.3B` 中，`ReluBackward0` 已经把 `relu_out`（1,610.6 MB，`1.702×`）保存下来，因此 `fc2` 无需额外空间即可直接复用。如果采用“重计算 `ReLU`、只保 `attn_qkv + fc1` 输入”的策略，卸载量仅剩 16.6%（805.3 MB，`1.4035×`）；而若直接卸载 `fc2` 输入 `relu_out` 以避免重计算 `fc1 + ReLU`，则目标卸载字节为 2,415.9 MB（占 BF16 49.7%），有效压缩比高达 **`1.590×`**（32K 样本精确值为 `1.5896×`）！",
+        "1. **“重计算简单算子 + 卸载重算子”策略（`SAC + Heavy Offload`）会温和拉低剩余卸载流的压缩率**：在 `Qwen3-1.7B` 上，选择性重计算丢弃了较易压缩的 `norm`（`28.4%`）和 `mlp_act_fn`（`29.0%`），使留给 CPU Offload 的 53.5% 字节压缩率从 `25.93%` 降至 **`24.64%`**；在 `Granite-MoE` 上，留下 81.9% 专家/GEMM 字节压缩率为 **`25.21%`**。",
+        "2. **`OPT-1.3B` 中 `ReluBackward0` 与 `fc2` 输入共享的特殊红利**：在 `OPT-1.3B` 中，`ReluBackward0` 已经把 `relu_out`（1,610.6 MB，`41.2%`）保存下来，因此 `fc2` 无需额外空间即可直接复用。如果采用“重计算 `ReLU`、只保 `attn_qkv + fc1` 输入”的策略，卸载量仅剩 16.6%（805.3 MB，`28.75%`）；而若直接卸载 `fc2` 输入 `relu_out` 以避免重计算 `fc1 + ReLU`，则目标卸载字节为 2,415.9 MB（占 BF16 49.7%），有效压缩率高达 **`37.1%`**（32K 样本精确值为 `37.09%`）！",
         "",
         "---",
         "",
@@ -1302,25 +1305,25 @@ def write_unified_report(
         "### 8.1 AdaCode vs `HuffmanExpCodec` vs `BitPlaneCodec` vs 信息熵上限",
         "",
         "基于第 1 节汇总表与第 7 节明细表的横向对照（全部 100% Bit-Exact）：",
-        "- **`BitPlaneCodec`（1.193×–1.378×）**：在稠密平滑激活上明显落后于 AdaCode 与 Huffman（Qwen3 `1.193×`、Granite `1.201×`、Mamba `1.199×`），仅在 96.3% 全零的 OPT 上因大量 `ALL_0` 位平面升至 `1.378×`（仍低于 AdaCode `1.456×`）。",
-        "- **`AdaCode (contiguous_opt/zero_aware)`（1.323×–1.456×）vs `HuffmanExpCodec`（1.384×–1.515×）**：AdaCode 仅需固定长度算术偏移减法与字节对齐 Lane 打包，在 Qwen3 / Granite / OPT 上以 **约 4–6 个百分点的理论熵隙代价**（例如 Qwen3 `1.349×` vs Huffman `1.419×` vs 理想熵上限 `1.439×`），换取了彻底消除变长位流串行依赖与 256 项 Huffman 建表开销的硬件/SIMD 并行性。",
+        "- **`BitPlaneCodec`（16.2%–27.4%）**：在稠密平滑激活上明显落后于 AdaCode 与 Huffman（Qwen3 `16.2%`、Granite `16.7%`、Mamba `16.6%`），仅在 96.3% 全零的 OPT 上因大量 `ALL_0` 位平面升至 `27.4%`（仍低于 AdaCode `31.3%`）。",
+        "- **`AdaCode (contiguous_opt/zero_aware)`（24.4%–31.3%）vs `HuffmanExpCodec`（27.7%–34.0%）**：AdaCode 仅需固定长度算术偏移减法与字节对齐 Lane 打包，在 Qwen3 / Granite / OPT 上仅落后 `HuffmanExpCodec` **约 2.7–3.7 个百分点**（例如 Qwen3 `25.9%` vs Huffman `29.5%` vs 理想熵上限 `30.5%`，距熵上限约 4.6 个百分点），换取了彻底消除变长位流串行依赖与 256 项 Huffman 建表开销的硬件/SIMD 并行性。",
         "",
         "### 8.2 多步训练分布漂移与 `AdaCodeOnlineAdjuster` 跟踪",
         "",
         drift_table,
         "",
-        "在 6–8 步真实全参 `SGD` 训练中，各模型相对于 Step-0 指数分布的加权 KL 散度 $D_{\\text{KL}}(Q_t \\| P_0)$ 均保持在 **0.00006 – 0.00445 bit** 的极低水平：全过程所有中间步的 Step-0 冻结码本与 Oracle 最大差值仅 **0.00204×**，且训练末步差距收敛至 **0.00041× 以内**。这意味着在常规小步长微调窗口内，**按 Operator 离线/首步校准的码本可直接跨多步复用**；同时保留 `AdaCodeOnlineAdjuster`（每 $K$ 步周期检查 + 异常率超阈值触发）与块头 `codebook_version` 仍可在长训学习率爬坡或分布突变时提供兜底保护。",
+        "在 6–8 步真实全参 `SGD` 训练中，各模型相对于 Step-0 指数分布的加权 KL 散度 $D_{\\text{KL}}(Q_t \\| P_0)$ 均保持在 **0.00006 – 0.00445 bit** 的极低水平：全过程所有中间步的 Step-0 冻结码本与 Oracle 最大差值不超过 **0.12 个百分点**，且训练末步差距收敛至 **0.02 个百分点以内**。这意味着在常规小步长微调窗口内，**按 Operator 离线/首步校准的码本可直接跨多步复用**；同时保留 `AdaCodeOnlineAdjuster`（每 $K$ 步周期检查 + 异常率超阈值触发）与块头 `codebook_version` 仍可在长训学习率爬坡或分布突变时提供兜底保护。",
         "",
-        "### 8.3 本地 Ryzen 7 9800X3D C++17 吞吐实测与 $(4 + 2/r)D$ DRAM 带宽分析",
+        "### 8.3 本地 Ryzen 7 9800X3D C++17 吞吐实测与 $(6 - 2p)D$ DRAM 带宽分析",
         "",
         f"在本地 **{bench['cpu_model']}** 上运行 `native/bench/bench_adacode`（{bench['buffer_mib']} MiB 缓冲，{bench['iters']} 次迭代，全 `PASS`）：",
         "",
         bench_table,
         "",
-        "将本地实测数据代入本仓库 WP0 流量放大模型（[background_and_algorithm.md](../design/background_and_algorithm.md)）：CPU 侧软件压缩每个大小为 $D$ 的张量会产生 **$(4 + 2/r)D$** 的总主机 DRAM 访问流量（D2H 写 $D$ + CPU 编码读 $D$ 写 $D/r$ + CPU 解码读 $D/r$ 写 $D$ + H2D 读 $D$）。",
-        "- 以 `swiglu`（`contiguous_opt`, $r=1.394\\times$）为例：单核编码 **1.51 GB/s**、单核解码 **1.97 GB/s**、4 线程并行解码 **7.08 GB/s**；主机 DRAM 总流量放大为 **$5.43D$**（为原始 Offload $2D$ 的 **2.72×**）。",
-        "- 以 `relu_sparse`（`zero_aware`, $r=1.429\\times$）为例：4 线程并行解码达 **8.48 GB/s**，对比 `adacode_topk` 回退至 Raw（$r=0.999\\times$）实现了真正的容量缩减与高吞吐。",
-        "- **系统启示**：对于单卡 PCIe 异步卸载流（若平均卸载速率在几 GB/s 到十几 GB/s 量级），8 核 Ryzen 7 9800X3D 配合 SIMD 向量化完全可以跟上编解码吞吐；但在多卡高并发或 NVLink-C2C（数百 GB/s）平台上，必须采用 **“仅对长生命周期重算子选择性压缩 + 动态 Raw Fallback + Decode 严格抢占 Encode”**，防止 $(4+2/r)D$ 击穿主机内存通道带宽上限。",
+        "将本地实测数据代入本仓库 WP0 流量放大模型（[background_and_algorithm.md](../design/background_and_algorithm.md)）：设压缩率 $p = 1 - C/D$，CPU 侧软件压缩每个大小为 $D$ 的张量会产生 **$(6 - 2p)D$** 的总主机 DRAM 访问流量（D2H 写 $D$ + CPU 编码读 $D$ 写 $(1-p)D$ + CPU 解码读 $(1-p)D$ 写 $D$ + H2D 读 $D$）。",
+        "- 以 `swiglu`（`contiguous_opt`, 压缩率 $p=28.3\\%$）为例：单核编码 **1.51 GB/s**、单核解码 **1.97 GB/s**、4 线程并行解码 **7.08 GB/s**；主机 DRAM 总流量放大为 **$5.43D$**（为原始 Offload $2D$ 的 **2.72×**）。",
+        "- 以 `relu_sparse`（`zero_aware`, 压缩率 $p=30.0\\%$）为例：4 线程并行解码达 **8.48 GB/s**，对比 `adacode_topk` 回退至 Raw（压缩率 $p=-0.1\\%$）实现了真正的容量缩减与高吞吐。",
+        "- **系统启示**：对于单卡 PCIe 异步卸载流（若平均卸载速率在几 GB/s 到十几 GB/s 量级），8 核 Ryzen 7 9800X3D 配合 SIMD 向量化完全可以跟上编解码吞吐；但在多卡高并发或 NVLink-C2C（数百 GB/s）平台上，必须采用 **“仅对长生命周期重算子选择性压缩 + 动态 Raw Fallback + Decode 严格抢占 Encode”**，防止 $(6-2p)D$ 击穿主机内存通道带宽上限。",
         "",
         "---",
         "",
@@ -1329,7 +1332,7 @@ def write_unified_report(
         "1. **用 `contiguous_opt` + `zero_aware` 全面替代原版 `adacode_topk`**：ReLU 等零值双峰算子在真实模型中广泛存在，原版 Top-K 选窗会直接引发 Raw Fallback 崩溃；精确 $O(256)$ 滑动窗口配合 `zero_aware` 在仅增加 1 bit flag 的前提下彻底消除该盲区。",
         "2. **按 Operator 与框架卸载策略联合配置，而非整模型一刀切**：优先对 `mlp_gate_mul`、`mlp_down`、`moe_experts`、`attn_qkv_proj` 与 `attn_core` 等大字节高重算成本算子分配独立码本；对于短生命周期或高熵张量（如未融合的 `ssm_scan_proj`）保留异常率监控与 `nbits=0` Raw Fallback。",
         "3. **先算子融合与低精度状态化，再做无损压缩**：`Qwen3RMSNorm` 与纯 PyTorch `Mamba` Scan 暴露出未融合实现会产生 **37%–83%** 的 FP32 隐形激活流量。生产系统应优先启用融合 RMSNorm/Triton Scan 内核把激活收束至 BF16，再叠加 AdaCode 压缩。",
-        "4. **硬件/DMA 压缩路径的天然优势**：若将 AdaCode 从 CPU 软件侧前移至 DMA 引擎或内存控制器（HHA-MC），主机 DRAM 流量从 **$(4+2/r)D$** 骤降至 **$(2/r)D$**（甚至同步压缩 PCIe 流量），不再消耗 CPU 核数；块头 `codebook_version`、`offset`、`nbits` 与 `block_base` 前缀和设计可直接复用。",
+        "4. **硬件/DMA 压缩路径的天然优势**：若将 AdaCode 从 CPU 软件侧前移至 DMA 引擎或内存控制器（HHA-MC），主机 DRAM 流量从 **$(6-2p)D$** 骤降至 **$2(1-p)D$**（甚至同步压缩 PCIe 流量），不再消耗 CPU 核数；块头 `codebook_version`、`offset`、`nbits` 与 `block_base` 前缀和设计可直接复用。",
         "",
         "---",
         "",
@@ -1337,7 +1340,7 @@ def write_unified_report(
         "",
         "### 10.1 总结论",
         "1. **场景与卸载对象**：GPU→CPU Activation Offload 在长上下文、流水线早期 Stage、MoE、NVLink-C2C 超节点及显存受限微调场景具有清晰工程价值；卸载目标正从粗粒度整层向 `core_attn`、`attn_proj`、`mlp_fc1/gate/up/down`、`expert_fc1/moe_act` 与 Checkpoint 层边界聚焦。",
-        "2. **真实工作点**：在 RTX 5070 Ti 真机全参训练下，物理存储去重后的 BF16 真实激活 AdaCode 压缩比工作在 **1.32×–1.46×**（`Qwen3-1.7B` **1.349×**、`Granite-MoE-1B` **1.349×**、`Mamba-1.4B` **1.323×**、`OPT-1.3B` **`1.456×`**），且 100% 样本通过 uint16 bit-exact 校验。",
+        "2. **真实工作点**：在 RTX 5070 Ti 真机全参训练下，物理存储去重后的 BF16 真实激活 AdaCode 压缩率工作在 **24.4%–31.3%**（`Qwen3-1.7B` **25.9%**、`Granite-MoE-1B` **25.8%**、`Mamba-1.4B` **24.4%**、`OPT-1.3B` **`31.3%`**），且 100% 样本通过 uint16 bit-exact 校验。",
         "3. **关键方法论修正**：`saved_tensors_hooks` 字节加权与存储去重修正了前向等权采样的高估偏差；`contiguous_opt` / `zero_aware` 修复了官方 `adacode_topk` 在 ReLU 双峰分布上的崩溃问题。",
         "",
         "### 10.2 可复现实验命令",

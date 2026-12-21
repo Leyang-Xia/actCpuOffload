@@ -51,16 +51,16 @@
 - **Stage 4（结果汇总与上报）**：
   - 运行 `PYTHONPATH=src python3 experiments/ascend_qwen3vl_swapcore/scripts/04_parse_ab_results.py --baseline <base> --compressed <comp> --output-md <md> --output-json <json>`，并严格按《运行阶段与异常反馈报告模板》输出完整汇报。
 
-### 三、七条绝对操作红线（违者立即停止并报错）
+### 三、九条绝对操作红线（违者立即停止并报错）
 1. **禁止修改原容器**：严禁向正在/曾经跑通基线的原容器执行 `pip install`、改源码或重启。
-2. **禁止伪造或补全任何指标**：所有耗时、压缩比、显存/DRAM、RSS、Loss 数字必须来自命令原始输出；未测出的项必须写 `N/A`，禁止估算或美化。
+2. **禁止伪造或补全任何指标**：所有耗时、压缩率、显存/DRAM、RSS、Loss 数字必须来自命令原始输出；未测出的项必须写 `N/A`，禁止估算或美化。
 3. **禁止跳过门禁**：Stage 1 未全绿前禁止修改 `MindSpeed-MM`；Stage 2 未跑通 `NON_MEGATRON=true` 基线前禁止启动 Stage 3 压缩对照。
 4. **禁止跨容器拷贝 `libact_codec.so`**：必须在当前 `dev` 容器内用本地工具链重新编译，避免 `glibc` / `libstdc++` ABI 不兼容；如需显式定位库文件，使用 `ACT_CODEC_LIB_PATH`。
 5. **禁止猜测行号修改 MindSpeed-MM**：改代码前必须先运行 `02_inspect_mindspeed_mm.py` 并把真实符号与行号贴入报告。
 6. **禁止混杂实验变量**：严禁在未说明的情况下同时改动 `CPUOffloadPolicy`、`AdamWSwap`、`OpReplay`、设备侧量化、`capacity_mb` 或 `codec_threads`。
 7. **禁止吞异常或篡改测试断言**：遇到报错或测试失败时，保留完整 Traceback 原文并立刻停止，按反馈模板上报。
-
 8. **禁止整仓混入 `MindSpeed-MM`**：保持双仓分离，仅通过 `experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py` 在独立 `MindSpeed-MM` 仓库的 `feat/swapcore-adacode-compression` 分支同步应用补丁（若内网版本有漂移，须先上报 `--status` 输出与 `git diff`，禁止自行盲改四文件后忽略 `manifest.json` 校验）。
+9. **死限制：压缩率唯一口径**：所有文档、报告、图表与反馈表格里的压缩率，**一律**使用 **`(1 - 压后大小 / 压前大小) × 100%`**（无压缩记 `0.00%`，膨胀记负百分比；有效压缩率压后大小必须计入 `allocated_bytes + metadata_bytes + raw_fallback_bytes`）。严禁使用 `压前 / 压后` 倍率（如 `1.35×`、`CR = 1.40x`、`压缩比`）或把剩余占比 `压后 / 压前`（如 `71.78%`）称作压缩率。详情见仓库根目录 [AGENTS.md](../../AGENTS.md)。
 
 ### 四、必须保留并归档的产物清单
 - `baseline_container_inspect.json` 与 `baseline_container_diff.txt`
@@ -183,14 +183,14 @@ done
 | 端到端 Loss（Step 0 / 末步） | `<值或 N/A>` | `<值或 N/A>` | `<delta 或 N/A>` |
 | 端到端 Grad-Norm（Step 0 / 末步） | `<值或 N/A>` | `<值或 N/A>` | `<delta 或 N/A>` |
 
-### 5.2 压缩结果分布与有效压缩比（仅 Treatment）
+### 5.2 压缩结果分布与有效压缩率（仅 Treatment，统一口径 `(1 - 压后 / 压前) × 100%`）
 | 指标项 | 实测值（或 N/A） |
 |---|---|
 | `compressed` 次数 / 字节占比 | `<...>` |
 | `fallback_unsupported` 次数 | `<...>` |
 | `fallback_insufficient_saving` 次数 | `<...>` |
 | `fallback_error` 次数 & `last_error` | `<...>` |
-| 裸 Payload CR vs **有效 CR（含 `allocated_bytes + metadata_bytes` 与回退字节）** | `<...>` |
+| 裸 Payload 压缩率 vs **有效压缩率（`(1 - (allocated_bytes + metadata_bytes + raw_fallback_bytes) / raw_bytes) × 100%`，膨胀记负值）** | `<...%>` |
 
 ### 5.3 主机内存峰值、滞留与独立进程 RSS
 | 指标项 | Baseline | Treatment (AdaCode) | 差值 |
