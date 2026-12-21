@@ -104,23 +104,30 @@ flowchart LR
 
 ## 3. MindSpeed MM SwapCore 四文件最小侵入改造蓝图
 
-### 3.1 为何必须先做 AST 巡检对齐，而非死板行号 Patch？
+### 3.1 为何采用双仓隔离 + AST 巡检对齐，而非整仓 Fork 或死板行号 Patch？
 
-内网容器中的 `MindSpeed-MM` 往往来自特定分支、镜像快照或补丁基线，其 `swap_core.py`、`slab_arena.py`、`swap_manager.py`、`act_stash.py`、`apply_features.py` 与 `feature_args.py` 的代码行号、枚举命名与辅助函数签名极易存在微调。如果直接依赖固定行号的 `git apply` 补丁：
+- **双仓隔离与补丁归档约定**：不要把 `MindSpeed-MM` 整仓 vendor/fork 进 `actCpuOffload`。保持两个独立仓库：在内网 `MindSpeed-MM` 仓库基于上传基线快照切出独立分支（如 `feat/swapcore-adacode-compression`）做四文件最小侵入修改，待 Stage 2.2 与 Stage 3 验证通过后，导出纯净 `git diff` 补丁归档至 `actCpuOffload/experiments/ascend_qwen3vl_swapcore/patches/`，避免巨型上游代码污染当前仓库并便于随版本升级重放。
+- **AST 巡检优先**：内网容器中的 `MindSpeed-MM` 往往来自特定分支、镜像快照或补丁基线，其 `swap_core.py`、`slab_arena.py`、`swap_manager.py`、`act_stash.py`、`apply_features.py` 与 `feature_args.py` 的代码行号、枚举命名与辅助函数签名极易存在微调。如果直接依赖固定行号的 `git apply` 补丁：
 
 1. 一旦上下文差 1–2 行，补丁直接冲突甚至错位插进错误分支；
-2. 难以第一时间发现目标版本里 `SwapHandle` 状态集合、`_wait_d2h` 是否仅做设备流同步、或 `SlabArena.__init__` 默认 `slab_size_mb` 的真实定义。
+2. 难以第一时间发现目标版本里 `SwapHandle` 状态集合、`_wait_d2h` 是否仅做设备流同步、或 `SlabArena` 与 `SwapPlanConfig` 的真实默认定义。
 
 因此，本方案强制采用 **“先 AST 巡检、再按精确符号接线”** 的工程范式：先运行 [02_inspect_mindspeed_mm.py](../../experiments/ascend_qwen3vl_swapcore/scripts/02_inspect_mindspeed_mm.py)（使用 Python `ast` 解析上述 6 个源码文件及 `tests/ut_fsdp/features/memory/{test_swap_core.py,test_slab_preallocation.py,test_act_stash.py}`），导出精确类/方法签名、起止行号与 `SwapHandle` 状态枚举后再对齐接线，同时在 [swap_core_sim.py](../../src/act_cpu_offload/ascend/swap_core_sim.py) 中提供完整可执行参考实现作为行为对照基线。
 
+> **内网 Stage 2.1 AST 审计实证摘要（已与真实上传快照对齐）**：
+> - `feature_args.py`：`SwapPlanConfig`（L26–97）默认 `capacity_mb=1024.0`、`enable_prefetch=True`、`cpu_arena_slab_size_mb: Optional[float] = 2048.0`，且上游已内建有损 `quantizer` 管线（`SwapHandle.quantizer/meta`、`QuantizerPlan`）与 transition-graph chain prefetch（说明 Phase B 异步化重点是“编解码与预解码异步”，而非从零搭预取）；
+> - `slab_arena.py`：`_DMA_ALIGN=512`，DDR 中间层为 frozen `TensorBuffer`（`slab_slice`、`restored`、`store_from`、`prepare_landing`、`load_into`），底层签名是 `SlabArena.__init__(slab_size_bytes: int = 50_000_000)`（L174）；`None` 按需模式在配置层，由 `SwapManager.get_cache()`（L67–77）映射到 `SlabArena.on_demand()`；
+> - `swap_manager.py`：步末入口为 `SwapManager.step_end() -> cache.clear()`（L101–104）；
+> - `swap_core.py`：`SwapState` 六态完备，`_wait_d2h`（L203–222）确认为纯设备流同步（`event.wait(stream)`），无主机同步。
+
 ### 3.2 四文件最小侵入改造与 `swap_core_sim.py` 对照表
 
-| MindSpeed MM 目标文件 | 最小侵入改造职责 | 参考实现对照（[ascend/](../../src/act_cpu_offload/ascend/__init__.py)） | 关键检查点（经 `02_inspect_mindspeed_mm.py` 确认） |
+| MindSpeed MM 目标文件 | 最小侵入改造职责（已对齐 Stage 2.1 真实 API） | 参考实现对照（[ascend/](../../src/act_cpu_offload/ascend/__init__.py)） | 关键检查点与强制约束（Stage 2.2） |
 |---|---|---|---|
-| **`feature_args.py`** | 解析 `features.activation_offload_plan` 下新增的 `cpu_compression` 子配置与 `cpu_arena_slab_size_mb`（支持 `null` 按需与 `2048` 标称块） | `SwapCodecConfig.from_dict()` | 保留现有 `impl: stash`、`capacity_mb`、`enable_prefetch` 字段默认兼容性，不破坏旧 YAML |
-| **`swap_manager.py`** | 在 SwapManager 初始化阶段实例化 `SwapCoreAdaCodeCodec`，按 `resolve_rank_safe_threads` 约束每 rank 线程数；步末调用 `mark_step_end()` 汇聚指标与释放状态 | `RefSwapManager` / `RefSwapCache` | 确保销毁或异常退出时幂等调用 `clear()` 与 `codec.close()` |
-| **`slab_arena.py`** | 保持 `slab_size_mb=None`（按需分配即释）与 `slab_size_mb=2048`（512B 对齐 bump + refcount 归零整块复用）双模式统计口径一致，暴露 `stats()` 监控空洞滞留 | `RefSlabArena` | 核实释放接口的 refcount 归零触发条件及大块（`> slab_size_bytes`）即时释放逻辑 |
-| **`swap_core.py`** | 在 `SwapHandle` 生命周期节点植入：<br>1) 打包 D2H 时 `compute_storage_window` + `extract_window_u8_view`；<br>2) D2H 落盘主机同步后 `compress_window` 并立即释放 `pinned_slot`；<br>3) `swap_in` 时分配 `h2d_staging_slot`、`decompress_into_window`、H2D + 主机同步后释放 staging 槽并恢复视图；<br>4) 支持 `evict_from_replicated`、`consume` 在途直用与幂等 `clear` | `RefSwapHandle` + `layout.py` + `swap_codec.py` | 核对 `_wait_d2h` 语义、D2H/H2D 事件主机同步点、非连续视图/非零 offset 还原 |
+| **`feature_args.py`** | 在 `SwapPlanConfig` 新增可选 `cpu_compression` 子配置与 validator（默认 `None`/关闭），保留 `cpu_arena_slab_size_mb: Optional[float] = 2048.0` | `SwapCodecConfig.from_dict()` | 显式校验 `cpu_compression.enabled=True` 时**禁用有损 `quantizer`**；对 Phase A 误留默认 `capacity_mb=1024.0` / `enable_prefetch=True` 发强告警或拒止保护 |
+| **`swap_manager.py`** | 在 `get_cache()` 中把 `cpu_arena_slab_size_mb=None` 映射至 `SlabArena.on_demand()`，并按 `resolve_rank_safe_threads` 注入 `SwapCoreAdaCodeCodec` | `RefSwapManager` / `RefSwapCache` | `step_end()` 严格按 **`cache.clear()` → `codec.mark_step_end()` → 输出 `SWAPCORE_METRICS: {...}` JSON** 顺序执行；`close()` 幂等释放 |
+| **`slab_arena.py`** | **不要**改动 `SlabArena.__init__(slab_size_bytes=...)` 签名为 `slab_size_mb`；为 `TensorBuffer` 增加纯值导出 `to_layout_desc()` 及按纯值布局重申 512B 对齐临时 `TensorBuffer` 的方法 | `RefSlabArena` + `TensorLayoutDesc` | **严禁**保留 `TensorBuffer` / `TensorBuffer.restored` 引用（防 `on_demand()` 锁页引用泄漏）；**严禁**将压缩后 DDR 字节混记进 `SlabArena.allocated_bytes`（`SlabArena` 仅记 pinned，`SwapCoreAdaCodeCodec.stats()` 独立记压缩 DDR） |
+| **`swap_core.py`** | 保持 `swap_out()` 异步进入 `D2H_IN_PROGRESS`；在 **`_wait_d2h(compress: bool = True)`** 中补 `host_synchronize_event(_d2h_event)` 后调用 `compress_window()` 并立即 `arena.free(_cpu_buf)` + `self._cpu_buf = None`；`swap_in()` / `_wait_h2d()` 走 `_h2d_staging_slot` 解压与主机同步释槽；保持 `evict_from_replicated`、`consume` 在途 `compress=False` 与幂等 `clear` | `RefSwapHandle` + `layout.py` + `swap_codec.py` | 调用 `compress_window(slab_slice, orig_dtype=..., ...)` 时**必须传原激活 dtype（如 `torch.bfloat16`），严禁传 `slab_slice.dtype`（若为 `uint8` 会导致 100% `fallback_unsupported`）**；核查 `get()` 在 `DDR_ONLY` 压缩态下不解引用 `_cpu_buf.restored`；异常时按 DMA 提交状态安全回收 `_h2d_staging_slot` 并保留 `_compressed_block` |
 
 ---
 
