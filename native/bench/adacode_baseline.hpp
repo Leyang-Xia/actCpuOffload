@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 
 // Exact unmodified copy of the original C++17 AdaCode implementation preserved
 // solely for differential correctness testing and before/after benchmarking.

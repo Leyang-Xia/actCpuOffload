@@ -1,0 +1,152 @@
+{
+ "raw_sha256": {
+  "Qwen3-1.7B": "79dffa409a0d5e9bec4307d5c9259fea4e33ec8c5477384a81172bbef39762d4",
+  "opt-1.3b": "650a5a4963b295cc7878d71f643c40f56189d723369d3a376df68b3ff267fe3e",
+  "granite-3.1-1b-a400m-base": "405426c65b9fa5f7ad0abec47bf40d00c2a6121a1923b110fec110856fe8a727"
+ },
+ "pre_sha256": {
+  "Qwen3-1.7B": "ff9583e5cd8f2148652a452934fb3e60070113e46092ac8afe9a065aaece4e0c",
+  "opt-1.3b": "ca0d3f1f2845b326b43093300dd8b4f36e621c44306a0e5084e6c9118ac78ba4",
+  "granite-3.1-1b-a400m-base": "440bd937045e757c79f38d25befcca3dc5b465332025c80e45c1ded51c096d50"
+ },
+ "lines": {
+  "Qwen3-1.7B": 3168,
+  "opt-1.3b": 1744,
+  "granite-3.1-1b-a400m-base": 2912
+ },
+ "isa_pivco_prims": {
+  "Qwen3-1.7B": {
+   "x86_avx2": 3168
+  },
+  "opt-1.3b": {
+   "x86_avx2": 1744
+  },
+  "granite-3.1-1b-a400m-base": {
+   "x86_avx2": 2912
+  }
+ },
+ "isa_other": {
+  "Qwen3-1.7B": {
+   "('x86-AVX2', 'x86-AVX2')": 3168
+  },
+  "opt-1.3b": {
+   "('x86-AVX2', 'x86-AVX2')": 1744
+  },
+  "granite-3.1-1b-a400m-base": {
+   "('x86-AVX2', 'x86-AVX2')": 2912
+  }
+ },
+ "protocol": {
+  "Qwen3-1.7B": {
+   "(1, 5, (1, 4), 'median')": 3168
+  },
+  "opt-1.3b": {
+   "(1, 5, (1, 4), 'median')": 1744
+  },
+  "granite-3.1-1b-a400m-base": {
+   "(1, 5, (1, 4), 'median')": 2912
+  }
+ },
+ "duplicates": {
+  "Qwen3-1.7B": 0,
+  "opt-1.3b": 0,
+  "granite-3.1-1b-a400m-base": 0
+ },
+ "lines_expected": {
+  "Qwen3-1.7B": 3168,
+  "opt-1.3b": 1744,
+  "granite-3.1-1b-a400m-base": 2912
+ },
+ "lines_ok": true,
+ "total_rows": 7824,
+ "isa_all_x86_avx2": true,
+ "pre_missing": 0,
+ "non_bf16_rows": 0,
+ "correctness": {
+  "pivco": {
+   "roundtrip_fail": 0,
+   "reuse_roundtrip_fail": 0,
+   "ident_1t4t_fail": 0,
+   "ident_missing": 0
+  },
+  "contig": {
+   "roundtrip_fail": 0,
+   "reuse_roundtrip_fail": 0,
+   "ident_1t4t_fail": 0,
+   "ident_missing": 0
+  },
+  "zero": {
+   "roundtrip_fail": 0,
+   "reuse_roundtrip_fail": 0,
+   "ident_1t4t_fail": 0,
+   "ident_missing": 0
+  }
+ },
+ "compressed_vs_preopt_zen45_full": {
+  "pivco": {
+   "n": 7824,
+   "comp_bytes_match": 7824,
+   "reuse_comp_bytes_match": 7824,
+   "reuse_measured_mismatch": 0,
+   "reuse_prior_applied_mismatch": 0,
+   "sum_comp_bytes_new": 14984174997,
+   "sum_comp_bytes_pre": 14984174997
+  },
+  "contig": {
+   "n": 7824,
+   "comp_bytes_match": 7824,
+   "reuse_comp_bytes_match": 7824,
+   "reuse_measured_mismatch": 0,
+   "reuse_prior_applied_mismatch": 0,
+   "sum_comp_bytes_new": 15807491251,
+   "sum_comp_bytes_pre": 15807491251
+  },
+  "zero": {
+   "n": 7824,
+   "comp_bytes_match": 7824,
+   "reuse_comp_bytes_match": 7824,
+   "reuse_measured_mismatch": 0,
+   "reuse_prior_applied_mismatch": 0,
+   "sum_comp_bytes_new": 15807490682,
+   "sum_comp_bytes_pre": 15807490682
+  }
+ },
+ "compressed_vs_preopt_avx2_sample": {
+  "n": 144,
+  "pivco": {
+   "comp_match": 144,
+   "reuse_match": 144
+  },
+  "contig": {
+   "comp_match": 144,
+   "reuse_match": 144
+  },
+  "zero": {
+   "comp_match": 144,
+   "reuse_match": 144
+  }
+ },
+ "pivco_reuse_split": {
+  "Qwen3-1.7B": {
+   "first_excluded": 8,
+   "refit": 2510,
+   "true_reuse": 650
+  },
+  "ALL": {
+   "first_excluded": 20,
+   "refit": 6050,
+   "true_reuse": 1754
+  },
+  "opt-1.3b": {
+   "first_excluded": 6,
+   "refit": 1318,
+   "true_reuse": 420
+  },
+  "granite-3.1-1b-a400m-base": {
+   "first_excluded": 6,
+   "refit": 2222,
+   "true_reuse": 684
+  }
+ },
+ "nonmeasured_with_nonzero_index": 0
+}

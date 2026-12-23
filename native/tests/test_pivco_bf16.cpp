@@ -1,0 +1,230 @@
+#include "act_codec/pivco_bf16.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#define REQUIRE(cond) \
+    do { \
+        if (!(cond)) { \
+            std::cerr << "Assertion failed at " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n"; \
+            std::exit(1); \
+        } \
+    } while (0)
+
+namespace {
+using namespace act_codec::pivco_bf16;
+
+void check_roundtrip(const std::vector<uint16_t>& input,
+                     const EncodeOptions& opts = EncodeOptions{},
+                     const Prior* prior = nullptr,
+                     size_t threads = 1) {
+    std::vector<uint8_t> encoded;
+    if (threads <= 1) encode(input.data(), input.size(), encoded, opts, prior);
+    else encode_parallel(input.data(), input.size(), encoded, threads, opts, prior);
+    REQUIRE(!encoded.empty());
+    std::vector<uint16_t> decoded;
+    Header hdr{};
+    bool ok = (threads <= 1)
+                  ? decode(encoded.data(), encoded.size(), decoded, &hdr)
+                  : decode_parallel(encoded.data(), encoded.size(), decoded, threads, &hdr);
+    REQUIRE(ok);
+    REQUIRE(hdr.num_elements == input.size());
+    REQUIRE(decoded == input);
+}
+
+std::vector<uint16_t> make_narrow_bf16(size_t n, uint8_t center_exp, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint16_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rng() % 1000;
+        uint8_t exp = center_exp;
+        if (r < 40) exp = static_cast<uint8_t>(center_exp - 2);
+        else if (r < 220) exp = static_cast<uint8_t>(center_exp - 1);
+        else if (r < 680) exp = center_exp;
+        else if (r < 920) exp = static_cast<uint8_t>(center_exp + 1);
+        else if (r < 985) exp = static_cast<uint8_t>(center_exp + 2);
+        else exp = static_cast<uint8_t>(center_exp + 6);
+        const uint16_t sign = static_cast<uint16_t>(rng() & 1u);
+        const uint16_t mant = static_cast<uint16_t>(rng() & 0x7Fu);
+        out[i] = static_cast<uint16_t>((sign << 15) | (static_cast<uint16_t>(exp) << 7) | mant);
+    }
+    return out;
+}
+
+std::vector<uint16_t> make_relu_bf16(size_t n, uint32_t zero_permille, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint16_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rng() % 1000;
+        if (r < zero_permille) {
+            out[i] = (r % 11 == 0) ? 0x8000u : 0x0000u;
+        } else {
+            const uint8_t exp = static_cast<uint8_t>(124 + (rng() % 7));
+            const uint16_t mant = static_cast<uint16_t>(rng() & 0x7Fu);
+            out[i] = static_cast<uint16_t>((static_cast<uint16_t>(exp) << 7) | mant);
+        }
+    }
+    return out;
+}
+
+void test_empty_and_tiny() {
+    check_roundtrip({});
+    for (size_t n : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{15}, size_t{16}, size_t{17},
+                     size_t{31}, size_t{32}, size_t{33}}) {
+        auto data = make_narrow_bf16(n, 127, static_cast<uint32_t>(100 + n));
+        EncodeOptions opts_fb; opts_fb.fallback_on_expansion = true;
+        check_roundtrip(data, opts_fb);
+        EncodeOptions opts_nofb; opts_nofb.fallback_on_expansion = false;
+        check_roundtrip(data, opts_nofb);
+    }
+}
+
+void test_all_65536_bf16_patterns() {
+    std::vector<uint16_t> all(65536);
+    for (uint32_t i = 0; i < 65536; ++i) all[i] = static_cast<uint16_t>(i);
+    EncodeOptions opts_nofb; opts_nofb.fallback_on_expansion = false; opts_nofb.block_size = 16384;
+    check_roundtrip(all, opts_nofb, nullptr, 1);
+    check_roundtrip(all, opts_nofb, nullptr, 4);
+    EncodeOptions opts_fb; opts_fb.fallback_on_expansion = true;
+    check_roundtrip(all, opts_fb, nullptr, 1);
+}
+
+void test_special_bf16_values() {
+    const std::vector<uint16_t> specials = {
+        0x0000u, 0x8000u, 0x0001u, 0x007Fu, 0x8001u, 0x807Fu, 0x0080u, 0x8080u,
+        0x3F80u, 0xBF80u, 0x7F7Fu, 0xFF7Fu, 0x7F80u, 0xFF80u, 0x7F81u, 0x7FC0u,
+        0x7FFFu, 0xFF81u, 0xFFC0u, 0xFFFFu};
+    std::vector<uint16_t> buf;
+    buf.reserve(specials.size() * 257 + 13);
+    for (size_t r = 0; r < 257; ++r) buf.insert(buf.end(), specials.begin(), specials.end());
+    for (size_t i = 0; i < 13; ++i) buf.push_back(specials[i]);
+    EncodeOptions opts; opts.fallback_on_expansion = false; opts.block_size = 1024;
+    check_roundtrip(buf, opts, nullptr, 1);
+    check_roundtrip(buf, opts, nullptr, 4);
+}
+
+void test_single_symbol_fast_path() {
+    std::vector<uint16_t> subnormals(4099);
+    for (size_t i = 0; i < subnormals.size(); ++i) {
+        subnormals[i] = static_cast<uint16_t>(((i & 1u) << 15) | (i & 0x7Fu));
+    }
+    std::vector<uint8_t> enc;
+    encode(subnormals.data(), subnormals.size(), enc);
+    std::vector<uint16_t> dec;
+    Header hdr{};
+    REQUIRE(decode(enc.data(), enc.size(), dec, &hdr));
+    REQUIRE(hdr.single_symbol());
+    REQUIRE(hdr.single_exp == 0);
+    REQUIRE(dec == subnormals);
+    REQUIRE(compression_rate_percent(subnormals.size() * 2, enc.size()) > 49.0);
+
+    std::vector<uint16_t> inf_nan(2051);
+    for (size_t i = 0; i < inf_nan.size(); ++i) {
+        inf_nan[i] = static_cast<uint16_t>(((i & 1u) << 15) | (0xFFu << 7) | (i & 0x7Fu));
+    }
+    encode(inf_nan.data(), inf_nan.size(), enc);
+    REQUIRE(decode(enc.data(), enc.size(), dec, &hdr));
+    REQUIRE(hdr.single_symbol());
+    REQUIRE(hdr.single_exp == 0xFFu);
+    REQUIRE(dec == inf_nan);
+}
+
+void test_parallel_and_block_sizes() {
+    auto data = make_relu_bf16(70003, 500, 42);
+    for (uint32_t bs : {uint32_t{64}, uint32_t{1024}, uint32_t{16384}, uint32_t{65535}}) {
+        EncodeOptions opts; opts.block_size = bs; opts.fallback_on_expansion = false;
+        std::vector<uint8_t> enc_st, enc_mt;
+        encode(data.data(), data.size(), enc_st, opts);
+        encode_parallel(data.data(), data.size(), enc_mt, 4, opts);
+        REQUIRE(enc_st == enc_mt);
+        std::vector<uint16_t> dec_st, dec_mt;
+        REQUIRE(decode(enc_st.data(), enc_st.size(), dec_st));
+        REQUIRE(decode_parallel(enc_mt.data(), enc_mt.size(), dec_mt, 4));
+        REQUIRE(dec_st == data);
+        REQUIRE(dec_mt == data);
+    }
+}
+
+void test_prior_and_stale_prior() {
+    auto train = make_narrow_bf16(32768, 127, 7);
+    Prior p = fit_prior(train.data(), train.size());
+    REQUIRE(p.num_symbols >= 2);
+    check_roundtrip(train, EncodeOptions{}, &p, 1);
+    auto shifted = train;
+    shifted[0] = 0x7F80u;
+    shifted[shifted.size() - 1] = 0xFF81u;
+    check_roundtrip(shifted, EncodeOptions{}, &p, 1);
+}
+
+void test_simd_vs_scalar_consistency() {
+    const std::string startup_backend = pivco_prims_backend_name();
+    auto data = make_narrow_bf16(50005, 126, 2026);
+    EncodeOptions opts; opts.fallback_on_expansion = false; opts.block_size = 16384;
+    std::vector<uint8_t> enc_default;
+    encode(data.data(), data.size(), enc_default, opts);
+
+    REQUIRE(select_pivco_prims_backend("scalar"));
+    REQUIRE(std::string(pivco_prims_backend_name()) == "scalar");
+    std::vector<uint8_t> enc_scalar;
+    encode(data.data(), data.size(), enc_scalar, opts);
+    REQUIRE(enc_default == enc_scalar);
+
+    std::vector<uint16_t> dec_by_scalar;
+    REQUIRE(decode(enc_default.data(), enc_default.size(), dec_by_scalar));
+    REQUIRE(dec_by_scalar == data);
+
+    REQUIRE(select_pivco_prims_backend(nullptr));
+    REQUIRE(std::string(pivco_prims_backend_name()) == startup_backend);
+    std::vector<uint16_t> dec_by_default;
+    REQUIRE(decode(enc_scalar.data(), enc_scalar.size(), dec_by_default));
+    REQUIRE(dec_by_default == data);
+}
+
+void test_corrupt_inputs_rejected() {
+    auto data = make_narrow_bf16(4096, 127, 99);
+    std::vector<uint8_t> enc;
+    EncodeOptions opts; opts.fallback_on_expansion = false;
+    encode(data.data(), data.size(), enc, opts);
+    std::vector<uint16_t> out;
+    REQUIRE(!decode(nullptr, 0, out));
+    REQUIRE(!decode(enc.data(), 10, out));
+    auto bad_magic = enc; bad_magic[0] = 'X';
+    REQUIRE(!decode(bad_magic.data(), bad_magic.size(), out));
+    auto bad_ver = enc; bad_ver[4] = 99;
+    REQUIRE(!decode(bad_ver.data(), bad_ver.size(), out));
+    auto bad_flags = enc; bad_flags[5] = 0xFF;
+    REQUIRE(!decode(bad_flags.data(), bad_flags.size(), out));
+    REQUIRE(!decode(enc.data(), enc.size() - 1, out));
+    auto trailing = enc; trailing.push_back(0xAA);
+    REQUIRE(!decode(trailing.data(), trailing.size(), out));
+}
+
+void test_compression_rate_formula() {
+    REQUIRE(std::fabs(compression_rate_percent(0, 0) - 0.0) < 1e-12);
+    REQUIRE(std::fabs(compression_rate_percent(1000, 625) - 37.5) < 1e-12);
+    REQUIRE(std::fabs(compression_rate_percent(1000, 1000) - 0.0) < 1e-12);
+}
+
+}  // namespace
+
+int main() {
+    std::cout << "test_pivco_bf16: bf16_simd=" << bf16_simd_backend_name()
+              << " pivco_prims=" << pivco_prims_backend_name() << "\n";
+    test_empty_and_tiny();
+    test_all_65536_bf16_patterns();
+    test_special_bf16_values();
+    test_single_symbol_fast_path();
+    test_parallel_and_block_sizes();
+    test_prior_and_stale_prior();
+    test_simd_vs_scalar_consistency();
+    test_corrupt_inputs_rejected();
+    test_compression_rate_formula();
+    std::cout << "All test_pivco_bf16 checks passed.\n";
+    return 0;
+}

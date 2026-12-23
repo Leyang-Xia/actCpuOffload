@@ -1,0 +1,13 @@
+pre-opt x86_avx2 sample tensors matched: 144 isa pre: ['x86_avx2'] isa new: ['x86_avx2']
+online encode 1t n=144 pivco__opt=3021.0/3110.9 pivco__pre=2717.1/2846.3 adacod_opt=5465.3/6237.9 adacod_pre=5228.3/6010.0 adacod_opt=5468.4/6183.8 adacod_pre=5311.8/6050.2
+online encode 4t n=144 pivco__opt=4552.3/4222.8 pivco__pre=3605.3/3181.3 adacod_opt=6085.6/3422.0 adacod_pre=5856.9/3673.1 adacod_opt=6049.8/3707.4 adacod_pre=5848.6/3757.7
+online decode 1t n=144 pivco__opt=14099.7/14101.4 pivco__pre=12885.3/13558.4 adacod_opt=16901.8/18303.0 adacod_pre=16109.7/17931.8 adacod_opt=16859.5/18282.8 adacod_pre=16210.9/17989.0
+online decode 4t n=144 pivco__opt=27660.7/27431.7 pivco__pre=11214.9/11421.5 adacod_opt=12153.2/7495.1 adacod_pre=11885.2/7764.8 adacod_opt=12175.3/7389.5 adacod_pre=11719.7/7858.4
+reuse_true encode 1t n=54 pivco__opt=2919.4/3077.0 pivco__pre=2650.7/2780.5 adacod_opt=18300.7/19501.1 adacod_pre=17645.6/18941.1 adacod_opt=17721.9/19649.5 adacod_pre=17552.7/18839.6
+reuse_true encode 4t n=54 pivco__opt=4260.4/3653.8 pivco__pre=3507.8/3041.4 adacod_opt=11089.0/5236.7 adacod_pre=10816.3/5621.1 adacod_opt=11090.4/5900.6 adacod_pre=10931.1/5729.7
+reuse_true decode 1t n=54 pivco__opt=14649.6/13582.5 pivco__pre=14016.2/13329.2 adacod_opt=17316.7/17849.6 adacod_pre=16863.4/17992.1 adacod_opt=17167.9/17882.9 adacod_pre=16847.0/18051.8
+reuse_true decode 4t n=54 pivco__opt=26089.8/21129.5 pivco__pre=12667.2/12743.5 adacod_opt=10589.7/5789.9 adacod_pre=10262.2/5538.6 adacod_opt=10544.3/5814.3 adacod_pre=10317.4/5459.2
+reuse_refit encode 1t n=88 pivco__opt=3067.6/3164.4 pivco__pre=2720.4/2847.6 adacod_opt=17233.9/17877.5 adacod_pre=16303.4/17497.0 adacod_opt=17232.7/17874.8 adacod_pre=16645.8/17931.9
+reuse_refit encode 4t n=88 pivco__opt=4692.1/4737.9 pivco__pre=3663.8/3355.4 adacod_opt=12484.1/10521.6 adacod_pre=12021.2/10317.8 adacod_opt=12414.9/10465.8 adacod_pre=12090.2/9941.5
+reuse_refit decode 1t n=88 pivco__opt=13699.9/13970.9 pivco__pre=12580.4/13479.9 adacod_opt=18255.7/18363.0 adacod_pre=17280.8/18069.0 adacod_opt=18514.0/18368.4 adacod_pre=17225.6/18073.8
+reuse_refit decode 4t n=88 pivco__opt=27659.7/34056.6 pivco__pre=10587.7/8240.2 adacod_opt=15036.7/16776.6 adacod_pre=14705.3/16525.6 adacod_opt=15189.6/16816.8 adacod_pre=14571.4/15919.2

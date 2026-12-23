@@ -1,0 +1,74 @@
+[  5%] Building C object CMakeFiles/pivco_prims_avx512.dir/third_party/pivco_huffman/src/prims/tables.c.o
+[ 11%] Building C object CMakeFiles/pivco_codec_prims.dir/third_party/pivco_huffman/src/pivco_huffman_codec.c.o
+[ 16%] Building C object CMakeFiles/pivco_prims_scalar.dir/third_party/pivco_huffman/src/prims/tables.c.o
+[ 22%] Building C object CMakeFiles/pivco_prims_x86.dir/third_party/pivco_huffman/src/prims/tables.c.o
+[ 22%] Built target pivco_prims_scalar
+[ 27%] Building C object CMakeFiles/pivco_prims_x86_avx2.dir/third_party/pivco_huffman/src/prims/tables.c.o
+[ 27%] Built target pivco_codec_prims
+[ 27%] Built target pivco_prims_avx512
+[ 27%] Built target pivco_prims_x86
+[ 27%] Built target pivco_prims_x86_avx2
+[ 33%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/joint_lengths.c.o
+[ 44%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/pivco_cpu.c.o
+[ 44%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/huffman_table.c.o
+[ 50%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/pivco_huffman.c.o
+[ 55%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/pivco_instrumentation.c.o
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/pivco_instrumentation.c: In function ‘pivco_dump_node_size_hist’:
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/pivco_instrumentation.c:28:31: warning: format ‘%llu’ expects argument of type ‘long long unsigned int’, but argument 3 has type ‘uint64_t’ {aka ‘long unsigned int’} [-Wformat=]
+   28 |             printf("%10d %10llu %10llu %10.2f%%\n",
+      |                          ~~~~~^
+      |                               |
+      |                               long long unsigned int
+      |                          %10lu
+   29 |                 i, node_size_hist[i], total_elements_in_nodes[i],
+      |                    ~~~~~~~~~~~~~~~~~
+      |                                  |
+      |                                  uint64_t {aka long unsigned int}
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/pivco_instrumentation.c:28:38: warning: format ‘%llu’ expects argument of type ‘long long unsigned int’, but argument 4 has type ‘uint64_t’ {aka ‘long unsigned int’} [-Wformat=]
+   28 |             printf("%10d %10llu %10llu %10.2f%%\n",
+      |                                 ~~~~~^
+      |                                      |
+      |                                      long long unsigned int
+      |                                 %10lu
+   29 |                 i, node_size_hist[i], total_elements_in_nodes[i],
+      |                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~
+      |                                                              |
+      |                                                              uint64_t {aka long unsigned int}
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/pivco_instrumentation.c:33:29: warning: format ‘%llu’ expects argument of type ‘long long unsigned int’, but argument 2 has type ‘uint64_t’ {aka ‘long unsigned int’} [-Wformat=]
+   33 |     printf("Total calls: %llu, Total elements: %llu\n", total_calls, total_elems);
+      |                          ~~~^                           ~~~~~~~~~~~
+      |                             |                           |
+      |                             long long unsigned int      uint64_t {aka long unsigned int}
+      |                          %lu
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/pivco_instrumentation.c:33:51: warning: format ‘%llu’ expects argument of type ‘long long unsigned int’, but argument 3 has type ‘uint64_t’ {aka ‘long unsigned int’} [-Wformat=]
+   33 |     printf("Total calls: %llu, Total elements: %llu\n", total_calls, total_elems);
+      |                                                ~~~^                  ~~~~~~~~~~~
+      |                                                   |                  |
+      |                                                   |                  uint64_t {aka long unsigned int}
+      |                                                   long long unsigned int
+      |                                                %lu
+[ 61%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/pivco_prof.c.o
+[ 66%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/shake_lengths.c.o
+[ 72%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/traditional_huffman.c.o
+[ 77%] Building C object CMakeFiles/pivco_huffman.dir/third_party/pivco_huffman/src/prims/x86_tables.c.o
+In function ‘build_lengths_twoqueue’,
+    inlined from ‘pivco_build_table’ at /home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/huffman_table.c:469:19:
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/huffman_table.c:147:17: warning: writing 1 byte into a region of size 0 [-Wstringop-overflow=]
+  147 |     depth[root] = 0;
+      |     ~~~~~~~~~~~~^~~
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/huffman_table.c: In function ‘pivco_build_table’:
+/home/leyang/projects/actCpuOffload-pivco/native/third_party/pivco_huffman/src/huffman_table.c:146:13: note: at offset [-2147483648, -2] into destination object ‘depth’ of size 512
+  146 |     uint8_t depth[PIVCO_MAX_SYMBOLS * 2];
+      |             ^~~~~
+[ 83%] Linking C static library libpivco_huffman.a
+[ 83%] Built target pivco_huffman
+[ 88%] Building CXX object CMakeFiles/act_codec.dir/src/adacode.cpp.o
+[ 94%] Building CXX object CMakeFiles/act_codec.dir/src/pivco_bf16.cpp.o
+[100%] Linking CXX static library libact_codec.a
+[100%] Built target act_codec
+[  6%] Built target pivco_codec_prims
+[ 13%] Built target pivco_prims_scalar
+[ 26%] Built target pivco_prims_x86
+[ 26%] Built target pivco_prims_avx512
+[ 33%] Built target pivco_prims_x86_avx2
+[100%] Built target pivco_huffman
