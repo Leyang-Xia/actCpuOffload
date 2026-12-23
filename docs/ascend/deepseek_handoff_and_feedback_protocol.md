@@ -4,7 +4,9 @@
 > 1. **派发任务**：复制本文第 1 部分的 **《任务指令与操作红线》** 发给内网 DeepSeek；
 > 2. **回传诊断**：要求内网 DeepSeek 每完成一个 Stage 或遇到任何阻塞时，严格按照第 2 部分的 **《运行阶段与异常反馈报告模板》** 输出报告，再将完整报告粘贴回本架构对话中进行根因定位或补丁生成。
 >
-> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #4`（2026-12-21 / Phase A 全绿收口 + `libc.memcmp` 470× 回退修复 + Phase B 前置摸底任务）**）。
+> **文档分工**：本文只写给内网执行的任务指令、操作红线、回传模板和各次 `Sync #N` 的执行说明。实测数字和结论归档在 [ascend_910b_swapcore_experiment_report.md](ascend_910b_swapcore_experiment_report.md)，不在本文重复保存回传结果。
+>
+> **最新同步入口**：后续每次增量同步与新测试任务统一追加在文末 **「第 4 部分：增量同步与测试任务日志」**，请内网 DeepSeek 每次直接阅读最新一条 `Sync #N`（**当前最新：`Sync #5`（2026-12-23 / 上机验证 Phase B 的 B1 与后台流水）**）。
 
 ---
 
@@ -402,13 +404,76 @@ PYTHONPATH=src $PY -m unittest tests/test_ascend_swapcore.py tests/test_ascend_e
 ````
 
 
-### 本地 Phase B 代码进展（2026-12-23，尚未 push）
+### 本地 Phase B 代码进展（2026-12-23）
 
-上面的 Sync #4 执行说明保持原文，没有改写。服务器仍按该说明测试 Sync #4 并回传反馈。下面只记录本地已经完成、但还没有 push 的代码状态，不构成新的上机步骤。
+上面的 Sync #4 执行说明保持原文，没有改写。下面只记录当时的本地代码状态，不构成新的上机步骤。这些代码后来已经随 Phase B 一起 push。下一步执行说明见 Sync #5。
 
 - B2-a 后台编码和 B2-b 预取预解码已在本地实现。`async_encode` 和 `async_decode` 默认关闭，`predecode_lookahead` 默认为 2。已经完成但尚未回收的后台编码，会在 `swap_in` 时先回收，不再丢弃压缩结果。
 - B1 已在本地完成。四个 overlay 的 offload 和 recompute 范围都只保留 `model.language_model.layers.{*}`。`act_stash.py` 的保护按模块判断：模块全冻结，且该次 forward 的输入都不需要梯度时，才跳过 put。前提是 `model.visual` 保持冻结，且视觉输入不需要梯度。
 - 每步 27 个未 pop 的 stash 按冻结 ViT block 处理。块数占比不是字节占比，不能把旧的编码时间比例估计当作收益。
 - RSS 只分析，未改分配器。
 - 本地 CPU 测试：五文件 56 passed、2 subtests passed；冻结模块保护测试 12 passed、12 subtests passed；已打补丁路径检查五项通过。910B 尚未验证，不报告步时或内存收益。
-- 这些改动只在本地提交，没有 push。在 Sync #4 反馈之前，不要把它们当作服务器应拉取的版本。
+- 这些改动当时只在本地提交。Sync #4 反馈之后已经 push，服务器按 Sync #5 拉取。
+
+
+### Sync #5（2026-12-23）：上机验证本地 Phase B 的 B1 与后台流水
+
+以下整段可直接作为内网执行说明。本地 Phase B 代码在提交 `fefe4f3` 之后随本次文档一起 push。它改了 MindSpeed-MM 补丁：新增 `act_stash.py`，补丁文件从 5 个变为 6 个。不能在已经打了 Patch v2 的树上直接再打一次。
+
+````markdown
+#### 1. 同步代码并重打补丁
+
+```bash
+source /home/x00956174/env312-mm.sh
+cd /home/x00956174/actCpuOffload
+git pull --ff-only origin feat/ascend-mindspeed-mm-swapcore
+git rev-parse HEAD
+git log -1 --oneline
+```
+
+确认 HEAD 包含 `fefe4f3`，以及其后的文档提交。Sync #4 的实测结果只看 `docs/ascend/ascend_910b_swapcore_experiment_report.md` 第 6 节，本文不重复归档。
+
+先把 MindSpeed-MM 回到未打补丁的上游快照 `2b5ed5484eee3578e917ce5002d69461e9c3dc43`。当前服务器是 Patch v2。新补丁的 `--revert` 是按新补丁反向应用的，不能用来撤掉 Patch v2。若 Patch v2 已提交，用 `git reset --hard 2b5ed5484eee3578e917ce5002d69461e9c3dc43` 回到该快照；若只是工作区改动，用 `git checkout --` 恢复被改文件，并去掉 Patch v2 新增的测试文件。不要在已修改文件上叠加新补丁。
+
+```bash
+cd /home/x00956174/actCpuOffload
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root <MindSpeed-MM 根目录> --status
+# 确认 UNPATCHED_EXACT 之后再 apply
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root <MindSpeed-MM 根目录> --apply --run-tests
+python3 experiments/ascend_qwen3vl_swapcore/mindspeed_mm_patch/apply_to_mindspeed_mm.py \
+  --mindspeed-mm-root <MindSpeed-MM 根目录> --status
+```
+
+期望状态为 `PATCHED_EXACT`，并且 6 个文件都是 `PATCHED`，其中包括 `mindspeed_mm/fsdp/features/memory/act_stash.py`。manifest 中的 patch sha256 应为 `8b0d20afc4d9f916ea47b16b905e863a5717a0107747d881cc94f3764cdeb95c`。
+
+然后跑仓库 UT：
+
+```bash
+$PY tests/test_ascend_swapcore.py
+$PY tests/test_ascend_experiment_kit.py
+$PY tests/test_doc_compression_metric_rule.py
+$PY tests/test_ascend_swapcore_async.py
+ACT_STASH_MM_ROOT=<已打新补丁的 MindSpeed-MM 根目录> $PY tests/test_ascend_act_stash_frozen.py
+```
+
+重新合并四个 overlay。B1 已经把 `recompute_plan.apply_modules` 和 `activation_offload_plan.apply_modules` 收成仅 `model.language_model.layers.{*}`。
+
+#### 2. 实验顺序
+
+全部在 chip 4–7、`cutoff_len=4096`、`micro_batch=1`。推荐存储配置仍是 `native_arena + capacity_mb=128 + enable_prefetch=true + codec_threads=2 + verify_roundtrip=false`。`async_encode` 和 `async_decode` 默认关闭。异步开关写在 `features.swap_plan.cpu_compression` 下。
+
+同窗口相邻对照。步时同时报首步和稳态 p50 / mean / p95 / max。跨组内存只用 `host_total_peak_bytes`。压缩率只用 `(1 - 压后 / 压前) × 100%`。
+
+- **T1，B1 与默认同步路径。** 用新 overlay 跑确定性 10 步，`async_encode=false`，`async_decode=false`。记录每步 `put` / `pop`。若 B1 生效，put 应从 63 降到 36，pop 仍为 36，不应再有 27 个留到 `step_end()` 的视觉 stash。loss 和 grad 应与 Sync #3 确定性结果对齐：首步 `5.424102 / 462.292`。同时记录有效压缩率、`host_total_peak`、pinned、committed 和 RSS。不要把省下的字节预期成 42.9%。Sync #4 测到这 27 个句柄只有 15.19 MiB。
+- **T2，B2-a。** 在 T1 同一配置上只打开 `async_encode=true`，与紧挨着的 T1 同步组比较。确认编码完成后才释放 pinned，步末 pinned 滞留为 0，已经完成但尚未回收的编码不会被丢掉。记录异步提交、完成、丢弃计数，以及 loss / grad。
+- **T3，B2-b。** 保持 `enable_prefetch=true`，打开 `async_decode=true`，`predecode_lookahead=2`。与紧挨着的同步组比较。预解码不能提前释放仍需保留的压缩块。记录预解码命中和回退。
+- **T4，RSS 只采样。** 在上述运行中同时记录 `process_rss`、`native_arena_committed_peak` 和能拿到的 live span。不要改分配器，不要加步末 trim。
+
+若某一步失败，保留原始日志并停止后续开关组合，不要改仓库源码来绕过。
+
+#### 3. 回传
+
+按第 2 部分模板回传。写明实际 HEAD、补丁状态、6 个文件是否都是 `PATCHED`、每组的 `put` / `pop`、正确性、压缩率、`host_total_peak` 和步时。解析器若给出小于 1 的末步 loss / grad 百分比，请同时给出两个原始值和绝对差。
+````

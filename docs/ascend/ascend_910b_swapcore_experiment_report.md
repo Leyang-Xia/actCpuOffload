@@ -1,6 +1,8 @@
-# 昇腾 910B + 鲲鹏 ARM64 MindSpeed MM SwapCore AdaCode 实测实验报告（Stage 3 + Sync #2 + Sync #3）
+# 昇腾 910B + 鲲鹏 ARM64 MindSpeed MM SwapCore AdaCode 实测实验报告（Stage 3 + Sync #2 + Sync #3 + Sync #4）
 
 > **口径声明**：本文严格执行 [AGENTS.md](../../AGENTS.md) 的唯一压缩率口径 **$\left(1 - \frac{\text{压后大小}}{\text{压前大小}}\right) \times 100\%$**（压后大小计入 `allocated_bytes + metadata_bytes + raw_fallback_bytes`，无压缩 `0.00%`，膨胀记负值）；跨组主机内存对比唯一使用 **`host_total_peak_bytes`**（`pinned_peak_bytes` 仅反映 DMA 暂存槽，不可替代宿主总内存）；受同机 vLLM 租户 CPU 抖动影响，所有步时结论仅采用**同窗口相邻对照**。
+>
+> **文档分工**：本文只归档实测结果和据此得到的结论。给内网执行的同步步骤、操作红线和回传要求写在 [deepseek_handoff_and_feedback_protocol.md](deepseek_handoff_and_feedback_protocol.md)。
 >
 > **状态总评**：**Phase A 全部门禁完整闭环（四门禁全 PASS，正式 GO to Phase B）**。在 Qwen3-VL-8B 真权重 4 卡 FSDP2（`NON_MEGATRON=true`）训练中，工作集由 `46.69 MiB/rank`（`cutoff_len=1024`）放量 24 倍至 **`1133.44 MiB/rank`**（`cutoff_len=4096`）后：
 > 1. **确定性去校验四门禁全 PASS（Sync #3 T1）**：`deter_native`（`verify_roundtrip=false`）10/10 步 loss 与 grad_norm 逐行完全一致，有效压缩率 **`28.64%`**，宿主总峰值降幅 **`-25.87%`**（`1133.44 → 840.16 MiB`），且同窗口稳态 p50 **`3.333 s`**（`ct1`）/ **`3.060 s`**（`ct2`）全面追平并优于确定性基线 **`3.361 s`**，彻底闭环 Sync #2 的 `+1.86 s` 缺口；
@@ -183,14 +185,97 @@
 
 ---
 
-## 6. 适用边界与下一步演进规划（Phase B 路线图）
+## 6. Sync #4 实测：`libc.memcmp` 校验冒烟、27 个未消费句柄画像与 `micro_batch=2` 大载荷
 
-### 6.1 当前 Phase A 适用边界
+执行时间 `2026-12-23 15:33–15:56`，节点 `61.47.17.66`，4 卡 FSDP（chip 4–7）。`actCpuOffload` 为 `ea5eff5`（含 `libc.memcmp` 修复），MindSpeed-MM 仍为 Patch v2，未改动。三套 UT 为 11 + 16 + 2 = 29 passed、0 failed。本地 Phase B 提交 `fefe4f3` 不在这次上机代码里。
+
+### 6.1 T1：确定性 `verify_roundtrip=true`，2 步
+
+首跑在第一步 D2H 同步处失败：chip 4 报 `open so failed`、`errcode:11002`，随后 `aclrtSynchronizeEvent` 返回 `507018`，栈在 `_host_sync_event`，尚未进入压缩或校验。原样重试后 2/2 步完成，8 条 `SWAPCORE_METRICS`，无报错。这次首跑失败按瞬时设备故障记录，不作为代码问题；若再次出现，再查 `slog` 和设备状态。
+
+| rank | step 0 verify | step 1 verify | calls/步 | encode | decode |
+|---|---|---|---|---|---|
+| 0 | 0.747 s | 0.846 s | 63 | 0.524–0.580 s | 0.435–0.504 s |
+| 1 | 0.860 s | 0.921 s | 63 | 0.595–0.739 s | 0.426–0.473 s |
+| 2 | 0.820 s | 0.950 s | 63 | 0.604–0.642 s | 0.402–0.438 s |
+| 3 | 0.744 s | 0.758 s | 63 | 0.525–0.620 s | 0.450–0.617 s |
+
+`verify_time_s` 为 0.744–0.950 s/步，每步 63 次。相对 `4b1d562` 上首步超过 11 分钟仍未完成，`libc.memcmp` 修复有效。校验仍有成本，报告估计相对 verify=off 的 ct2 约多 0.9–1.4 s/步。步时 step1 为 7.756 s，step2 为 4.404 s。loss 为 `5.424102 → 1.693649`，grad 为 `462.292 → 375.106`。step1 loss 与 Sync #3 确定性基线逐位一致。
+
+### 6.2 T2：27 个未消费句柄的来源和字节
+
+外挂探针不改仓库源码。rank0、1 步，报告称 2 步结果一致：
+
+```text
+put=63 pop=36 live=27  live=15.19 MiB = 1.53% of step raw (995.2 MiB)
+x27  shape=(256,1152) bf16  requires_grad=False  grad_fn=NoneType  state=DDR_ONLY
+origin: modeling_qwen3_vl.py:1203:get_image_features <- modeling_qwen3_vl.py:838:forward
+```
+
+27 个未消费句柄全部是 `[256, 1152]` bf16，每个 `256×1152×2 = 0.5625 MiB`，合计 15.19 MiB。它们来自冻结的 Vision Encoder（`get_image_features`，`requires_grad=False`）。15.19 / 1133.44 = 1.34%，这是相对完整工作集；15.19 / 995.2 = 1.53%，这是相对进入压缩的 raw。调用次数占比 27/63 = 42.9%，不能当成字节占比。
+
+因此 §5.4 和后面 §7.2 里按 42.9% 调用次数估计的 B1 收益不成立。过滤这 27 次 put 可以少做 27 次 encode/D2H，并少占 15.19 MiB，但字节上限大约是 1–2%，不是 35%–43% 的编码时间。本地 B1 已经按这个前提，把 overlay 的 offload 和 recompute 范围收成语言模型层；该代码尚未在 910B 上验证。
+
+### 6.3 T3：`micro_batch=2` 相邻对照
+
+T3 没有用 `cutoff_len=8192`。collator 为 `padding=True`，现有样本约 3856 token，只加大 cutoff 不会增加工作集。实际使用协议允许的 fallback：`cutoff_len=4096 + micro_batch=2`。基线 `host_total_peak` 为 2266.88 MiB，正好是 Sync #2 基线 1133.44 MiB 的两倍，约 2.21 GiB/rank，没有进入原先设想的 2.5–4.5 GiB。
+
+配置为推荐默认：`native_arena + capacity_mb=128 + enable_prefetch=true + codec_threads=2 + verify_roundtrip=false`，对照 `baseline_cap128`。
+
+正确性：
+
+| 指标 | Baseline (mb2) | Native (mb2) | 判定 |
+|---|---|---|---|
+| Loss step1 | 5.584309 | 5.584308 | 差 1e-6 |
+| Loss step10 | 6.634959e-4 | 8.224404e-4 | 解析器口径 0.0159%，WARN |
+| Grad step1 / step10 | 424.553 / 0.505 | 424.644 / 0.605 | 解析器口径 10.0%，WARN |
+
+解析器的相对差是 `abs(diff) / max(1, abs(baseline))`。末步 loss 和 grad 都小于 1，所以 0.0159% 和 10.0% 等于绝对差 0.0001589 和 0.100。若按各自基线值计算普通相对差，末步 loss 约为 24.0%，末步 grad 约为 19.8%。首步几乎一致。末步处于很小的 loss 尾部，且这组是非确定性运行，解析器因此给出 WARN，而不是 FAIL。这不能单独证明压缩路径改了数值，也不能当成末步已经对齐。
+
+压缩：每 rank 进入压缩的 raw 为 2130.9 MiB/步，占工作集 2254.5 MiB 的 94.5%。压后（allocated + metadata + fallback）为 1520.9 MiB。末步有效压缩率 28.63%，官方解析的 lifetime 为 28.60%。`compressed` / fallback 为 610 / 0。每步仍是 `put 63 / pop 36`。
+
+主机内存，单 rank，MiB，主口径 `host_total_peak_bytes`：
+
+| 指标 | Baseline | Native | 差值 |
+|---|---|---|---|
+| `host_total_peak` | 2266.88 | 1673.21 | −593.66（−26.19%） |
+| `pinned_peak` | 2266.88 | 189.75 | −2077.12 |
+| 步末 pinned 滞留 | 0 | 0 | 0 |
+| `native_arena_committed_peak` | N/A | 1575.00 | — |
+| `compressed_peak` | N/A | 1530.68 | — |
+| RSS 峰值 / RSS delta | 2933.8 / 1473.67 | 4662.8 / 2459.31 | +1729.0 / +985.6 |
+
+RSS 差额没有反转，而且比 mb1 更大。报告写 mb1 时 delta 差为 +148 MiB，mb2 时为 +986 MiB。`host_total_peak` 仍是跨组主口径。RSS 偏高的原因这次没有定位，不据此改分配器。
+
+步时，rank 0：
+
+| 指标 | Baseline | Native | 增量 |
+|---|---|---|---|
+| 首步 | 6.525 s | 8.039 s | +23.2% |
+| 稳态 p50 / mean / p95 / max | 4.704 / 4.998 / 6.631 / 6.631 s | 4.266 / 4.384 / 5.270 / 5.270 s | p50 −9.31%，mean −12.3% |
+| Codec encode median / mean / p95 / max | N/A | 1.023 / 1.054 / 1.217 / 1.257 s | — |
+| Codec decode median / mean / p95 / max | N/A | 0.780 / 0.775 / 0.809 / 0.813 s | — |
+
+`swap_stats`：`put 63 / pop 36 / hbm_hit 36 / ddr_load 0 / prefetch_issued 34`。36 次 pop 都是 HBM 命中。首步变慢，稳态才快于基线。
+
+解析器合并 `run.log` 时仍只保留单 rank 记录，本轮 baseline 为 rank1、native 为 rank2。表中的主机内存按单 rank 理解。全 rank 汇总在服务器产物 `s4_parse/s4_summary.txt`。
+
+### 6.4 对 Phase B 的含义
+
+- Sync #4 的三项摸底都已回传：校验修复可用，27 个未消费句柄来自冻结视觉编码器且只占约 1.34% 字节，`micro_batch=2` 下宿主峰值仍降 26.19%，稳态 p50 降 9.31%。
+- B1 仍然值得做，因为它去掉无用的 27 次调用，但不要再预期 35%–43% 的编码时间下降。
+- 下一步是在 910B 上验证已经 push 的 Phase B 代码中的 B1 和后台流水。执行步骤只写在交接文档的 Sync #5，本节只保留实测结论。RSS 继续只采样，不改分配器。
+
+---
+
+## 7. 适用边界与下一步演进规划（Phase B 路线图）
+
+### 7.1 当前 Phase A 适用边界
 - 硬件规模为单机 4 卡 FSDP（`0–3` 卡长期被 vLLM 占用，8 卡扩展待空闲时补测）；
 - 载荷规模已验证至 `cutoff_len=4096`（`1133.44 MiB/rank`），尚未打到单卡 `2.5–4.5 GiB` 以上的宿主 DRAM/pinned 悬崖区间；
 - 训练步数为 10 步合成样本（已严格证明逐位无损与吞吐收益，50–100 步真实语料长跑收敛留待 Phase B 收口验证）。
 
-### 6.2 下一步分阶段规划（Sync #4 快速摸底 → Phase B 三条主线）
+### 7.2 下一步分阶段规划（Sync #4 快速摸底 → Phase B 三条主线）
 
 | 阶段 / 工作流 | 核心目标 | 具体实施内容 | 预期收益与验收指标 |
 |---|---|---|---|
@@ -200,9 +285,9 @@
 | **Phase B — Workstream B3（规模与稳定性验收）** | 大载荷 / 8 卡 / 长跑收敛收口 | ① 8 卡空闲时用推荐默认配置（`native_arena + cap128 + prefetch + ct2`）跑 8 卡 `cutoff_len=4096/8192`；<br>② 对比 `native_arena` vs `baseline` 的 RSS 差额（排查 `posix_memalign` chunk 回收/归还策略，必要时评估按步释放空闲 chunk）；<br>③ 真实语料 50–100 步长跑，验证 RSS 跨步平稳无爬坡 | 8 卡同时点聚合内存与进程 RSS 稳定无泄漏，产出可直接合入上游的 `MindSpeed-MM` Phase B 补丁包 |
 
 
-### 6.3 本地 Phase B 代码进展（2026-12-23，尚未上机）
+### 7.3 本地 Phase B 代码进展（2026-12-23，尚未上机）
 
-本节只记录本地代码和 CPU 测试。910B 上还没有验证这些改动，因此不写步时、宿主内存或 RSS 的收益。上面 6.2 的 Sync #4 说明保持原文，没有改写。
+本节只记录本地代码和 CPU 测试。910B 上还没有验证这些改动，因此不写步时、宿主内存或 RSS 的收益。上面 7.2 的 Sync #4 计划保持原文，没有改写。Sync #4 的实测结果在前面第 6 节。
 
 **B2 后台流水。** 已接入 `NativeHostStore` 的 `submit_encode` / `submit_decode`。
 
@@ -210,7 +295,7 @@
 - B2-b：在预取链上提前 1–2 个节点预解码。预解码不提前释放仍需保留的压缩块。
 - 开关默认关闭：`async_encode=false`，`async_decode=false`，`predecode_lookahead=2`（允许 0 到 8）。异步路径只用于 `storage_mode=native_arena`；B2-b 还要求 `enable_prefetch=true`，并从第二次迭代开始。
 
-**B1 冻结视觉块。** 每步 63 次 put、36 次 pop，其中 27 个 stash 直到 `step_end()` 才释放。这 27 个对应 Qwen3-VL-8B 中冻结的 27 个 ViT block；另外 36 个对应语言模型层。块数占比不是字节占比。6.2 里按块数比例估计的编码时间下降，不能当作 B1 的预期收益。Sync #4 的位点统计不再作为 B1 的前置条件，但该段操作说明未改。
+**B1 冻结视觉块。** 每步 63 次 put、36 次 pop，其中 27 个 stash 直到 `step_end()` 才释放。这 27 个对应 Qwen3-VL-8B 中冻结的 27 个 ViT block；另外 36 个对应语言模型层。块数占比不是字节占比。7.2 里按块数比例估计的编码时间下降，不能当作 B1 的预期收益。Sync #4 的位点统计不再作为 B1 的前置条件，但该段操作说明未改。
 
 - 四个实验 overlay 都把 `features.activation_offload_plan.apply_modules` 和 `features.recompute_plan.apply_modules` 设为仅 `model.language_model.layers.{*}`。合并时列表是整体替换，不会留下上游的 `model.visual.blocks.{*}`。`model.freeze: [model.visual]` 不变。
 - 这个配置结论的前提是 `model.visual` 保持冻结，且视觉输入不需要梯度。若以后解冻 visual，或视觉输入需要梯度，就不能再按这个前提去掉 visual 的 offload 和 recompute。
@@ -220,7 +305,7 @@
 
 **本地验证。** 五文件 CPU 测试为 56 passed、2 subtests passed。冻结模块保护测试为 12 passed、12 subtests passed。针对已打补丁 `swap_core.py` 的路径检查五项通过。这些都不是 910B、真实 FSDP2 或 Qwen3-VL-8B 端到端结果。
 
-**之后一起验证。** 服务器空闲后，先由现有 Sync #4 说明完成上机测试并反馈，再一起验证后台流水、B1 和 RSS，然后进入 B3。本地提交不 push，避免在反馈前改变服务器将拉取的内容。
+**之后一起验证。** Sync #4 已在服务器完成，实测结果见第 6 节。Phase B 代码已经 push。下一步按交接文档 Sync #5 在 910B 上验证后台流水、B1 和 RSS，然后进入 B3。本文只记录结果，不写上机操作步骤。
 
 ---
 
