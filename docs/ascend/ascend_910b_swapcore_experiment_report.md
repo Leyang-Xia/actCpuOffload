@@ -193,12 +193,12 @@
 
 首跑在第一步 D2H 同步处失败：chip 4 报 `open so failed`、`errcode:11002`，随后 `aclrtSynchronizeEvent` 返回 `507018`，栈在 `_host_sync_event`，尚未进入压缩或校验。原样重试后 2/2 步完成，8 条 `SWAPCORE_METRICS`，无报错。这次首跑失败按瞬时设备故障记录，不作为代码问题；若再次出现，再查 `slog` 和设备状态。
 
-| rank | step 0 verify | step 1 verify | calls/步 | encode | decode |
-|---|---|---|---|---|---|
-| 0 | 0.747 s | 0.846 s | 63 | 0.524–0.580 s | 0.435–0.504 s |
-| 1 | 0.860 s | 0.921 s | 63 | 0.595–0.739 s | 0.426–0.473 s |
-| 2 | 0.820 s | 0.950 s | 63 | 0.604–0.642 s | 0.402–0.438 s |
-| 3 | 0.744 s | 0.758 s | 63 | 0.525–0.620 s | 0.450–0.617 s |
+| 实验组 | 配置说明 | step 0 verify (s) | step 1 verify (s) | calls/步 | encode (s) | decode (s) |
+|---|---|---:|---:|---:|---|---|
+| `rank 0` | 确定性，`verify_roundtrip=true`，2 步 | 0.747 | 0.846 | 63 | 0.524–0.580 | 0.435–0.504 |
+| `rank 1` | 同上 | 0.860 | 0.921 | 63 | 0.595–0.739 | 0.426–0.473 |
+| `rank 2` | 同上 | 0.820 | 0.950 | 63 | 0.604–0.642 | 0.402–0.438 |
+| `rank 3` | 同上 | 0.744 | 0.758 | 63 | 0.525–0.620 | 0.450–0.617 |
 
 `verify_time_s` 为 0.744–0.950 s/步，每步 63 次。相对 `4b1d562` 上首步超过 11 分钟仍未完成，`libc.memcmp` 修复有效。校验仍有成本，报告估计相对 verify=off 的 ct2 约多 0.9–1.4 s/步。步时 step1 为 7.756 s，step2 为 4.404 s。loss 为 `5.424102 → 1.693649`，grad 为 `462.292 → 375.106`。step1 loss 与 Sync #3 确定性基线逐位一致。
 
@@ -222,39 +222,28 @@ T3 没有用 `cutoff_len=8192`。collator 为 `padding=True`，现有样本约 3
 
 配置为推荐默认：`native_arena + capacity_mb=128 + enable_prefetch=true + codec_threads=2 + verify_roundtrip=false`，对照 `baseline_cap128`。
 
-正确性：
-
-| 指标 | Baseline (mb2) | Native (mb2) | 判定 |
-|---|---|---|---|
-| Loss step1 | 5.584309 | 5.584308 | 差 1e-6 |
-| Loss step10 | 6.634959e-4 | 8.224404e-4 | 解析器口径 0.0159%，WARN |
-| Grad step1 / step10 | 424.553 / 0.505 | 424.644 / 0.605 | 解析器口径 10.0%，WARN |
+| 实验组 | 配置说明 | 首步 Loss | 末步 Loss | 首步 Grad | 末步 Grad | 判定 |
+|---|---|---:|---:|---:|---:|---|
+| `baseline_cap128` (mb2) | 无压缩，`cap=128 MiB`，`prefetch=true`，`micro_batch=2` | 5.584309 | 6.634959e-4 | 424.553 | 0.505 | 基线（同窗口） |
+| `native_cap128` (mb2) | 压缩开，`native_arena`，`cap=128 MiB`，`prefetch=true`，`ct=2`，`verify_roundtrip=false`，`micro_batch=2` | 5.584308 | 8.224404e-4 | 424.644 | 0.605 | 首步 loss 差 `1e-6`；末步解析器口径 loss `0.0159%`、grad `10.0%`，WARN |
 
 解析器的相对差是 `abs(diff) / max(1, abs(baseline))`。末步 loss 和 grad 都小于 1，所以 0.0159% 和 10.0% 等于绝对差 0.0001589 和 0.100。若按各自基线值计算普通相对差，末步 loss 约为 24.0%，末步 grad 约为 19.8%。首步几乎一致。末步处于很小的 loss 尾部，且这组是非确定性运行，解析器因此给出 WARN，而不是 FAIL。这不能单独证明压缩路径改了数值，也不能当成末步已经对齐。
 
-压缩：每 rank 进入压缩的 raw 为 2130.9 MiB/步，占工作集 2254.5 MiB 的 94.5%。压后（allocated + metadata + fallback）为 1520.9 MiB。末步有效压缩率 28.63%，官方解析的 lifetime 为 28.60%。`compressed` / fallback 为 610 / 0。每步仍是 `put 63 / pop 36`。
+压缩与主机内存，单 rank，MiB，主口径 `host_total_peak_bytes`：
 
-主机内存，单 rank，MiB，主口径 `host_total_peak_bytes`：
-
-| 指标 | Baseline | Native | 差值 |
-|---|---|---|---|
-| `host_total_peak` | 2266.88 | 1673.21 | −593.66（−26.19%） |
-| `pinned_peak` | 2266.88 | 189.75 | −2077.12 |
-| 步末 pinned 滞留 | 0 | 0 | 0 |
-| `native_arena_committed_peak` | N/A | 1575.00 | — |
-| `compressed_peak` | N/A | 1530.68 | — |
-| RSS 峰值 / RSS delta | 2933.8 / 1473.67 | 4662.8 / 2459.31 | +1729.0 / +985.6 |
+| 实验组 | 配置说明 | 进入压缩 raw / 占比 | 压后（alloc+meta+fallback） | 压缩块数 / 回退 | 有效压缩率（末步 / 生命周期） | `put / pop` | `pinned_peak` | **`host_total_peak`** | 相对基线降幅 | `native_arena` committed 峰 | 压缩存储峰 | 步末 pinned 滞留 | RSS 峰值 / RSS delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline_cap128` (mb2) | 无压缩，`cap=128 MiB`，`prefetch=true`，`micro_batch=2` | `0 / 0.0%` | — | `0 / 0` | `0.00%` | — | 2266.88 | **2266.88** | — | — | — | 0 | 2933.8 / 1473.67 |
+| `native_cap128` (mb2) | 压缩开，`native_arena`，`cap=128 MiB`，`prefetch=true`，`ct=2`，`verify_roundtrip=false`，`micro_batch=2` | `2130.9 / 94.5%` | 1520.9 | `610 / 0` | **`28.63% / 28.60%`** | `63 / 36` | 189.75 | **1673.21** | **`-26.19%`** | 1575.00 | 1530.68 | 0 | 4662.8 / 2459.31 |
 
 RSS 差额没有反转，而且比 mb1 更大。报告写 mb1 时 delta 差为 +148 MiB，mb2 时为 +986 MiB。`host_total_peak` 仍是跨组主口径。RSS 偏高的原因这次没有定位，不据此改分配器。
 
-步时，rank 0：
+端到端步时与 Codec 稳态拆解（rank 0，秒）：
 
-| 指标 | Baseline | Native | 增量 |
-|---|---|---|---|
-| 首步 | 6.525 s | 8.039 s | +23.2% |
-| 稳态 p50 / mean / p95 / max | 4.704 / 4.998 / 6.631 / 6.631 s | 4.266 / 4.384 / 5.270 / 5.270 s | p50 −9.31%，mean −12.3% |
-| Codec encode median / mean / p95 / max | N/A | 1.023 / 1.054 / 1.217 / 1.257 s | — |
-| Codec decode median / mean / p95 / max | N/A | 0.780 / 0.775 / 0.809 / 0.813 s | — |
+| 实验组 | 配置说明 | 首步 | **稳态 p50** | 稳态 mean | p95 / max | Encode（median / mean / p95 / max） | Decode（median / mean / p95 / max） | 同窗口相对基线 |
+|---|---|---:|---:|---:|---:|---|---|---|
+| `baseline_cap128` (mb2) | 无压缩，`cap=128 MiB`，`prefetch=true`，`micro_batch=2` | 6.525 | 4.704 | 4.998 | 6.631 / 6.631 | — | — | `mb2` 基准 |
+| `native_cap128` (mb2) | 压缩开，`native_arena`，`cap=128 MiB`，`prefetch=true`，`ct=2`，`verify_roundtrip=false`，`micro_batch=2` | 8.039 | **4.266** | 4.384 | 5.270 / 5.270 | `1.023 / 1.054 / 1.217 / 1.257` | `0.780 / 0.775 / 0.809 / 0.813` | 首步 `+23.2%`；p50 **`-9.31%`**，mean **`-12.3%`** |
 
 `swap_stats`：`put 63 / pop 36 / hbm_hit 36 / ddr_load 0 / prefetch_issued 34`。36 次 pop 都是 HBM 命中。首步变慢，稳态才快于基线。
 
