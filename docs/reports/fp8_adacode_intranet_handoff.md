@@ -56,10 +56,13 @@
 
 补充约定：
 
-- 不论 `--input-format` 是什么，后缀为 `.pt` / `.pth` 的文件按 `pt` 读取，后缀为 `.npy` 的文件按 `npy` 读取。
+- 不论 `--input-format` 是什么，后缀为 `.pt` / `.pth` 的文件按 `pt` 读取，后缀为 `.npy` 的文件按 `npy` 读取。**只有这三种后缀**会根据后缀改变读取方式；其他后缀（如 `.bf16`、`.e4m3`、`.e5m2`、`.bin`）一律按 `--input-format` 指定的原始格式读取。
+- **同一目录中的原始文件必须全部是同一种格式。** 用 `--input-format bf16`、`fp8-e4m3` 或 `fp8-e5m2` 读取目录时，目录里不能混入其他格式的原始文件，例如读取 E4M3 目录时不能混入 BF16 原始文件或 E5M2 文件。不同格式请分目录存放，或者逐个文件指定路径运行。
+- **已知问题：混放目录会被静默按错误格式读取。** 本地复现：把 `sample.bf16`、`sample.e4m3`、`sample.e5m2` 放在同一目录，运行 `--input <目录> --input-format fp8-e4m3`，三个文件都会被当作 E4M3 读取。其中 `sample.bf16` 被当作 E4M3 后元素数变成实际 BF16 元素数的 2 倍；`sample.e5m2` 被按 E4M3 拆分指数。此时 roundtrip 仍可能是 `PASS`，`errors=0`，退出码为 0，脚本不会给出任何警告。因此不能靠 roundtrip 或退出码发现格式混放，必须在运行前人工确认目录内容。
+- `--suffix` 只按文件后缀过滤要读取的文件，不能区分后缀相同但格式不同的文件。例如两个都叫 `.bin` 的文件，一个是 BF16、一个是 E4M3，`--suffix .bin` 仍会把两者都读进来，并都按 `--input-format` 解释。
 - BF16 转 FP8 使用 PyTorch 的 `bf16 -> float32 -> float8` 转换，与本地合成实验相同。原始 FP8 输入不需要 torch。
 - BF16 原始文件字节数必须是 2 的倍数；空文件、不支持的 dtype 会记为错误，其他文件继续处理，最后以非 0 退出码结束。
-- 依赖：Python 3.10+、numpy；BF16 输入、`pt` 输入和 `--synthetic` 需要 PyTorch。编码器是纯 Python + numpy 实现。
+- 依赖：Python 3.11+（与 `pyproject.toml` 的 `requires-python = ">=3.11"` 一致）、numpy；BF16 输入、`pt` 输入和 `--synthetic` 需要 PyTorch。编码器是纯 Python + numpy 实现。
 - 每个 tensor 都会做 encode/decode roundtrip 校验，结果在 `roundtrip` 列。
 
 ### 五、执行步骤
@@ -73,6 +76,8 @@ git rev-parse --short HEAD
 git status --porcelain
 python3 -c "import numpy, torch; print(numpy.__version__, torch.__version__)"
 ```
+
+如果只测量原始 FP8 字节（`--input-format fp8-e4m3` 或 `fp8-e5m2`，且目录中没有 `.pt` / `.pth`），不需要 torch，可以只检查 `python3 -c "import numpy; print(numpy.__version__)"`。BF16 输入、`pt` 输入和 `--synthetic` 需要 torch。
 
 **Step 1：合成数据自检（可选，用于确认环境与本地结果一致）**
 
@@ -118,7 +123,7 @@ BF16 输入默认同时转 E4M3 和 E5M2；只看一种格式时加 `--formats e
 3. 不要把本地合成结果当作真实激活的结论；内网结论只基于内网数据集。
 4. 回传时写明每个文件的数据来源、dtype、shape、元素数；缺少这些信息的结果不能与本地结果对照。
 5. 不要为了得到更好的压缩率而丢弃文件、截断 tensor 或只挑部分 tensor；如需抽样，写明抽样规则。
-6. 原始 FP8 输入必须确认是 E4M3 还是 E5M2；格式填错不会报错，但指数拆分位置不同，结果无效。
+6. 原始 FP8 输入必须确认是 E4M3 还是 E5M2；格式填错不会报错，但指数拆分位置不同，结果无效。按目录读取原始文件时，必须先确认目录中（使用 `--recursive` 时包括子目录）所有原始文件都是 `--input-format` 指定的同一种格式，不能混入 BF16 原始文件或另一种 FP8 格式；混放时脚本会静默按错误格式读取，roundtrip 仍可能 PASS、退出码仍可能为 0。`--suffix` 不能用来区分同后缀的不同格式。发现混放时，把结果作废，分目录后重新运行。
 
 ---
 
