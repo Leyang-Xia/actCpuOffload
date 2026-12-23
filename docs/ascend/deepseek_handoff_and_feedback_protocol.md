@@ -400,3 +400,15 @@ PYTHONPATH=src $PY -m unittest tests/test_ascend_swapcore.py tests/test_ascend_e
 #### 4. 回传要求
 - 按第 2 部分模板回传，遵守红线 #9（唯一压缩率口径 `(1 - 压后大小 / 压前大小) × 100%`）、统一称「实验组」并附「配置说明」、跨组内存用 `host_total_peak_bytes`，步时严格采用**同窗口相邻配对**并同时报 p50 / mean / p95 / max。
 ````
+
+
+### 本地 Phase B 代码进展（2026-12-23，尚未 push）
+
+上面的 Sync #4 执行说明保持原文，没有改写。服务器仍按该说明测试 Sync #4 并回传反馈。下面只记录本地已经完成、但还没有 push 的代码状态，不构成新的上机步骤。
+
+- B2-a 后台编码和 B2-b 预取预解码已在本地实现。`async_encode` 和 `async_decode` 默认关闭，`predecode_lookahead` 默认为 2。已经完成但尚未回收的后台编码，会在 `swap_in` 时先回收，不再丢弃压缩结果。
+- B1 已在本地完成。四个 overlay 的 offload 和 recompute 范围都只保留 `model.language_model.layers.{*}`。`act_stash.py` 的保护按模块判断：模块全冻结，且该次 forward 的输入都不需要梯度时，才跳过 put。前提是 `model.visual` 保持冻结，且视觉输入不需要梯度。
+- 每步 27 个未 pop 的 stash 按冻结 ViT block 处理。块数占比不是字节占比，不能把旧的编码时间比例估计当作收益。
+- RSS 只分析，未改分配器。
+- 本地 CPU 测试：五文件 56 passed、2 subtests passed；冻结模块保护测试 12 passed、12 subtests passed；已打补丁路径检查五项通过。910B 尚未验证，不报告步时或内存收益。
+- 这些改动只在本地提交，没有 push。在 Sync #4 反馈之前，不要把它们当作服务器应拉取的版本。

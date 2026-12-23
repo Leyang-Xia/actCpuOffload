@@ -354,6 +354,14 @@ class RefSwapHandle:
         self.pinned_slot: SlabSlot | None = None
         self.compressed_block: Any = None
         self.h2d_staging_slot: SlabSlot | None = None
+        # Phase B background pipeline state.
+        self.predecode_staging_slot: SlabSlot | None = None
+        self._encode_ticket: Any = None
+        self._predecode_ticket: Any = None
+        self._encode_abandoned = False
+        self.async_encode_submitted_count = 0
+        self.predecode_hit_count = 0
+        self.predecode_miss_count = 0
         self.d2h_start_event: Any = None
         self.d2h_event: Any = None
         self.h2d_start_event: Any = None
@@ -381,6 +389,14 @@ class RefSwapHandle:
             raise AssertionError(
                 f"Invariant violated: h2d_staging_slot live outside H2D_IN_PROGRESS (state={self.state.value})"
             )
+        if self.predecode_staging_slot is not None and (
+            self.state != SwapState.DDR_ONLY or self.compressed_block is None
+        ):
+            raise AssertionError(
+                f"Invariant violated: predecode_staging_slot live outside compressed DDR_ONLY (state={self.state.value})"
+            )
+        if self._encode_ticket is not None and self.pinned_slot is None:
+            raise AssertionError("Invariant violated: encode in flight without its pinned source")
         if self.state in (SwapState.DDR_ONLY, SwapState.EMPTY) and self.device_tensor is not None:
             raise AssertionError(f"Invariant violated: device_tensor live in state {self.state.value}")
         if self.state == SwapState.EMPTY:
@@ -388,6 +404,9 @@ class RefSwapHandle:
                 self.pinned_slot is not None
                 or self.compressed_block is not None
                 or self.h2d_staging_slot is not None
+                or self.predecode_staging_slot is not None
+                or self._encode_ticket is not None
+                or self._predecode_ticket is not None
             ):
                 raise AssertionError("Invariant violated: EMPTY handle still owns host resources")
 
@@ -444,6 +463,94 @@ class RefSwapHandle:
         self.check_invariants()
         self._notify()
 
+    def _publish_encode_result(self, outcome: Any, block: Any) -> None:
+        """Attach a finished background encode, or release it if no longer wanted."""
+        if (
+            self._encode_abandoned
+            or self.state != SwapState.DDR_ONLY
+            or self.pinned_slot is None
+            or self.compressed_block is not None
+        ):
+            if block is not None and self.codec is not None:
+                self.codec.release_block(block)
+            return
+        if outcome == CompressionOutcome.COMPRESSED and block is not None:
+            slot = self.pinned_slot
+            self.pinned_slot = None
+            self.compressed_block = block
+            self.arena.release(slot)
+        elif block is not None and self.codec is not None:
+            self.codec.release_block(block)
+
+    def poll_encode(self) -> bool:
+        """Publish this handle's background encode if it has completed (non-blocking)."""
+        ticket = self._encode_ticket
+        if ticket is None or not ticket.done:
+            return False
+        self._encode_ticket = None
+        self._publish_encode_result(ticket.outcome, ticket.block)
+        ticket.block = None
+        self.check_invariants()
+        self._notify()
+        return True
+
+    def settle_encode(self) -> None:
+        """Wait for this handle's background encode and publish its result."""
+        ticket = self._encode_ticket
+        if ticket is None:
+            return
+        self._encode_ticket = None
+        outcome, block = self.codec.wait_encode_job(ticket)
+        self._publish_encode_result(outcome, block)
+        self.check_invariants()
+        self._notify()
+
+    @property
+    def encode_pending(self) -> bool:
+        return self._encode_ticket is not None
+
+    @property
+    def predecode_pending(self) -> bool:
+        return self._predecode_ticket is not None or self.predecode_staging_slot is not None
+
+    def can_predecode(self) -> bool:
+        return bool(
+            self.state == SwapState.DDR_ONLY
+            and self.compressed_block is not None
+            and not self.compressed_block.released
+            and self._encode_ticket is None
+            and self._predecode_ticket is None
+            and self.predecode_staging_slot is None
+            and self.codec is not None
+            and self.codec.async_decode_enabled
+        )
+
+    def start_predecode(self) -> bool:
+        """Submit a background decode into a staging slot; the handle stays DDR_ONLY."""
+        if not self.can_predecode():
+            return False
+        staging = self.arena.allocate(self.layout.window_bytes)
+        ticket = self.codec.submit_decode_window(self.compressed_block, staging.tensor)
+        if ticket is None:
+            self.arena.release(staging)
+            return False
+        self.predecode_staging_slot = staging
+        self._predecode_ticket = ticket
+        self.check_invariants()
+        return True
+
+    def _drop_predecode(self) -> None:
+        """Cancel/wait any predecode and release its staging slot."""
+        ticket = self._predecode_ticket
+        self._predecode_ticket = None
+        if ticket is not None and self.codec is not None:
+            self.codec.cancel_decode(ticket)
+            self.codec.wait_decode_job(ticket, promote=False)
+        if self.predecode_staging_slot is not None:
+            slot = self.predecode_staging_slot
+            self.predecode_staging_slot = None
+            self.arena.release(slot)
+
     def complete_d2h(self) -> bool:
         """Host-synchronize D2H, optionally compress to DDR, drop HBM ref, enter ``DDR_ONLY``."""
         if self.state == SwapState.DDR_ONLY:
@@ -451,6 +558,8 @@ class RefSwapHandle:
         if self.state != SwapState.D2H_IN_PROGRESS:
             raise RuntimeError(f"complete_d2h requires D2H_IN_PROGRESS, got {self.state.value}")
 
+        # Host sync: the CPU (and any background encoder) may only read the
+        # pinned window after the D2H copy has physically completed.
         self.backend.host_synchronize_event(self.d2h_event)
         self._record_d2h_elapsed()
         self.device_tensor = None
@@ -460,12 +569,23 @@ class RefSwapHandle:
             and self.codec is not None
             and self.codec.config.enabled
         ):
-            outcome, block = self.codec.compress_window(
-                self.pinned_slot.tensor,
-                orig_dtype=self._orig_dtype,
-                site_key=self.site_key,
-                layout=self.layout,
-            )
+            if self.codec.async_encode_enabled:
+                ticket, outcome, block = self.codec.submit_encode_window(
+                    self.pinned_slot.tensor,
+                    orig_dtype=self._orig_dtype,
+                    site_key=self.site_key,
+                    layout=self.layout,
+                )
+                if ticket is not None:
+                    self._encode_ticket = ticket
+                    self.async_encode_submitted_count += 1
+            else:
+                outcome, block = self.codec.compress_window(
+                    self.pinned_slot.tensor,
+                    orig_dtype=self._orig_dtype,
+                    site_key=self.site_key,
+                    layout=self.layout,
+                )
             if outcome == CompressionOutcome.COMPRESSED and block is not None:
                 slot = self.pinned_slot
                 self.pinned_slot = None
@@ -501,16 +621,49 @@ class RefSwapHandle:
                 self.complete_h2d()
             return self.device_tensor
 
+        if self._encode_ticket is not None:
+            # Early pop while background encode is in flight: the pinned
+            # window still holds the original bytes and the encoder only
+            # reads it, so H2D straight from pinned_slot (same as the
+            # uncompressed path). The late encode result is discarded.
+            self._encode_abandoned = True
+            ticket = self._encode_ticket
+            if ticket.done:
+                # Finished but not yet published: drop the result now.
+                self._encode_ticket = None
+                if ticket.block is not None:
+                    self.codec.release_block(ticket.block)
+                    ticket.block = None
+            elif self.codec.cancel_encode(ticket, discard=True):
+                self._encode_ticket = None
+
         staging_slot: SlabSlot | None = None
         if self.compressed_block is not None:
             if self.codec is None:
                 raise RuntimeError("compressed_block present without SwapCoreAdaCodeCodec")
-            staging_slot = self.arena.allocate(self.layout.window_bytes)
-            try:
-                self.codec.decompress_into_window(self.compressed_block, staging_slot.tensor)
-            except BaseException:
-                self.arena.release(staging_slot)
-                raise
+            if self.predecode_staging_slot is not None:
+                pre_slot = self.predecode_staging_slot
+                pre_ticket = self._predecode_ticket
+                self.predecode_staging_slot = None
+                self._predecode_ticket = None
+                pre_ok = (
+                    True
+                    if pre_ticket is None
+                    else self.codec.wait_decode_job(pre_ticket, promote=True)
+                )
+                if pre_ok:
+                    staging_slot = pre_slot
+                    self.predecode_hit_count += 1
+                else:
+                    self.arena.release(pre_slot)
+                    self.predecode_miss_count += 1
+            if staging_slot is None:
+                staging_slot = self.arena.allocate(self.layout.window_bytes)
+                try:
+                    self.codec.decompress_into_window(self.compressed_block, staging_slot.tensor)
+                except BaseException:
+                    self.arena.release(staging_slot)
+                    raise
             src_u8 = staging_slot.tensor
             self.h2d_staging_slot = staging_slot
         elif self.pinned_slot is not None:
@@ -637,6 +790,17 @@ class RefSwapHandle:
         if self.h2d_event is not None:
             self.backend.host_synchronize_event(self.h2d_event)
             self._record_h2d_elapsed()
+        # Drain background jobs before releasing any buffer they may touch.
+        if self._encode_ticket is not None:
+            ticket = self._encode_ticket
+            self._encode_ticket = None
+            self._encode_abandoned = True
+            if self.codec is not None:
+                self.codec.cancel_encode(ticket, discard=True)
+                _, late_block = self.codec.wait_encode_job(ticket, discard=True)
+                if late_block is not None:
+                    self.codec.release_block(late_block)
+        self._drop_predecode()
         if self.pinned_slot is not None:
             slot = self.pinned_slot
             self.pinned_slot = None
@@ -689,6 +853,15 @@ class RefSwapCache:
 
         self._put_count = 0
         self._pop_count = 0
+        # Transition graph learned in the first iteration (pop order by put
+        # position), used by the B2-b predecode chain from the second on.
+        self._put_order: list[RefSwapHandle] = []
+        self._handle_to_put_idx: dict[int, int] = {}
+        self._pop_put_indices: list[int] = []
+        self._transitions: list[int] = []
+        self._is_first_iter = True
+        self._step_pop_count = 0
+        self._predecode_submitted_count = 0
         self._raw_tensor_bytes_total = 0
         self._raw_window_bytes_total = 0
 
@@ -804,8 +977,11 @@ class RefSwapCache:
             handle_id=hid,
             on_state_change=self._on_handle_change,
         )
+        self._poll_background_encodes()
         with self._lock:
             self._handles[hid] = handle
+        self._put_order.append(handle)
+        self._handle_to_put_idx[hid] = len(self._put_order) - 1
         self._put_count += 1
         self._raw_tensor_bytes_total += int(tensor.numel() * tensor.element_size())
         self._raw_window_bytes_total += handle.layout.window_bytes
@@ -821,17 +997,92 @@ class RefSwapCache:
         self._sample_host_peaks()
         return handle
 
+    def _poll_background_encodes(self) -> int:
+        """Reap completed background encodes and publish them on their handles."""
+        codec = self.codec
+        if codec is None or not codec.async_encode_enabled:
+            return 0
+        reaped = codec.poll_completed_encodes()
+        if reaped:
+            for h in list(self._handles.values()):
+                h.poll_encode()
+        return reaped
+
+    def _predecode_chain(self) -> int:
+        """B2-b: submit background decodes for up to lookahead future pops.
+
+        Walks the learned transition graph forward from the next pop. Only
+        submits decodes (no H2D, no HBM use). Handles that already have a
+        predecode are counted but never submitted twice.
+        """
+        codec = self.codec
+        if (
+            not self.enable_prefetch
+            or self._is_first_iter
+            or not self._transitions
+            or codec is None
+            or not codec.async_decode_enabled
+        ):
+            return 0
+        lookahead = codec.predecode_lookahead
+        occupied = 0
+        submitted = 0
+        step = self._step_pop_count + 1
+        while step < len(self._transitions) and occupied < lookahead:
+            put_idx = self._transitions[step]
+            step += 1
+            if not (0 <= put_idx < len(self._put_order)):
+                break
+            cand = self._put_order[put_idx]
+            if cand.handle_id not in self._handles:
+                break
+            if cand.state != SwapState.DDR_ONLY:
+                continue
+            if cand.predecode_pending:
+                occupied += 1
+                continue
+            if cand.encode_pending:
+                cand.poll_encode()
+            if cand.can_predecode() and cand.start_predecode():
+                submitted += 1
+                occupied += 1
+        self._predecode_submitted_count += submitted
+        return submitted
+
     def pop(self, handle: RefSwapHandle) -> Any:
         """Consume ``handle``, restoring its device tensor and freeing host resources."""
-        if handle.state == SwapState.REPLICATED and handle.handle_id in self._resident_order:
-            pass
+        self._poll_background_encodes()
+        put_idx = self._handle_to_put_idx.get(handle.handle_id)
+        if self._is_first_iter and put_idx is not None:
+            self._pop_put_indices.append(put_idx)
         tensor = handle.consume()
+        self._step_pop_count += 1
+        if self.enable_prefetch and not self._is_first_iter:
+            self._poll_background_encodes()
+            self._predecode_chain()
         self._pop_count += 1
         self._sample_host_peaks()
         return tensor
 
+    def _finish_iteration_history(self) -> None:
+        if self._is_first_iter and len(self._pop_put_indices) >= 2:
+            self._transitions = list(self._pop_put_indices)
+            self._is_first_iter = False
+        self._pop_put_indices.clear()
+        self._put_order.clear()
+        self._handle_to_put_idx.clear()
+        self._step_pop_count = 0
+
+    def drain_background(self) -> dict[str, int]:
+        """Cancel unstarted background jobs and wait for running ones."""
+        if self.codec is None:
+            return {"drained_encodes": 0, "drained_decodes": 0}
+        return self.codec.drain(cancel_pending=True)
+
     def step_end(self, step_idx: int | None = None) -> dict[str, Any]:
-        """Clear any unconsumed handles, finalize step codec metrics, and sample retention/RSS."""
+        """Drain background jobs, clear unconsumed handles, finalize step metrics, sample RSS."""
+        self._finish_iteration_history()
+        self.drain_background()
         for h in list(self._handles.values()):
             h.clear()
         self._handles.clear()
@@ -852,7 +1103,9 @@ class RefSwapCache:
         }
 
     def clear(self) -> None:
-        """Idempotently clear all live swap handles."""
+        """Drain background jobs, then idempotently clear all live swap handles."""
+        self._finish_iteration_history()
+        self.drain_background()
         for h in list(self._handles.values()):
             h.clear()
         self._handles.clear()

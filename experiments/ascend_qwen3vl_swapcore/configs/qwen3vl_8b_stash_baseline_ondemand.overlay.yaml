@@ -18,8 +18,12 @@ training:
 features:
   enable_activation_offload: true     # Enable activation offload via SwapCore
   recompute_plan:
+    apply_modules:                # B1: drop frozen model.visual.blocks.{*} (model.visual is frozen)
+      - model.language_model.layers.{*}
     op_replay_scopes: []              # Disable OpReplay selective activation caching
   activation_offload_plan:
+    apply_modules:                # B1: drop frozen model.visual.blocks.{*} (never popped in backward)
+      - model.language_model.layers.{*}
     impl: stash                       # MindSpeed-MM SwapCore activation stash tenant
     quantizer: null                   # Disable lossy device-side payload quantization
   swap_plan:

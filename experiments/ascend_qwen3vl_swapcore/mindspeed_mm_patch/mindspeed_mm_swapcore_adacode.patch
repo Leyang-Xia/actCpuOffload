@@ -1,3 +1,128 @@
+diff --git a/mindspeed_mm/fsdp/features/memory/act_stash.py b/mindspeed_mm/fsdp/features/memory/act_stash.py
+index b05bc52..e1f91bc 100644
+--- a/mindspeed_mm/fsdp/features/memory/act_stash.py
++++ b/mindspeed_mm/fsdp/features/memory/act_stash.py
+@@ -52,8 +52,10 @@ SwapCore).
+ """
+ import functools
+ import logging
++import os
+ 
+ import torch
++from torch.utils._pytree import tree_flatten
+ from torch.autograd.graph import saved_tensors_hooks
+ 
+ from mindspeed_mm.fsdp.log import print_rank
+@@ -82,6 +84,67 @@ def _stashable(tensor: torch.Tensor) -> bool:
+     return tensor.untyped_storage().size() > 0
+ 
+ 
++
++# B1 frozen-module guard -----------------------------------------------------
++# ActStash puts every stashable tensor saved inside a wrapped module. When the
++# whole module is frozen and nothing entering its forward needs a gradient, its
++# outputs do not require grad, the module is not part of the backward graph, and
++# its packed tensors (checkpoint boundary inputs included) are never unpacked;
++# they only occupy host memory until step_end(). Such puts are skipped.
++#
++# The decision is per module forward, never per tensor: a requires_grad=False
++# tensor saved by a trainable module (e.g. a checkpoint boundary input, or a
++# frozen weight used by a differentiable op) is still put, because backward
++# unpacks it.
++#
++# Default on. Set ACT_STASH_SKIP_FROZEN_MODULES=0 (or false/off/no) to restore
++# the previous behavior of putting every stashable tensor.
++_SKIP_FROZEN_ENV = "ACT_STASH_SKIP_FROZEN_MODULES"
++
++
++def _skip_frozen_modules_enabled() -> bool:
++    return os.environ.get(_SKIP_FROZEN_ENV, "1").strip().lower() not in ("0", "false", "off", "no")
++
++
++def _module_fully_frozen(module) -> bool:
++    """True iff the module owns at least one parameter and none of its
++    parameters (including submodules) requires grad. A module without
++    parameters is not treated as frozen."""
++    if module is None:
++        return False
++    saw_param = False
++    for param in module.parameters():
++        saw_param = True
++        if param.requires_grad:
++            return False
++    return saw_param
++
++
++def _any_input_requires_grad(args, kwargs) -> bool:
++    """True iff any tensor leaf of the forward inputs (positional, keyword,
++    nested containers) requires grad. If the input tree cannot be inspected,
++    answer True so the guard does not skip."""
++    try:
++        leaves = tree_flatten((args, kwargs))[0]
++    except Exception:  # pragma: no cover - defensive
++        return True
++    for leaf in leaves:
++        if isinstance(leaf, torch.Tensor) and leaf.requires_grad:
++            return True
++    return False
++
++
++def _frozen_forward_needs_no_backward(module, args, kwargs) -> bool:
++    if not torch.is_grad_enabled():
++        # Nothing is recorded for backward in this forward; leave it alone.
++        return False
++    if not _skip_frozen_modules_enabled():
++        return False
++    if not _module_fully_frozen(module):
++        return False
++    return not _any_input_requires_grad(args, kwargs)
++
++
+ class ActStashHooks(saved_tensors_hooks):
+     """saved_tensors_hooks tenant: pack = cache.put, unpack = cache.pop.
+ 
+@@ -91,13 +154,18 @@ class ActStashHooks(saved_tensors_hooks):
+     (retain_graph replays unpack), so a pop miss is always a bug, not a race.
+     """
+ 
+-    def __init__(self, cache: SwapCache, quantizer=None):
++    def __init__(self, cache: SwapCache, quantizer=None, skip_puts: bool = False):
+         self._cache = cache
+         self._quantizer = quantizer
++        # B1: set by the module wrapper when this forward belongs to a fully
++        # frozen module whose inputs do not require grad. Such tensors pass
++        # through as their own token, exactly like ineligible tensors, so an
++        # unpack (if one ever happened) returns the original tensor.
++        self._skip_puts = skip_puts
+         super().__init__(self._pack, self._unpack)
+ 
+     def _pack(self, tensor: torch.Tensor):
+-        if not _stashable(tensor):
++        if self._skip_puts or not _stashable(tensor):
+             return tensor
+         return self._cache.put(tensor, quantizer=self._quantizer)
+ 
+@@ -126,10 +194,11 @@ def get_act_stash_modules(model, apply_modules):
+     return matched_modules
+ 
+ 
+-def _act_stash_wrapper(forward_func, cache, quantizer=None):
++def _act_stash_wrapper(forward_func, cache, quantizer=None, module=None):
+     @functools.wraps(forward_func)
+     def wrapper(*args, **kwargs):
+-        with ActStashHooks(cache, quantizer=quantizer):
++        skip_puts = _frozen_forward_needs_no_backward(module, args, kwargs)
++        with ActStashHooks(cache, quantizer=quantizer, skip_puts=skip_puts):
+             return forward_func(*args, **kwargs)
+     return wrapper
+ 
+@@ -142,5 +211,5 @@ def apply_act_stash_modules(model, apply_modules, cache: SwapCache, quantizer=No
+     checkpoint boundary inputs (see module docstring)."""
+     for name, module in get_act_stash_modules(model, apply_modules):
+         print_rank(logger.info, f'Applying act stash to module: {name}')
+-        module.forward = _act_stash_wrapper(module.forward, cache, quantizer=quantizer)
++        module.forward = _act_stash_wrapper(module.forward, cache, quantizer=quantizer, module=module)
+     return model
 diff --git a/mindspeed_mm/fsdp/features/memory/slab_arena.py b/mindspeed_mm/fsdp/features/memory/slab_arena.py
 index 496fd8d..d71f2c7 100644
 --- a/mindspeed_mm/fsdp/features/memory/slab_arena.py
@@ -147,7 +272,7 @@ index 496fd8d..d71f2c7 100644
              'free_slabs': len(self._free),
              'total_slabs': len(owned),
 diff --git a/mindspeed_mm/fsdp/features/memory/swap_core.py b/mindspeed_mm/fsdp/features/memory/swap_core.py
-index b25a837..caddaa9 100644
+index b25a837..427ccfd 100644
 --- a/mindspeed_mm/fsdp/features/memory/swap_core.py
 +++ b/mindspeed_mm/fsdp/features/memory/swap_core.py
 @@ -46,7 +46,7 @@ from dataclasses import dataclass
@@ -186,7 +311,7 @@ index b25a837..caddaa9 100644
          self.tensor: Optional[torch.Tensor] = tensor
          self.id = next(SwapHandle._id_counter)
          self._cpu_arena = cpu_arena
-@@ -111,6 +122,12 @@ class SwapHandle:
+@@ -111,6 +122,17 @@ class SwapHandle:
          # clear() (releasing whatever the meta holds, e.g. scales).
          self.quantizer = quantizer
          self.meta = meta
@@ -196,10 +321,15 @@ index b25a837..caddaa9 100644
 +        self._compressed_block = None
 +        self._window_layout: Optional[TensorBufferLayout] = None
 +        self._h2d_staging_buf: Optional[TensorBuffer] = None
++        # Phase B background pipeline state (unused while switches are off).
++        self._encode_ticket = None
++        self._encode_abandoned = False
++        self._predecode_ticket = None
++        self._predecode_staging_buf: Optional[TensorBuffer] = None
          # H2D/D2H share one stream by default: on a half-duplex host link,
          # concurrent streams compete for bandwidth while a single stream
          # serializes both directions and eliminates cross-stream races.
-@@ -159,6 +176,45 @@ class SwapHandle:
+@@ -159,6 +181,191 @@ class SwapHandle:
          self._cpu_arena.free(self._cpu_buf)
          self._cpu_buf = None
  
@@ -239,13 +369,159 @@ index b25a837..caddaa9 100644
 +            self._free_cpu_buf()
 +            self._notify_host_mem_change()
 +
++    def _async_encode_enabled(self) -> bool:
++        return bool(getattr(self._codec, "async_encode_enabled", False))
++
++    def _async_decode_enabled(self) -> bool:
++        return bool(getattr(self._codec, "async_decode_enabled", False))
++
++    def _submit_encode_cpu_buf(self) -> None:
++        """B2-a: host-sync D2H, then hand the pinned window to the background encoder.
++
++        The pinned _cpu_buf stays owned by this handle until the encode result
++        is published (and only released then, on success) or the handle is
++        cleared after the job has been waited.
++        """
++        _host_sync_event(self._d2h_event)
++        layout = self._cpu_buf.extract_layout()
++        ticket, outcome, block = self._codec.submit_encode_window(
++            self._cpu_buf.slab_slice,
++            orig_dtype=layout.dtype,
++            site_key=self._site_key,
++            layout=layout,
++        )
++        if ticket is not None:
++            self._encode_ticket = ticket
++            self._window_layout = layout
++            return
++        outcome_val = getattr(outcome, "value", outcome)
++        if outcome_val == "compressed" and block is not None:
++            self._compressed_block = block
++            self._window_layout = layout
++            self._free_cpu_buf()
++            self._notify_host_mem_change()
++
++    def _publish_encode_result(self, outcome, block) -> None:
++        outcome_val = getattr(outcome, "value", outcome)
++        if (
++            self._encode_abandoned
++            or self._state != SwapState.DDR_ONLY
++            or self._cpu_buf is None
++            or self._compressed_block is not None
++        ):
++            # Late result for a handle that already loaded from pinned or was cleared.
++            if block is not None:
++                self._codec.release_block(block)
++            return
++        if outcome_val == "compressed" and block is not None:
++            self._compressed_block = block
++            self._free_cpu_buf()
++            self._notify_host_mem_change()
++        elif block is not None:
++            self._codec.release_block(block)
++
++    def _poll_async_encode(self) -> bool:
++        """Publish this handle's background encode if it already finished."""
++        ticket = self._encode_ticket
++        if ticket is None or not ticket.done:
++            return False
++        self._encode_ticket = None
++        self._publish_encode_result(ticket.outcome, ticket.block)
++        ticket.block = None
++        return True
++
++    def _settle_async_encode(self) -> None:
++        """Wait for this handle's background encode and publish its result."""
++        ticket = self._encode_ticket
++        if ticket is None:
++            return
++        if not ticket.done:
++            self._codec.poll_completed_encodes()
++        if ticket.done:
++            self._encode_ticket = None
++            self._publish_encode_result(ticket.outcome, ticket.block)
++            ticket.block = None
++            return
++        self._encode_ticket = None
++        outcome, block = self._codec.wait_encode_job(ticket)
++        self._publish_encode_result(outcome, block)
++
++    def _abandon_async_encode(self) -> None:
++        """Early use while encode is in flight: keep pinned data, discard the late result."""
++        ticket = self._encode_ticket
++        if ticket is None:
++            return
++        self._encode_abandoned = True
++        if ticket.done:
++            self._encode_ticket = None
++            if ticket.block is not None:
++                self._codec.release_block(ticket.block)
++                ticket.block = None
++        elif self._codec.cancel_encode(ticket, discard=True):
++            # Cancelled before start: the job will never touch the pinned buffer.
++            self._encode_ticket = None
++        # else: running; clear() waits for it before freeing _cpu_buf.
++
++    def _drain_async_jobs(self) -> None:
++        """Cancel unstarted jobs and wait running ones before buffers are released."""
++        ticket = self._encode_ticket
++        if ticket is not None:
++            self._encode_ticket = None
++            self._encode_abandoned = True
++            self._codec.cancel_encode(ticket, discard=True)
++            _, late_block = self._codec.wait_encode_job(ticket, discard=True)
++            if late_block is not None:
++                self._codec.release_block(late_block)
++        self._drop_predecode()
++
++    def _can_predecode(self) -> bool:
++        return bool(
++            self._state == SwapState.DDR_ONLY
++            and self._compressed_block is not None
++            and not self._compressed_block.released
++            and self._window_layout is not None
++            and self._encode_ticket is None
++            and self._predecode_ticket is None
++            and self._predecode_staging_buf is None
++            and self.meta is None
++            and self._async_decode_enabled()
++        )
++
++    def _start_predecode(self) -> bool:
++        """B2-b: submit a background decode into a staging buffer; stays DDR_ONLY."""
++        if not self._can_predecode():
++            return False
++        staging = self._cpu_arena.allocate_for_layout(self._window_layout)
++        ticket = self._codec.submit_decode_window(self._compressed_block, staging.slab_slice)
++        if ticket is None:
++            self._cpu_arena.free(staging)
++            return False
++        self._predecode_staging_buf = staging
++        self._predecode_ticket = ticket
++        self._notify_host_mem_change()
++        return True
++
++    def _predecode_marked(self) -> bool:
++        return self._predecode_ticket is not None or self._predecode_staging_buf is not None
++
++    def _drop_predecode(self) -> None:
++        ticket = self._predecode_ticket
++        self._predecode_ticket = None
++        if ticket is not None:
++            self._codec.cancel_decode(ticket)
++            self._codec.wait_decode_job(ticket, promote=False)
++        if self._predecode_staging_buf is not None:
++            self._cpu_arena.free(self._predecode_staging_buf)
++            self._predecode_staging_buf = None
++            self._notify_host_mem_change()
++
 +    def is_compressed(self) -> bool:
 +        return self._compressed_block is not None
 +
      def bytes(self) -> int:
          return self._bytes
  
-@@ -200,7 +256,7 @@ class SwapHandle:
+@@ -200,7 +407,7 @@ class SwapHandle:
      def can_load(self) -> bool:
          return self._state == SwapState.DDR_ONLY
  
@@ -254,16 +530,19 @@ index b25a837..caddaa9 100644
          if self._state != SwapState.D2H_IN_PROGRESS:
              return MemDelta(0, 0)
          # Two distinct responsibilities, never shared on one ambient wait:
-@@ -219,6 +275,8 @@ class SwapHandle:
+@@ -219,6 +426,11 @@ class SwapHandle:
              self._d2h_event.wait(self._put_stream)
          self.tensor = None
          self._state = SwapState.DDR_ONLY
 +        if compress and self._codec is not None and self._cpu_buf is not None and self.meta is None:
-+            self._compress_cpu_buf()
++            if self._async_encode_enabled():
++                self._submit_encode_cpu_buf()
++            else:
++                self._compress_cpu_buf()
          return MemDelta(hbm=-self._bytes, ddr=0)
  
      def _wait_h2d(self) -> MemDelta:
-@@ -233,9 +291,12 @@ class SwapHandle:
+@@ -233,9 +445,12 @@ class SwapHandle:
          self._h2d_event.wait(cur)
          if cur != self._put_stream:
              self._h2d_event.wait(self._put_stream)
@@ -279,7 +558,14 @@ index b25a837..caddaa9 100644
          self._state = SwapState.REPLICATED
          return MemDelta(hbm=0, ddr=0)
  
-@@ -263,6 +324,19 @@ class SwapHandle:
+@@ -260,9 +475,26 @@ class SwapHandle:
+         first (tests call _sync_device()). Tenants should prefer pop/consume,
+         which land the payload on device with proper ordering."""
+         self.wait()
++        if self._encode_ticket is not None:
++            # Host reads below need the settled representation.
++            _host_sync_event(self._d2h_event)
++            self._settle_async_encode()
          if self._state in (SwapState.HBM_ONLY, SwapState.REPLICATED):
              return self.tensor
          if self._state == SwapState.DDR_ONLY:
@@ -299,7 +585,7 @@ index b25a837..caddaa9 100644
              if self._cpu_buf is None:
                  raise RuntimeError(f"Handle {self.id}: no cpu buffer in DDR_ONLY")
              return self._cpu_buf.restored
-@@ -305,6 +379,7 @@ class SwapHandle:
+@@ -305,6 +537,7 @@ class SwapHandle:
              self._d2h_event.record(self._d2h_stream)
          self._d2h_issued = True
          self._state = SwapState.D2H_IN_PROGRESS
@@ -307,17 +593,47 @@ index b25a837..caddaa9 100644
          return MemDelta(hbm=0, ddr=self._bytes)
  
      def swap_in(self) -> MemDelta:
-@@ -315,6 +390,34 @@ class SwapHandle:
+@@ -315,6 +548,64 @@ class SwapHandle:
              raise RuntimeError(f"Handle {self.id}: cannot load while offload in progress")
          self._ensure_state(SwapState.DDR_ONLY)
  
++        if self._encode_ticket is not None:
++            # Reap finished background encodes first: ticket.done is only set by
++            # poll_completed_encodes() / wait_encode_job(), so without this reap a
++            # finished-but-unreaped encode would be mistaken for a running one and
++            # its compressed result discarded.
++            if (
++                not self._encode_ticket.done
++                and self._codec is not None
++                and hasattr(self._codec, "poll_completed_encodes")
++            ):
++                self._codec.poll_completed_encodes()
++            self._poll_async_encode()
++        if self._encode_ticket is not None:
++            # Encode still running: _cpu_buf still holds the original bytes, so
++            # load from it exactly like the uncompressed path and discard the
++            # late result.
++            self._abandon_async_encode()
++
 +        if self._compressed_block is not None:
 +            if self._window_layout is None or self._codec is None:
 +                raise RuntimeError(f"Handle {self.id}: missing layout or codec for compressed swap_in")
-+            staging = self._cpu_arena.allocate_for_layout(self._window_layout)
++            predecoded = None
++            if self._predecode_staging_buf is not None:
++                pre_buf = self._predecode_staging_buf
++                pre_ticket = self._predecode_ticket
++                self._predecode_staging_buf = None
++                self._predecode_ticket = None
++                pre_ok = True if pre_ticket is None else self._codec.wait_decode_job(pre_ticket, promote=True)
++                if pre_ok:
++                    predecoded = pre_buf
++                else:
++                    self._cpu_arena.free(pre_buf)
++            staging = predecoded if predecoded is not None else self._cpu_arena.allocate_for_layout(self._window_layout)
 +            h2d_submitted = False
 +            try:
-+                self._codec.decompress_into_window(self._compressed_block, staging.slab_slice)
++                if predecoded is None:
++                    self._codec.decompress_into_window(self._compressed_block, staging.slab_slice)
 +                with switch_to_specified_stream(self._put_stream):
 +                    landing = staging.prepare_landing()
 +                with switch_to_specified_stream(self._h2d_stream):
@@ -342,13 +658,17 @@ index b25a837..caddaa9 100644
          if self._cpu_buf is None:
              raise RuntimeError(f"Handle {self.id}: no cpu buffer to load from")
  
-@@ -346,20 +449,29 @@ class SwapHandle:
+@@ -346,20 +637,33 @@ class SwapHandle:
          # with it whatever the meta references (e.g. quant scale tensors).
          # pop() snapshots quantizer/meta before calling consume() -> clear().
          self.quantizer = self.meta = None
 -        delta = self.wait()
 +        was_d2h = self._state == SwapState.D2H_IN_PROGRESS
 +        delta = self._wait_d2h(compress=False) + self._wait_h2d()
++        if self._encode_ticket is not None or self._predecode_marked():
++            if self._h2d_event is not None and self._h2d_issued:
++                _host_sync_event(self._h2d_event)
++            self._drain_async_jobs()
 +        if was_d2h and self._codec is not None and self._cpu_buf is not None:
 +            _host_sync_event(self._d2h_event)
          if self._state == SwapState.HBM_ONLY:
@@ -373,7 +693,7 @@ index b25a837..caddaa9 100644
              self.tensor = None
              self._state = SwapState.EMPTY
              return delta + MemDelta(hbm=0, ddr=-self._bytes)
-@@ -367,6 +479,8 @@ class SwapHandle:
+@@ -367,6 +671,8 @@ class SwapHandle:
          # has already settled any in-flight state into the branches above.
          self.tensor = None
          self._free_cpu_buf()
@@ -382,7 +702,7 @@ index b25a837..caddaa9 100644
          self._state = SwapState.EMPTY
          return delta
  
-@@ -434,7 +548,8 @@ class SwapCache:
+@@ -434,7 +740,8 @@ class SwapCache:
                   h2d_stream=None, d2h_stream=None, *,
                   cpu_arena: SlabArena, eviction_policy="fifo",
                   enable_prefetch: bool = True,
@@ -392,7 +712,7 @@ index b25a837..caddaa9 100644
          if not IS_DEVICE_AVAILABLE:
              raise RuntimeError(
                  "SwapCache requires a usable device (CUDA/NPU); swap is not "
-@@ -461,6 +576,10 @@ class SwapCache:
+@@ -461,6 +768,10 @@ class SwapCache:
          self._h2d_stream = h2d_stream
          self._d2h_stream = d2h_stream
          self._cpu_arena = cpu_arena
@@ -403,7 +723,7 @@ index b25a837..caddaa9 100644
          self._eviction_policy = eviction_policy
          self.handles: dict = {}  # insertion-ordered set of live handles (the key IS the entry)
          self.hbm_bytes = 0
-@@ -509,6 +628,41 @@ class SwapCache:
+@@ -509,6 +820,41 @@ class SwapCache:
          """Bytes that will remain in HBM once in-flight D2H copies complete."""
          return self.hbm_bytes - self._in_flight_bytes()
  
@@ -445,15 +765,16 @@ index b25a837..caddaa9 100644
      def _wait_oldest_d2h(self) -> None:
          """Wait for the earliest-issued in-flight D2H to complete, freeing HBM fastest."""
          if not self._d2h_in_flight:
-@@ -516,6 +670,7 @@ class SwapCache:
+@@ -516,6 +862,8 @@ class SwapCache:
          handle = next(iter(self._d2h_in_flight))
          self._apply(handle.wait())
          self._d2h_in_flight.pop(handle, None)
++        self._poll_async_encodes()
 +        self._record_host_watermark()
  
      def _evict_one(self) -> bool:
          """Evict one policy-selected victim; False if none is evictable."""
-@@ -583,6 +738,7 @@ class SwapCache:
+@@ -583,6 +931,7 @@ class SwapCache:
              return
          self._evict_to_soft_limit()
          self._wait_for_hard_limit()
@@ -461,7 +782,7 @@ index b25a837..caddaa9 100644
  
      def _evict_to_soft_limit(self) -> None:
          """Soft limit, projected reading: evict proactively until the bytes
-@@ -635,12 +791,15 @@ class SwapCache:
+@@ -635,12 +984,16 @@ class SwapCache:
          handle = SwapHandle(tensor, h2d_stream=self._h2d_stream,
                              d2h_stream=self._d2h_stream,
                              cpu_arena=self._cpu_arena, quantizer=quantizer,
@@ -469,6 +790,7 @@ index b25a837..caddaa9 100644
 +                            meta=meta, codec=self._codec,
 +                            site_key=f"put_{len(self._put_order)}",
 +                            on_host_mem_change=self._record_host_watermark)
++        self._poll_async_encodes()
          self.handles[handle] = None
          self._put_order.append(handle)
          self._handle_to_put_idx[handle] = len(self._put_order) - 1
@@ -478,24 +800,81 @@ index b25a837..caddaa9 100644
          self._iter_stats['put_cnt'] += 1
          return handle
  
-@@ -678,6 +837,7 @@ class SwapCache:
+@@ -676,8 +1029,10 @@ class SwapCache:
+ 
+         if self.enable_prefetch and not self._is_first_iter:
              self._prefetch_chain()
++            self._predecode_chain()
          self._pop_count += 1
          self._iter_stats['pop_cnt'] += 1
 +        self._record_host_watermark()
  
          # An emptied handle set does NOT trigger a spontaneous clear: the
          # foundation cannot infer training-step boundaries from its own state,
-@@ -745,6 +905,8 @@ class SwapCache:
+@@ -691,6 +1046,50 @@ class SwapCache:
+                 return quantizer.dequantize(tensor, meta)
+         return tensor
+ 
++    def _poll_async_encodes(self) -> None:
++        codec = self._codec
++        if codec is None or not getattr(codec, "async_encode_enabled", False):
++            return
++        if codec.poll_completed_encodes():
++            for handle in list(self.handles):
++                handle._poll_async_encode()
++            for handle in list(self._d2h_in_flight):
++                handle._poll_async_encode()
++
++    def _predecode_chain(self) -> None:
++        """B2-b: predecode up to predecode_lookahead future pops on the transition graph.
++
++        Runs after _prefetch_chain and only submits decodes: no H2D is issued
++        and no HBM is reserved here. Handles that already carry a predecode are
++        counted towards the lookahead but never submitted twice.
++        """
++        codec = self._codec
++        if codec is None or not getattr(codec, "async_decode_enabled", False):
++            return
++        lookahead = int(getattr(codec, "predecode_lookahead", 0))
++        if lookahead <= 0 or self.prefetch_capacity_bytes == 0:
++            return
++        self._poll_async_encodes()
++        occupied = 0
++        step = self._pop_count + 1
++        while step < len(self._transitions) and occupied < lookahead:
++            put_idx = self._transitions[step]
++            step += 1
++            if not (0 <= put_idx < len(self._put_order)):
++                break
++            handle = self._put_order[put_idx]
++            if handle not in self.handles:
++                break
++            if handle._state != SwapState.DDR_ONLY:
++                continue
++            if handle._predecode_marked():
++                occupied += 1
++                continue
++            if handle._encode_ticket is not None:
++                handle._poll_async_encode()
++            if handle._start_predecode():
++                occupied += 1
++
+     def _prefetch_chain(self) -> None:
+         """Chain prefetch: walk the transition graph from the current pop
+         position, pulling future-pop tensors back to HBM. The walk skips over
+@@ -745,6 +1144,11 @@ class SwapCache:
  
      def clear(self) -> None:
          """end_iteration() + release all handles; keeps _transitions for reuse."""
++        # Drain background encode/decode jobs before any handle buffer is released.
++        if self._codec is not None and hasattr(self._codec, "drain"):
++            self._codec.drain(cancel_pending=True)
 +        self._last_step_host_peak_bytes = max(
 +            self._step_host_peak_bytes, self._current_host_total_bytes())
          self.end_iteration()
          for handle in self.handles:
              handle.clear()
-@@ -753,6 +915,7 @@ class SwapCache:
+@@ -753,6 +1157,7 @@ class SwapCache:
          self.hbm_bytes = 0
          self.ddr_bytes = 0
          self._cpu_arena.end_iteration()
@@ -790,7 +1169,7 @@ index 84ebbcc..4180607 100644
 +        if self._codec is not None:
 +            self._codec.close()
 diff --git a/mindspeed_mm/fsdp/params/feature_args.py b/mindspeed_mm/fsdp/params/feature_args.py
-index 73ac3db..5f0ff94 100644
+index 73ac3db..ab8e875 100644
 --- a/mindspeed_mm/fsdp/params/feature_args.py
 +++ b/mindspeed_mm/fsdp/params/feature_args.py
 @@ -13,6 +13,7 @@
@@ -801,7 +1180,7 @@ index 73ac3db..5f0ff94 100644
  import math
  from dataclasses import dataclass, field
  from typing import List, Literal, Optional
-@@ -23,6 +24,136 @@ from mindspeed_mm.fsdp.config.arguments.base_args import BaseArguments
+@@ -23,6 +24,154 @@ from mindspeed_mm.fsdp.config.arguments.base_args import BaseArguments
  from .quantizer_args import QuantizerPlan, _coerce_quantizer_field
  
  
@@ -875,6 +1254,18 @@ index 73ac3db..5f0ff94 100644
 +        default=False,
 +        metadata={"help": "Debug flag: decode and byte-compare immediately after every encode."},
 +    )
++    async_encode: bool = field(
++        default=False,
++        metadata={"help": "Phase B / B2-a: submit background AdaCode encode after D2H host sync and release the pinned slot only when the encode completes. Requires storage_mode='native_arena'. Default False keeps the synchronous Phase A path."},
++    )
++    async_decode: bool = field(
++        default=False,
++        metadata={"help": "Phase B / B2-b: on the prefetch chain (enable_prefetch=True, from the second iteration), predecode compressed DDR_ONLY handles up to predecode_lookahead pops ahead. Requires storage_mode='native_arena'. Default False."},
++    )
++    predecode_lookahead: int = field(
++        default=2,
++        metadata={"help": "Number of future pops (1..2 recommended, allowed 0..8) to predecode ahead on the prefetch chain when async_decode=True."},
++    )
 +
 +    @model_validator(mode='before')
 +    @classmethod
@@ -911,6 +1302,9 @@ index 73ac3db..5f0ff94 100644
 +        if self.arena_chunk_bytes < 1024 * 1024:
 +            raise ValueError(
 +                f"swap_plan.cpu_compression.arena_chunk_bytes must be >= {1024 * 1024}, got {self.arena_chunk_bytes}")
++        if not (0 <= self.predecode_lookahead <= 8):
++            raise ValueError(
++                f"swap_plan.cpu_compression.predecode_lookahead must be in [0, 8], got {self.predecode_lookahead}")
 +        return self
 +
 +    def to_codec_dict(self) -> dict:
@@ -932,13 +1326,16 @@ index 73ac3db..5f0ff94 100644
 +            "arena_chunk_bytes": self.arena_chunk_bytes,
 +            "nt_store_policy": self.nt_store_policy,
 +            "verify_roundtrip": self.verify_roundtrip,
++            "async_encode": self.async_encode,
++            "async_decode": self.async_decode,
++            "predecode_lookahead": self.predecode_lookahead,
 +        }
 +
 +
  class SwapPlanConfig(BaseArguments):
      """Physical resources of the shared swap cache (HBM<->DDR async swap),
      owned by the SwapManager. Memory features (op replay, act stash, ...)
-@@ -69,6 +200,19 @@ class SwapPlanConfig(BaseArguments):
+@@ -69,6 +218,19 @@ class SwapPlanConfig(BaseArguments):
          default="fifo",
          metadata={"help": "Swap cache eviction policy: 'fifo' or 'belady'. With keep_rate=0 (default) every put evicts everything and the two policies are equivalent; belady matters when keep_rate > 0 (evict the farthest-future use). 'size_order' evicts the largest payload first, so a byte budget is freed with the fewest copies (host issue economy); it matters under bursts (keep_rate > 0, prefetch backlog, hard-limit reclaim)."},
      )
@@ -958,7 +1355,7 @@ index 73ac3db..5f0ff94 100644
  
      @model_validator(mode='after')
      def _check_rates(self):
-@@ -421,3 +565,31 @@ class FeatureArguments(BaseArguments):
+@@ -421,3 +583,31 @@ class FeatureArguments(BaseArguments):
              plan.vocab_tile_size = None
              plan.store_logits = False
          return self

@@ -76,6 +76,29 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
             continue
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         stripped = cleaned.strip()
+        if stripped.startswith("- "):
+            # Block-sequence item: attach to the most recent key that opened
+            # an empty mapping (a key whose value is a list).
+            # The key that opened the list sits one level up: its value is the
+            # empty mapping pushed for "key:" with no inline value (or the list
+            # created by an earlier item).
+            holder = None
+            if len(stack) >= 2 and isinstance(stack[-1][1], (dict, list)):
+                owner = stack[-2][1]
+                for k in reversed(list(owner)):
+                    if owner[k] is stack[-1][1]:
+                        holder = (owner, k)
+                        break
+            if holder is None:
+                raise ValueError(f"List item without a parent key at line {lineno}: {raw_line!r}")
+            owner, k = holder
+            if isinstance(owner[k], dict) and not owner[k]:
+                owner[k] = []
+                stack[-1] = (stack[-1][0], owner[k])
+            if not isinstance(owner[k], list):
+                raise ValueError(f"List item under non-list key at line {lineno}: {raw_line!r}")
+            owner[k].append(_parse_yaml_scalar(stripped[2:].strip()))
+            continue
         if ":" not in stripped:
             raise ValueError(f"Invalid YAML mapping line {lineno}: {raw_line!r}")
         key, rest = stripped.split(":", 1)
@@ -1054,7 +1077,7 @@ class TestMindSpeedMMPatchKit(unittest.TestCase):
         self.assertEqual(manifest["upstream_commit"], "2b5ed5484eee3578e917ce5002d69461e9c3dc43")
         actual_sha = hashlib.sha256(self.PATCH_FILE.read_bytes()).hexdigest()
         self.assertEqual(manifest["patch_sha256"], actual_sha)
-        self.assertEqual(len(manifest["files"]), 5)
+        self.assertEqual(len(manifest["files"]), 6)
 
         proc = subprocess.run(
             [sys.executable, str(self.APPLY_SCRIPT), "--help"],
@@ -1140,6 +1163,127 @@ features:
                 self.assertEqual(merged["features"]["swap_plan"]["capacity_mb"], 0)
                 self.assertIs(merged["features"]["swap_plan"]["enable_prefetch"], False)
                 self.assertEqual(merged["features"]["recompute_plan"]["op_replay_scopes"], [])
+
+
+# Upstream examples/qwen3vl/qwen3vl_8B_config_v1.yaml at 2b5ed54 (sha256
+# 54e4f65c75cdee2e243dcb4f237ca13021f482aff9fed9937ea3d1cd62b33103), reduced to
+# the sections that matter for the B1 merge check.
+UPSTREAM_QWEN3VL_8B_BASE = """parallel:
+  fsdp_plan:
+    apply_modules:
+      - model.language_model.embed_tokens
+      - model.visual
+      - model.visual.deepstack_merger_list.{*}
+      - model.visual.blocks.{*}
+      - model.visual.merger
+      - model.language_model
+      - model.language_model.layers.{*}
+      - lm_head
+    param_dtype: bf16
+model:
+  model_id: qwen3_vl
+  freeze:
+    - model.visual
+features:
+  recompute: true
+  recompute_plan:
+    apply_modules:
+      - model.visual.blocks.{*}
+      - model.language_model.layers.{*}
+  enable_activation_offload: true
+  activation_offload_plan:
+    apply_modules:
+     - model.visual.blocks.{*}
+     - model.language_model.layers.{*}
+training:
+  optimizer: adamw_swap
+"""
+
+
+class TestB1FrozenVisualApplyModules(unittest.TestCase):
+    """B1: overlays drop frozen model.visual.blocks.{*} from both plans."""
+
+    APPLY_SCRIPT = KIT_DIR / "mindspeed_mm_patch" / "apply_to_mindspeed_mm.py"
+    LANG = ["model.language_model.layers.{*}"]
+
+    def _merge(self, base_text: str, overlay_name: str) -> dict[str, Any]:
+        import yaml  # type: ignore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = Path(tmp) / "base.yaml"
+            out_path = Path(tmp) / "merged.yaml"
+            base_path.write_text(base_text, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(self.APPLY_SCRIPT),
+                    "--merge-config",
+                    "--base-yaml",
+                    str(base_path),
+                    "--overlay-yaml",
+                    str(CONFIG_DIR / overlay_name),
+                    "--output-yaml",
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return yaml.safe_load(out_path.read_text(encoding="utf-8"))
+
+    def test_overlays_declare_language_only_apply_modules(self) -> None:
+        import yaml  # type: ignore
+
+        for fname in TestYamlOverlays.OVERLAY_NAMES:
+            feat = yaml.safe_load((CONFIG_DIR / fname).read_text(encoding="utf-8"))["features"]
+            self.assertEqual(feat["activation_offload_plan"]["apply_modules"], self.LANG, fname)
+            self.assertEqual(feat["recompute_plan"]["apply_modules"], self.LANG, fname)
+            self.assertEqual(feat["recompute_plan"]["op_replay_scopes"], [], fname)
+
+    def test_merge_replaces_lists_and_drops_visual_blocks(self) -> None:
+        base = UPSTREAM_QWEN3VL_8B_BASE
+        for fname in TestYamlOverlays.OVERLAY_NAMES:
+            merged = self._merge(base, fname)
+            feat = merged["features"]
+            self.assertEqual(feat["activation_offload_plan"]["apply_modules"], self.LANG, fname)
+            self.assertEqual(feat["recompute_plan"]["apply_modules"], self.LANG, fname)
+            self.assertNotIn("model.visual.blocks.{*}", feat["activation_offload_plan"]["apply_modules"], fname)
+            self.assertNotIn("model.visual.blocks.{*}", feat["recompute_plan"]["apply_modules"], fname)
+            self.assertEqual(feat["recompute_plan"]["op_replay_scopes"], [], fname)
+            self.assertIs(feat["recompute"], True, fname)
+            # freeze and FSDP sharding lists are untouched by the overlay
+            self.assertEqual(merged["model"]["freeze"], ["model.visual"], fname)
+            self.assertIn("model.visual.blocks.{*}", merged["parallel"]["fsdp_plan"]["apply_modules"], fname)
+
+    def test_merge_replaces_rather_than_appends_lists(self) -> None:
+        # Add a sentinel entry to both base lists that no overlay contains. If
+        # the merge appended or unioned lists, the sentinel would survive.
+        nl = chr(10)
+        lang = "      - model.language_model.layers.{*}" + nl
+        lines = UPSTREAM_QWEN3VL_8B_BASE.splitlines(keepends=True)
+        out: list[str] = []
+        inserted = 0
+        section = None
+        for line in lines:
+            stripped = line.strip()
+            if stripped in ("recompute_plan:", "activation_offload_plan:"):
+                section = stripped
+            if line.strip() == lang.strip() and section in ("recompute_plan:", "activation_offload_plan:"):
+                out.append(line)
+                out.append("      - model.extra.sentinel.{*}" + nl)
+                inserted += 1
+                section = None
+                continue
+            out.append(line)
+        base = "".join(out)
+        self.assertEqual(inserted, 2)
+        self.assertEqual(base.count("model.extra.sentinel.{*}"), 2)
+        for fname in TestYamlOverlays.OVERLAY_NAMES:
+            merged = self._merge(base, fname)
+            feat = merged["features"]
+            self.assertEqual(feat["activation_offload_plan"]["apply_modules"], self.LANG, fname)
+            self.assertEqual(feat["recompute_plan"]["apply_modules"], self.LANG, fname)
 
 
 if __name__ == "__main__":

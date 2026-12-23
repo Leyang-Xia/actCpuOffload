@@ -199,6 +199,29 @@
 | **Phase B — Workstream B2（核心架构升级）** | 真异步两段流水线（释放 C++ 无 GIL 线程池） | 接入 `NativeHostStore` 已内建的异步 API（`submit_encode` / `submit_decode`）：<br>• **B2-a 异步后台编码**：对已完成 D2H 的 `D2H_IN_PROGRESS` 句柄异步提交 C++ 编码，编码完成后立即释放 pinned `_cpu_buf`，让 `~0.55 s` 编码与前向计算重叠并压低 `cap128` 锁页峰值；<br>• **B2-b 预取链异步预解码（2-Stage Prefetch）**：在 `SwapCache._prefetch_chain()` 提前 1–2 个节点触发 `submit_decode` 写入 `h2d_staging_buf`，等 `swap_in()` 到达直接发起 H2D，将 `~0.45 s` 解码移出反向关键路径 | 在 `cap128` 下进一步压低步时（目标较同步版再降 **`0.4–0.8 s/步`**）且确定性/无损与步末零滞留不变量 100% 保持 |
 | **Phase B — Workstream B3（规模与稳定性验收）** | 大载荷 / 8 卡 / 长跑收敛收口 | ① 8 卡空闲时用推荐默认配置（`native_arena + cap128 + prefetch + ct2`）跑 8 卡 `cutoff_len=4096/8192`；<br>② 对比 `native_arena` vs `baseline` 的 RSS 差额（排查 `posix_memalign` chunk 回收/归还策略，必要时评估按步释放空闲 chunk）；<br>③ 真实语料 50–100 步长跑，验证 RSS 跨步平稳无爬坡 | 8 卡同时点聚合内存与进程 RSS 稳定无泄漏，产出可直接合入上游的 `MindSpeed-MM` Phase B 补丁包 |
 
+
+### 6.3 本地 Phase B 代码进展（2026-12-23，尚未上机）
+
+本节只记录本地代码和 CPU 测试。910B 上还没有验证这些改动，因此不写步时、宿主内存或 RSS 的收益。上面 6.2 的 Sync #4 说明保持原文，没有改写。
+
+**B2 后台流水。** 已接入 `NativeHostStore` 的 `submit_encode` / `submit_decode`。
+
+- B2-a：D2H 完成后在后台编码，编码完成后再释放 pinned 缓冲。`swap_in` 若遇到已经完成但尚未回收的编码，会先回收再发布压缩结果，避免把这份结果丢掉。
+- B2-b：在预取链上提前 1–2 个节点预解码。预解码不提前释放仍需保留的压缩块。
+- 开关默认关闭：`async_encode=false`，`async_decode=false`，`predecode_lookahead=2`（允许 0 到 8）。异步路径只用于 `storage_mode=native_arena`；B2-b 还要求 `enable_prefetch=true`，并从第二次迭代开始。
+
+**B1 冻结视觉块。** 每步 63 次 put、36 次 pop，其中 27 个 stash 直到 `step_end()` 才释放。这 27 个对应 Qwen3-VL-8B 中冻结的 27 个 ViT block；另外 36 个对应语言模型层。块数占比不是字节占比。6.2 里按块数比例估计的编码时间下降，不能当作 B1 的预期收益。Sync #4 的位点统计不再作为 B1 的前置条件，但该段操作说明未改。
+
+- 四个实验 overlay 都把 `features.activation_offload_plan.apply_modules` 和 `features.recompute_plan.apply_modules` 设为仅 `model.language_model.layers.{*}`。合并时列表是整体替换，不会留下上游的 `model.visual.blocks.{*}`。`model.freeze: [model.visual]` 不变。
+- 这个配置结论的前提是 `model.visual` 保持冻结，且视觉输入不需要梯度。若以后解冻 visual，或视觉输入需要梯度，就不能再按这个前提去掉 visual 的 offload 和 recompute。
+- 代码侧在 `act_stash.py` 增加模块级保护，默认开启。只有同时满足这些条件才跳过该次 forward 的 put：正在记录梯度、开关未关闭、模块至少有一个参数且全部冻结、forward 输入中没有需要梯度的 tensor。它不是看到单个 tensor 的 `requires_grad=False` 就跳过。可训练模块、部分冻结模块，以及输入仍需要梯度的全冻结模块，仍会 put。环境变量 `ACT_STASH_SKIP_FROZEN_MODULES=0`（或 `false` / `off` / `no`）可关闭该保护。
+
+**RSS。** 只做了分析，没有改分配器，也没有在步末做 trim。现有数据还不能把 retained arena chunk 定为 RSS 偏高的主因。等服务器空闲后，再在同一时刻采样 committed、live span 和 RSS。
+
+**本地验证。** 五文件 CPU 测试为 56 passed、2 subtests passed。冻结模块保护测试为 12 passed、12 subtests passed。针对已打补丁 `swap_core.py` 的路径检查五项通过。这些都不是 910B、真实 FSDP2 或 Qwen3-VL-8B 端到端结果。
+
+**之后一起验证。** 服务器空闲后，先由现有 Sync #4 说明完成上机测试并反馈，再一起验证后台流水、B1 和 RSS，然后进入 B3。本地提交不 push，避免在反馈前改变服务器将拉取的内容。
+
 ---
 
 ## 附录：配置参数与英文术语统一说明
