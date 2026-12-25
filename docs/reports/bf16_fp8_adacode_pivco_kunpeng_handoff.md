@@ -20,6 +20,8 @@
 2. 如果内网仍有上次的真实 FP8 E4M3 激活（`act_dump_fp8`），在这些真实文件上同时测 AdaCode 和 PivCo 的压缩率与吞吐。上次鲲鹏只测了 Python 版 FP8 AdaCode 的压缩率，没有测 C++ 吞吐，也没有测 PivCo。
 3. 核对优化后的 FP8 AdaCode 线格式没有改变压缩结果：同一输入上，压缩率只由 `comp_bytes` 和 `raw_bytes` 决定。
 
+前次在 `4d341bf` 上的鲲鹏运行已暴露：BF16 AdaCode 旧 `WorkerPool` 每次 `run()` 调用 `notify_all`，唤醒按 `hardware_concurrency()` 拉起的全部常驻线程（鲲鹏上 191 个），导致 BF16 4T 退化。本次复测目标是包含 BF16 AdaCode `WorkerPool` 按 slot `notify_one` 修复的最新提交，同时保留 FP8 AdaCode 深度 ARM64-NEON 优化与官方原版纯 PH PivCo。
+
 对比口径需要事先写明：
 
 - PivCo-Huffman 的核心熵编解码是原封未动的官方源码，vendor 自 `MarcinZukowski/pivco-huffman` 提交 `16b48fcfcbd5cd71d945eb48e2702eec398bb36b`，编译关闭 FSE（`PIVCO_FSE=OFF`），走纯 PH。外围的 BF16/FP8 字节拆分与合并、容器、raw fallback 和 `WorkerPool` 是本仓库的适配层。
@@ -29,7 +31,8 @@
 ### 二、代码版本
 
 - 分支：`feat/codec-bf16-fp8-pivco`。
-- 优化前的已推送基线是 `69c0cc2`。本次要测的是包含 FP8 AdaCode 深度 ARM64-NEON 优化的提交。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
+- 优化前的已推送基线是 `69c0cc2`。前次鲲鹏运行的 HEAD 是 `4d341bf68f30631aaaa6dcb5410575700de2ae53`，该次运行已暴露 BF16 AdaCode 旧线程池 `notify_all` 导致 4T 退化。
+- 本次要测的是包含 BF16 AdaCode `WorkerPool` 按 slot `notify_one` 修复的最新提交；该提交同时保留 FP8 AdaCode 深度 ARM64-NEON 优化与官方原版纯 PH PivCo。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
 - 不要改用 `feat/ascend-mindspeed-mm-swapcore` 或其他分支。
 
 ```bash
@@ -120,8 +123,10 @@ cmake --build native/build-kunpeng -j"$(nproc)"
 
 ```bash
 ctest --test-dir native/build-kunpeng --output-on-failure
-python3 tests/test_fp8_adacode_interop.py
+TEST_FP8_CODECS_BIN=$PWD/native/build-kunpeng/test_fp8_codecs python3 tests/test_fp8_adacode_interop.py
 ```
+
+互操作脚本默认只查找 `native/build-arm64` 与 `native/build` 下的 `test_fp8_codecs`，鲲鹏构建目录是 `native/build-kunpeng`，因此用 `TEST_FP8_CODECS_BIN` 显式指定。
 
 预期 `ctest` 全部通过，互操作测试全部通过。失败时保留完整输出并回传，不要修改编码器绕过。
 

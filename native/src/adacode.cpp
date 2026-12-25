@@ -7,13 +7,19 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+#include <immintrin.h> /* _mm_pause */
+#endif
 
 #if defined(ACT_CODEC_FORCE_SCALAR)
 #define ACT_CODEC_USE_NEON 0
@@ -111,12 +117,23 @@ RawScratch& tls_scratch() {
     return s;
 }
 
+inline void cpu_pause() {
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
 class WorkerPool {
    public:
     explicit WorkerPool(size_t max_threads)
-        : slots_(std::make_unique<WorkerSlot[]>(max_threads)) {
-        threads_.reserve(max_threads);
-        for (size_t i = 0; i < max_threads; ++i) {
+        : slots_(std::make_unique<WorkerSlot[]>(std::max<size_t>(1, max_threads))) {
+        const size_t n = std::max<size_t>(1, max_threads);
+        threads_.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
             threads_.emplace_back([this, i]() { worker_loop(i); });
         }
     }
@@ -127,7 +144,9 @@ class WorkerPool {
             stop_ = true;
             ++epoch_;
         }
-        cv_work_.notify_all();
+        for (size_t i = 0; i < threads_.size(); ++i) {
+            slots_[i].cv.notify_one();
+        }
         for (auto& th : threads_) {
             if (th.joinable()) {
                 th.join();
@@ -136,11 +155,34 @@ class WorkerPool {
     }
 
     size_t max_workers() const { return threads_.size() + 1; }
+    size_t resident_threads() const { return threads_.size(); }
+
+    // Cross-wave exclusive lease over caller_scratch_ / slots_[i].scratch.
+    // Hold across every wave that stores or dereferences RawScratch pointers.
+    std::unique_lock<std::mutex> acquire() {
+        return std::unique_lock<std::mutex>(call_mtx_);
+    }
 
     template <typename Fn>
     void run(size_t requested_workers, Fn&& fn) {
-        std::lock_guard<std::mutex> call_lk(call_mtx_);
-        const size_t workers = std::min(requested_workers, threads_.size() + 1);
+        auto lease = acquire();
+        run_unlocked(lease, requested_workers, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    void run_unlocked(std::unique_lock<std::mutex>& lease, size_t requested_workers, Fn&& fn) {
+        if (!lease.owns_lock() || lease.mutex() != &call_mtx_) {
+            throw std::logic_error("WorkerPool::run_unlocked requires an owned pool lease");
+        }
+        const size_t workers = std::max<size_t>(1, std::min(requested_workers, threads_.size() + 1));
+        {
+            std::lock_guard<std::mutex> elk(exc_mtx_);
+            exc_ = nullptr;
+        }
+        if (workers == 1) {
+            fn(0, caller_scratch_);
+            return;
+        }
         std::function<void(size_t, RawScratch&)> wrapped(std::forward<Fn>(fn));
         const size_t active = workers - 1;
         remaining_.store(active, std::memory_order_release);
@@ -150,24 +192,54 @@ class WorkerPool {
             fn_ = &wrapped;
             ++epoch_;
         }
-        cv_work_.notify_all();
-
-        wrapped(0, caller_scratch_);
-
-        if (remaining_.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> dlk(done_mtx_);
-            cv_done_.wait(dlk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
-        }
         {
-            std::lock_guard<std::mutex> lk(mtx_);
-            active_workers_ = 0;
-            fn_ = nullptr;
+            struct RunGuard {
+                WorkerPool* self;
+                ~RunGuard() {
+                    if (self->remaining_.load(std::memory_order_acquire) != 0) {
+                        std::unique_lock<std::mutex> dlk(self->done_mtx_);
+                        for (int i = 0; i < 64 && self->remaining_.load(std::memory_order_acquire) != 0; ++i) {
+                            dlk.unlock();
+                            for (int j = 0; j < 32; ++j) cpu_pause();
+                            dlk.lock();
+                        }
+                        self->cv_done_.wait(dlk, [&]() {
+                            return self->remaining_.load(std::memory_order_acquire) == 0;
+                        });
+                    }
+                    std::lock_guard<std::mutex> lk(self->mtx_);
+                    self->active_workers_ = 0;
+                    self->fn_ = nullptr;
+                }
+            } guard{this};
+
+            // Wake only the slots that participate in this wave.
+            for (size_t i = 0; i < active; ++i) {
+                slots_[i].cv.notify_one();
+            }
+
+            try {
+                wrapped(0, caller_scratch_);
+            } catch (...) {
+                capture_exception();
+            }
+        }  // RunGuard
+
+        std::exception_ptr captured;
+        {
+            std::lock_guard<std::mutex> elk(exc_mtx_);
+            captured = exc_;
+            exc_ = nullptr;
+        }
+        if (captured) {
+            std::rethrow_exception(captured);
         }
     }
 
    private:
     struct alignas(64) WorkerSlot {
         RawScratch scratch;
+        std::condition_variable cv;
     };
 
     void worker_loop(size_t slot_idx) {
@@ -178,7 +250,20 @@ class WorkerPool {
             const std::function<void(size_t, RawScratch&)>* local_fn = nullptr;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_work_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                auto pred = [&]() { return stop_ || epoch_ != seen_epoch; };
+                bool ready = false;
+                for (int i = 0; i < 64; ++i) {
+                    if (pred()) {
+                        ready = true;
+                        break;
+                    }
+                    lk.unlock();
+                    for (int j = 0; j < 32; ++j) cpu_pause();
+                    lk.lock();
+                }
+                if (!ready) {
+                    slots_[slot_idx].cv.wait(lk, pred);
+                }
                 if (stop_) {
                     return;
                 }
@@ -187,7 +272,12 @@ class WorkerPool {
                 local_fn = fn_;
             }
             if (participate) {
-                (*local_fn)(tid, slots_[slot_idx].scratch);
+                try {
+                    (*local_fn)(tid, slots_[slot_idx].scratch);
+                } catch (...) {
+                    // Keep remaining_ accounting intact; surface first failure to caller.
+                    capture_exception();
+                }
                 if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     std::lock_guard<std::mutex> dlk(done_mtx_);
                     cv_done_.notify_one();
@@ -196,9 +286,17 @@ class WorkerPool {
         }
     }
 
+    void capture_exception() {
+        std::lock_guard<std::mutex> elk(exc_mtx_);
+        if (!exc_) {
+            exc_ = std::current_exception();
+        }
+    }
+
     std::mutex call_mtx_;
+    std::mutex exc_mtx_;
+    std::exception_ptr exc_;
     std::mutex mtx_;
-    std::condition_variable cv_work_;
     std::mutex done_mtx_;
     std::condition_variable cv_done_;
     std::atomic<size_t> remaining_{0};
@@ -1732,12 +1830,16 @@ void encode_parallel(
         return;
     }
 
+    // Hold the pool lease for the full multi-wave encode so RawScratch exception
+    // buffers cannot be overwritten by a concurrent encode_parallel host.
+    auto pool_lease = pool.acquire();
+
     Prior active;
     uint32_t hist[256];
     const bool has_hist = (prior == nullptr);
     if (has_hist) {
         std::vector<std::array<uint32_t, 256>> local_hists(workers);
-        pool.run(workers, [&](size_t tid, RawScratch&) {
+        pool.run_unlocked(pool_lease, workers, [&](size_t tid, RawScratch&) {
             const size_t i0 = (n * tid) / workers;
             const size_t i1 = (n * (tid + 1)) / workers;
             compute_exponent_histogram(data + i0, i1 - i0, local_hists[tid].data());
@@ -1798,7 +1900,7 @@ void encode_parallel(
     std::vector<const uint8_t*> worker_exc_ptrs(workers, nullptr);
     std::vector<uint32_t> worker_exc_counts(workers, 0);
 
-    pool.run(workers, [&](size_t tid, RawScratch& scratch) {
+    pool.run_unlocked(pool_lease, workers, [&](size_t tid, RawScratch& scratch) {
         const size_t b0 = (num_blocks * tid) / workers;
         const size_t b1 = (num_blocks * (tid + 1)) / workers;
         const size_t elem0 = b0 * block_size;
@@ -1857,7 +1959,7 @@ void encode_parallel(
     if (running_exc > 0) {
         uint8_t* exc_dst = out.data() + fixed_size;
         if (running_exc >= 262144) {
-            pool.run(workers, [&](size_t tid, RawScratch&) {
+            pool.run_unlocked(pool_lease, workers, [&](size_t tid, RawScratch&) {
                 if (worker_exc_counts[tid] > 0) {
                     std::memcpy(exc_dst + worker_exc_offsets[tid], worker_exc_ptrs[tid], worker_exc_counts[tid]);
                 }

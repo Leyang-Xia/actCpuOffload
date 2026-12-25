@@ -1,7 +1,7 @@
 # BF16 与 FP8 激活压缩统一评测报告（AdaCode vs PivCo-Huffman）
 
 > 整合日期：2026-12-25（UTC+8）
-> 分支与基线：`feat/codec-bf16-fp8-pivco`（测量时 HEAD `69c0cc2`，FP8 AdaCode 深度 ARM64-NEON 优化源码与本报告在同一提交中）
+> 分支与基线：`feat/codec-bf16-fp8-pivco`（前序鲲鹏回传基线 `4d341bf68f30631aaaa6dcb5410575700de2ae53`）。本分支包含 FP8 AdaCode 深度 ARM64-NEON 优化，以及与本报告更新同一次提交的 BF16 AdaCode `WorkerPool` 多线程退化修复。第 4 节 M5 合成评测仍是 FP8 优化后的归档结果（测量时 HEAD `69c0cc2`）。第 5 节鲲鹏数字转录自 2026-12-25 内网对 `4d341bf` 的回传正文，原始 CSV 未带回本地复算；该次回传中的 BF16 4T 为 `WorkerPool` 修复前。
 > 历史原始档案保持原状未改动：`benchmarks/pivco_mt_opt_full_avx2/`、`docs/reports/fp8_adacode_intranet_results.md`、`docs/reports/fp8_adacode_intranet_handoff.md`；本次 ARM64-NEON 原始产物与优化前后对比归档于 `benchmarks/neon_bf16_fp8_compare/`。
 
 ---
@@ -14,7 +14,7 @@
 - **严禁事项**：
   - 严禁出现 `压前/压后` 倍率（如 `1.4x`、`1.5×`）或未计头开销的压缩率数字（吞吐加速比按 `AGENTS.md` 正常标注倍数）。
   - 严禁包含「相邻两字节 FP8 拼成 `uint16` 跑 BF16 AdaCode」的无效对照。
-  - 严禁跨硬件平台、跨 ISA 或跨「真实数据 / 合成分布」混表比较；本文按四段严格隔离。
+  - 严禁跨硬件平台、跨 ISA 或跨「真实数据 / 合成分布」混表比较；本文按平台与数据域分段严格隔离。
 - **吞吐口径**：`原始字节 / 中位数耗时`，单位 `MB/s`（按 $10^6$ B/s）。
 - **表格规范**：全文所有对照表统一采用「实验组」为行、必带「配置说明」列、指标横排。
 
@@ -25,6 +25,7 @@
 | 归档 A：x86-AVX2 BF16 | AMD Ryzen 7 9800X3D（8C8T，WSL Ubuntu）；C++ Release `-O3 -mavx2`；强制选定 `x86_avx2` | 真实激活（3 模型，7,824 张量） | `x86-AVX2` | `n/a` | `x86-AVX2` | `x86_avx2` |
 | 归档 B：内网 Kunpeng-920 FP8 | Kunpeng-920（aarch64，192 核，1.0 TiB）；Python 3.10.12 + NumPy 1.26.4 参考实现；仅测压缩率 | 真实激活（`act_dump_fp8` layer 0，128 张量 × 2 种 scale 导出） | `n/a`（Python/NumPy） | `n/a` | `n/a` | `n/a` |
 | 新增 C：Apple M5 ARM64-NEON | Apple M5（arm64，4P+6E，16 GiB，Darwin 27.4.0）；Apple clang 21.0.0 Release `-O3`；BF16 + FP8 E4M3FN/E5M2（含 FP8 AdaCode 深度 NEON 优化） | **合成分布**（`gaussian`、`zero_heavy`、`uniform`，6 档尺寸，432 行） | `ARM64-NEON` | `e5m2`: `ARM64-NEON (vqtbl2q_u8/vqtbl1q_u8)`；`bf16`/`e4m3`: `n/a` | `ARM64-NEON` | `neon (histogram=scalar)` |
+| 新增 D：内网 Kunpeng-920 ARM64-NEON（C++，`4d341bf` 回传） | Kunpeng-920（aarch64，4 socket × 48 = 192 核，1 线程/核，最高 2600 MHz，1005 GiB，8 NUMA 节点，未绑核）；cmake 3.22.1，g++ 11.4.0 Release，构建于 `native/build-kunpeng`；C++ AdaCode 与 PivCo；数字转录自 2026-12-25 内网回传正文，原始 CSV 未带回本地复算 | 真实 FP8 E4M3 激活（`act_dump_fp8/{tensor,token}`，128+128 文件）与合成分布（代表行为 1 MiB `gaussian` online）；两类数据分表 | `ARM64-NEON` | `ARM64-NEON (vqtbl2q_u8/vqtbl1q_u8)` | `ARM64-NEON` | `neon (histogram=scalar)` |
 
 > **ISA 备注**：在 Apple M5 ARM64-NEON 上，vendored `pivco-huffman` 的 `pivco_prims_neon` 编码/解码核心已走 NEON，但其 `histogram` 统计按上游实测保留标量实现，CLI 如实上报为 `neon (histogram=scalar)`。
 
@@ -277,10 +278,84 @@
 
 ---
 
-## 5. 产物索引与复算核验摘要
+## 5. 新增 D：内网 Kunpeng-920 ARM64-NEON（C++，`4d341bf` 回传）
+
+> 来源：2026-12-25 14:19–14:25（UTC+8）内网回传正文，分支 `feat/codec-bf16-fp8-pivco`，HEAD `4d341bf68f30631aaaa6dcb5410575700de2ae53`。
+> **转录声明**：本节全部鲲鹏 `4d341bf` 数字均**转录自 2026-12-25 内网回传正文，原始 CSV 未带回本地复算**。
+> 机器与构建：Kunpeng-920，aarch64，4 socket × 48 = 192 核，1 线程/核，最高 2600 MHz，1005 GiB，8 NUMA 节点，未绑核；cmake 3.22.1，g++ 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.5），Release 构建于 `native/build-kunpeng`。
+> 自检：`ctest` 3/3 PASS；`TEST_FP8_CODECS_BIN=$PWD/native/build-kunpeng/test_fp8_codecs python3 tests/test_fp8_adacode_interop.py` 120/120 PASS。
+> ISA：`isa_adacode_simd=ARM64-NEON`，`isa_e5m2_pack3=ARM64-NEON (vqtbl2q_u8/vqtbl1q_u8)`，`isa_pivco_split_merge=ARM64-NEON`，`isa_pivco_prims=neon (histogram=scalar)`。
+> 版本边界：该次回传基于 `4d341bf`，其中 BF16 AdaCode 仍是修复前的旧 `WorkerPool`；BF16 `WorkerPool` 修复见 5.3 节，鲲鹏上的实际恢复情况待复测。
+
+### 5.1 Kunpeng-920 真实 FP8 E4M3 激活（C++ AdaCode vs PivCo）
+
+> 数据：`act_dump_fp8/{tensor,token}`，128+128 个文件，`(274,1,2048)`，561,152 元素/文件；2048/2048 roundtrip PASS。压缩率与吞吐均按字节加权。
+> 核对：256/256 个文件的 C++ AdaCode `comp_bytes` 与上次 Python 参考实现逐字节一致（`tensor/` 10.31%，`token/` 9.73%）。
+> 下表数字转录自 2026-12-25 内网回传正文，原始 CSV 未带回本地复算。
+
+| 实验组 | 配置说明 | 文件数 | AdaCode 压缩率 | PivCo 压缩率 | AdaCode 编码 (MB/s) | PivCo 编码 (MB/s) | AdaCode 解码 (MB/s) | PivCo 解码 (MB/s) |
+|---|---|---|---|---|---|---|---|---|
+| tensor online 1T | 鲲鹏 ARM64-NEON，真实 E4M3，per-tensor scale 导出，online，1T；压缩率与吞吐按字节加权 | 128 | 10.31% | 16.20% | 1097.0 | 462.4 | 1368.2 | 1259.7 |
+| tensor online 4T | 鲲鹏 ARM64-NEON，真实 E4M3，per-tensor scale 导出，online，4T；压缩率与吞吐按字节加权 | 128 | 10.31% | 16.20% | 3402.5 | 738.7 | 4937.3 | 3945.7 |
+| tensor reuse 1T | 鲲鹏 ARM64-NEON，真实 E4M3，per-tensor scale 导出，reuse，1T；压缩率与吞吐按字节加权 | 128 | 10.31% | 16.20% | 1998.2 | 728.6 | 1369.1 | 1258.7 |
+| tensor reuse 4T | 鲲鹏 ARM64-NEON，真实 E4M3，per-tensor scale 导出，reuse，4T；压缩率与吞吐按字节加权 | 128 | 10.31% | 16.20% | 6479.0 | 1737.2 | 5111.8 | 3735.4 |
+| token online 1T | 鲲鹏 ARM64-NEON，真实 E4M3，per-token scale 导出，online，1T；压缩率与吞吐按字节加权 | 128 | 9.73% | 14.80% | 1041.0 | 459.1 | 1353.8 | 1241.4 |
+| token online 4T | 鲲鹏 ARM64-NEON，真实 E4M3，per-token scale 导出，online，4T；压缩率与吞吐按字节加权 | 128 | 9.73% | 14.80% | 3586.8 | 742.4 | 5031.6 | 3910.0 |
+| token reuse 1T | 鲲鹏 ARM64-NEON，真实 E4M3，per-token scale 导出，reuse，1T；压缩率与吞吐按字节加权 | 128 | 9.73% | 14.80% | 1811.4 | 748.5 | 1361.5 | 1241.0 |
+| token reuse 4T | 鲲鹏 ARM64-NEON，真实 E4M3，per-token scale 导出，reuse，4T；压缩率与吞吐按字节加权 | 128 | 9.73% | 14.80% | 6365.7 | 1941.4 | 5099.2 | 3719.0 |
+
+### 5.2 Kunpeng-920 合成 1 MiB `gaussian` online 代表对照
+
+> 数据域：`codec_bench_cli` 合成分布，**不是真实激活**。合成矩阵 432/432 roundtrip PASS。下表只取回传正文给出的 1 MiB `gaussian` online 代表行。
+> 下表数字转录自 2026-12-25 内网回传正文，原始 CSV 未带回本地复算。
+
+| 实验组 | 配置说明 | AdaCode 压缩率 | PivCo 压缩率 | AdaCode 编码 (MB/s) | PivCo 编码 (MB/s) | AdaCode 解码 (MB/s) | PivCo 解码 (MB/s) |
+|---|---|---|---|---|---|---|---|
+| BF16 1T | 鲲鹏 ARM64-NEON，合成 gaussian，1 MiB，online，1T | 29.81% | 33.77% | 1162.7 | 842.4 | 2241.8 | 3133.2 |
+| BF16 4T（修复前） | 鲲鹏 ARM64-NEON，合成 gaussian，1 MiB，online，4T；BF16 AdaCode 为旧 `WorkerPool` 修复前 | 29.81% | 33.77% | 379.4 | 1325.5 | 697.8 | 9849.5 |
+| E4M3 1T | 鲲鹏 ARM64-NEON，合成 gaussian，1 MiB，online，1T | 12.44% | 未在回传正文单独列出 | 1224.0 | 463.7 | 1385.3 | 1281.4 |
+| E4M3 4T | 鲲鹏 ARM64-NEON，合成 gaussian，1 MiB，online，4T | 12.44% | 未在回传正文单独列出 | 4045.2 | 787.5 | 5217.8 | 4688.1 |
+| E5M2 1T | 鲲鹏 ARM64-NEON，合成 gaussian，1 MiB，online，1T | 23.03% | 未在回传正文单独列出 | 840.1 | 447.8 | 1276.8 | 1283.8 |
+| E5M2 4T | 鲲鹏 ARM64-NEON，合成 gaussian，1 MiB，online，4T | 23.03% | 未在回传正文单独列出 | 3031.1 | 772.0 | 4638.5 | 4639.0 |
+
+- **BF16 4T 修复前退化**：回传将 BF16 AdaCode 4T 的偏低吞吐定位为旧线程池每次 `run()` 调用 `notify_all`，唤醒 191 个常驻线程，约 1.2 ms/次。该行是修复前结果，不能当作修复后的鲲鹏 BF16 4T 结论。
+- **压缩率列说明**：BF16 的 29.81% 在回传中标明为 AdaCode；PivCo 1 MiB gaussian BF16 为 33.77%。E4M3 的 12.44% 与 E5M2 的 23.03% 按回传原文转录；回传未单独列出这两档的 PivCo 压缩率，故记为「未在回传正文单独列出」。
+- **跨平台合成输入差异**：合成 `gaussian` / `zero_heavy` 因 `std::normal_distribution` 在 libstdc++ 与 libc++ 中的实现不同，合成输入并非逐字节相同。回传给出 PivCo 1 MiB gaussian BF16 为 33.77%，相对 M5 的 33.72% 相差 -534 B、0.05 个百分点。可移植 RNG 生成的 `uniform` 全部一致。此处只记录回传所述的压缩率差异，不把两台机器的吞吐放在同一张表里比较。
+
+### 5.3 BF16 AdaCode `WorkerPool` 多线程退化修复与本地 Apple M5 交叉复测 / 模拟
+
+> 改动文件：`native/src/adacode.cpp` 与 `native/tests/test_adacode.cpp`（与本报告更新在同一提交中）。
+> **平台声明**：下列复测与唤醒模拟均在**本地 Apple M5** 上完成，**不代替鲲鹏 192 核 / 8 NUMA 实测**。鲲鹏 192 核 / 8 NUMA 下 BF16 4T 的实际恢复情况，待本次提交后在鲲鹏复测确认。
+
+- **根因**：`native/src/adacode.cpp` 旧 `WorkerPool` 每次 `run()` 调用 `cv_work_.notify_all()`，唤醒按 `hardware_concurrency()` 拉起的全部常驻线程（鲲鹏上 191 个）。
+- **修复**：改为每个 slot 独立的 `condition_variable`，只对参与的 slot 调用 `notify_one`；补充跨波次 `acquire()` / `run_unlocked()` 独占 lease，以及 `std::exception_ptr` 异常透传；新增双宿主并发回归测试。
+- **验证**：相对 `4d341bf` 的 180 组输出逐字节一致（1 MiB gaussian `29.8141%`，8 MiB `29.8113%`）；`ctest` 3/3 PASS，FP8 interop 120/120 PASS；Linus 独立完成 4 宿主线程动态变线程数的 ASan+UBSan 与 TSan 压测（0 报错、0 不一致）。
+
+#### 5.3.1 本地 Apple M5：191 常驻线程空 `run(4)` 唤醒模拟
+
+| 实验组 | 配置说明 | 空 `run(4)` 唤醒耗时 |
+|---|---|---|
+| 旧 `notify_all` | 本地 Apple M5 模拟，191 个常驻线程，空 `run(4)` | 502.4 µs |
+| 修复后 per-slot `notify_one` | 本地 Apple M5 模拟，191 个常驻线程，空 `run(4)`；相对旧实现约 25× | 19.9 µs |
+
+#### 5.3.2 本地 Apple M5：BF16 AdaCode 修复前后吞吐（合成 gaussian，4T）
+
+| 实验组 | 配置说明 | 修复前编码 (MB/s) | 修复后编码 (MB/s) | 修复前解码 (MB/s) | 修复后解码 (MB/s) |
+|---|---|---|---|---|---|
+| BF16 AdaCode 1 MiB 4T online | 本地 Apple M5，合成 gaussian，1 MiB，online，4T；斜线两侧为原文并列给出的两个数值 | 8,212 / 8,091 | 9,309 / 12,434 | 21,264 / 21,592 | 28,843 / 38,986 |
+| BF16 AdaCode 1 MiB 4T reuse | 本地 Apple M5，合成 gaussian，1 MiB，reuse，4T；斜线两侧为原文并列给出的两个数值 | 19,174 / 20,636 | 32,388 / 32,099 | 25,203 / 24,660 | 39,018 / 38,716 |
+| BF16 AdaCode 8 MiB 4T online | 本地 Apple M5，合成 gaussian，8 MiB，online，4T | 14,348 | 16,384 | 43,287 | 53,716 |
+| BF16 AdaCode 8 MiB 4T reuse | 本地 Apple M5，合成 gaussian，8 MiB，reuse，4T；reuse 编码由 36,184 变为 35,913 MB/s | 36,184 | 35,913 | 38,746 | 54,383 |
+
+- 上表是本地 M5 交叉复测，只说明该修复在 M5 上的方向，**不代替鲲鹏 192 核 / 8 NUMA 实测**。鲲鹏 BF16 4T 是否恢复，待本次提交后在鲲鹏复测确认。
+
+---
+
+## 6. 产物索引与复算核验摘要
 
 | 实验组 | 配置说明 | 原始产物路径 | 核验状态 |
 |---|---|---|---|
 | 归档 A：x86-AVX2 真实 BF16 | Ryzen 7 9800X3D，7,824 张量，原始档案未改动 | `benchmarks/pivco_mt_opt_full_avx2/` | 7,824/7,824 bit-exact，1T/4T 一致，failed=0 |
 | 归档 B：Kunpeng-920 真实 FP8 | 内网 `act_dump_fp8` Python 参考实现，原始档案未改动 | `docs/reports/fp8_adacode_intranet_results.md` | 256/256 roundtrip PASS，errors=0，字节数复算一致 |
 | 新增 C：Apple M5 ARM64-NEON | 合成 3 分布 × 6 尺寸，432 行全矩阵 + 144 组 FP8 AdaCode 优化前后对比（`fp8_adacode_opt_before_after.csv`） | `benchmarks/neon_bf16_fp8_compare/` | 432/432 failed=0，公式最大偏差 `4.912e-05` pp，相对 `69c0cc2` 432/432 字节 0 偏差，ISA 全一致 |
+| 新增 D：内网 Kunpeng-920 ARM64-NEON（C++，`4d341bf` 回传） | 真实 FP8 E4M3 与合成代表行；转录自 2026-12-25 内网回传正文，原始 CSV 未带回本地复算 | 无本地原始 CSV；正文见第 5 节 | 回传自检 `ctest` 3/3 PASS，FP8 interop 120/120 PASS；合成 432/432 roundtrip PASS；真实 2048/2048 roundtrip PASS；本地未复算原始 CSV |

@@ -1,10 +1,12 @@
 #include "act_codec/adacode.hpp"
 #include "../bench/adacode_baseline.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <vector>
 
 #define REQUIRE(cond)                                                                         \
@@ -111,7 +113,85 @@ void assert_roundtrip_and_equiv(
     }
 }
 
+void test_concurrent_bf16_encode_parallel_hosts() {
+    struct Case {
+        size_t n;
+        bool reuse;
+        bool high_exc;
+    };
+    const Case cases[] = {
+        {524288, false, false},   // 1 MiB
+        {1048576, false, true},   // 2 MiB high exception rate
+        {1048576, true, false},
+        {524288, true, true},
+    };
+
+    struct Prepared {
+        Case c;
+        std::vector<uint16_t> data;
+        std::vector<uint8_t> baseline;
+        act_codec::Prior prior;
+        act_codec::EncodeOptions opts;
+    };
+    std::vector<Prepared> prepared;
+    for (const Case& c : cases) {
+        Prepared p;
+        p.c = c;
+        p.opts = act_codec::EncodeOptions{};
+        if (c.high_exc) {
+            p.opts.fallback_on_expansion = false;
+            p.data.resize(c.n);
+            std::mt19937 rng(9001u + static_cast<uint32_t>(c.n));
+            for (size_t i = 0; i < c.n; ++i) {
+                // Spread exponents across the full 8-bit range to force many exceptions.
+                const uint8_t exp = static_cast<uint8_t>(rng() & 0xFFu);
+                const uint16_t sm = static_cast<uint16_t>(rng() & 0x7Fu);
+                p.data[i] = static_cast<uint16_t>((sm) | (static_cast<uint16_t>(exp) << 7));
+            }
+        } else {
+            p.data = make_narrow_bf16(c.n, 120, 4242u + static_cast<uint32_t>(c.n));
+        }
+        p.prior = act_codec::fit_prior(p.data.data(), p.data.size(), p.opts.selector, p.opts.fixed_nbits,
+                                       p.opts.codebook_version);
+        const act_codec::Prior* pp = c.reuse ? &p.prior : nullptr;
+        act_codec::encode(p.data.data(), p.data.size(), p.baseline, p.opts, pp);
+        prepared.push_back(std::move(p));
+    }
+
+    std::atomic<int> mismatches{0};
+    std::atomic<int> roundtrip_fail{0};
+
+    auto worker = [&](int host_id) {
+        for (int iter = 0; iter < 8; ++iter) {
+            for (size_t ci = 0; ci < prepared.size(); ++ci) {
+                const Prepared& p = prepared[(ci + static_cast<size_t>(host_id) + static_cast<size_t>(iter)) % prepared.size()];
+                const act_codec::Prior* pp = p.c.reuse ? &p.prior : nullptr;
+                std::vector<uint8_t> enc;
+                act_codec::encode_parallel(p.data.data(), p.data.size(), enc, 4, p.opts, pp);
+                if (enc != p.baseline) {
+                    mismatches.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                std::vector<uint16_t> dec;
+                if (!act_codec::decode_parallel(enc.data(), enc.size(), dec, 4) || dec != p.data) {
+                    roundtrip_fail.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    };
+
+    std::thread t0(worker, 0);
+    std::thread t1(worker, 1);
+    t0.join();
+    t1.join();
+    REQUIRE(mismatches.load() == 0);
+    REQUIRE(roundtrip_fail.load() == 0);
+    std::cout << "concurrent dual-host BF16 encode_parallel regression passed\n";
+}
+
 }  // namespace
+
 
 int main() {
     // 1. All 65,536 possible BF16 bit patterns across modes and selectors.
@@ -295,6 +375,8 @@ int main() {
             REQUIRE(hdr.num_exceptions == kAllExcN);
         }
     }
+
+    test_concurrent_bf16_encode_parallel_hosts();
 
     std::cout << "test_adacode: ALL TESTS PASSED (SIMD=" << act_codec::simd_backend_name()
               << ", byte-for-byte baseline equivalence)\n";
