@@ -10,6 +10,8 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
+#include <atomic>
 #include <vector>
 
 #define REQUIRE(cond) \
@@ -246,6 +248,121 @@ void test_selectors_and_reuse_prior() {
 
 }  // namespace
 
+
+void test_concurrent_encode_parallel_hosts() {
+    using namespace act_codec::adacode_fp8;
+    struct Case {
+        Format fmt;
+        size_t n;
+        bool uniform;
+        bool reuse;
+        bool no_fallback;
+    };
+    const Case cases[] = {
+        {Format::E4M3FN, 1048576, false, false, false},
+        {Format::E5M2, 1048576, false, false, false},
+        {Format::E4M3FN, 2097152, true, false, true},
+        {Format::E5M2, 2097152, true, true, true},
+        {Format::E4M3FN, 1572864, false, true, false},
+        {Format::E5M2, 1048576, false, true, false},
+    };
+
+    struct Prepared {
+        Case c;
+        std::vector<uint8_t> data;
+        std::vector<uint8_t> baseline;
+        Prior prior;
+        EncodeOptions opts;
+    };
+    std::vector<Prepared> prepared;
+    for (const Case& c : cases) {
+        Prepared p;
+        p.c = c;
+        p.data = c.uniform ? make_uniform_bytes(c.n, 4242u + static_cast<uint32_t>(c.n))
+                           : make_concentrated_fp8(c.n, c.fmt, 777u + static_cast<uint32_t>(c.n));
+        p.opts = EncodeOptions{};
+        if (c.no_fallback) p.opts.fallback_on_expansion = false;
+        p.prior = fit_prior(p.data.data(), p.data.size(), c.fmt);
+        const Prior* pp = c.reuse ? &p.prior : nullptr;
+        encode(p.data.data(), p.data.size(), c.fmt, p.baseline, p.opts, pp);
+        prepared.push_back(std::move(p));
+    }
+
+    std::atomic<int> mismatches{0};
+    std::atomic<int> roundtrip_fail{0};
+    auto worker = [&](int host) {
+        for (int round = 0; round < 12; ++round) {
+            for (size_t i = 0; i < prepared.size(); ++i) {
+                const Prepared& p = prepared[(i + static_cast<size_t>(host)) % prepared.size()];
+                const Prior* pp = p.c.reuse ? &p.prior : nullptr;
+                std::vector<uint8_t> comp, dec;
+                encode_parallel(p.data.data(), p.data.size(), p.c.fmt, comp, 4, p.opts, pp);
+                if (comp != p.baseline) mismatches.fetch_add(1, std::memory_order_relaxed);
+                const bool ok = decode_parallel(comp.data(), comp.size(), dec, 4);
+                if (!ok || dec != p.data) roundtrip_fail.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::thread t0(worker, 0);
+    std::thread t1(worker, 1);
+    t0.join();
+    t1.join();
+    REQUIRE(mismatches.load() == 0);
+    REQUIRE(roundtrip_fail.load() == 0);
+    std::cout << "concurrent dual-host encode_parallel regression passed\n";
+}
+
+void test_corrupted_exception_bounds() {
+    using namespace act_codec::adacode_fp8;
+    for (Format fmt : {Format::E4M3FN, Format::E5M2}) {
+        const bool is_e4 = (fmt == Format::E4M3FN);
+        auto data = make_concentrated_fp8(8192, fmt, is_e4 ? 11u : 22u);
+        std::vector<uint8_t> comp;
+        encode(data.data(), data.size(), fmt, comp);
+        REQUIRE(comp.size() > 20);
+        REQUIRE(comp[6] == kModeExp);
+        const uint8_t nbits = comp[7];
+        const uint32_t n = static_cast<uint32_t>(comp[12]) |
+                           (static_cast<uint32_t>(comp[13]) << 8) |
+                           (static_cast<uint32_t>(comp[14]) << 16) |
+                           (static_cast<uint32_t>(comp[15]) << 24);
+        const uint32_t num_exc = static_cast<uint32_t>(comp[16]) |
+                                 (static_cast<uint32_t>(comp[17]) << 8) |
+                                 (static_cast<uint32_t>(comp[18]) << 16) |
+                                 (static_cast<uint32_t>(comp[19]) << 24);
+        REQUIRE(n == data.size());
+        const uint8_t payload_bits = is_e4 ? 4u : 3u;
+        const size_t payload_len = (static_cast<size_t>(n) * payload_bits + 7u) / 8u;
+        const size_t lane_len = ((static_cast<size_t>(n) + 7u) / 8u) * nbits;
+        REQUIRE(comp.size() >= 20 + payload_len + lane_len);
+        std::vector<uint8_t> corrupted = comp;
+        std::memset(corrupted.data() + 20 + payload_len, 0, lane_len);
+
+        std::vector<uint8_t> dec;
+        const bool ok1 = decode(corrupted.data(), corrupted.size(), dec);
+        const bool ok4 = decode_parallel(corrupted.data(), corrupted.size(), dec, 4);
+        REQUIRE(!ok1);
+        REQUIRE(!ok4);
+
+        // Zero-exception fast path: single-symbol stream, then force lane codes to 0.
+        std::vector<uint8_t> single(4096, is_e4 ? 0x38u : 0x3Cu);
+        std::vector<uint8_t> scomp;
+        encode(single.data(), single.size(), fmt, scomp);
+        if (scomp.size() > 20 && scomp[6] == kModeExp) {
+            const uint8_t snbits = scomp[7];
+            const size_t spay = (single.size() * payload_bits + 7u) / 8u;
+            const size_t slane = ((single.size() + 7u) / 8u) * snbits;
+            if (scomp.size() >= 20 + spay + slane) {
+                std::memset(scomp.data() + 20 + spay, 0, slane);
+                REQUIRE(!decode(scomp.data(), scomp.size(), dec));
+                REQUIRE(!decode_parallel(scomp.data(), scomp.size(), dec, 4));
+            }
+        }
+        (void)num_exc;
+    }
+    std::cout << "corrupted ADF8 exception bounds checks passed\n";
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--interop-encode") {
         if (argc < 6) return 2;
@@ -293,6 +410,8 @@ int main(int argc, char** argv) {
     test_all_byte_values_and_tails();
     test_single_symbol_and_raw_fallback();
     test_selectors_and_reuse_prior();
+    test_concurrent_encode_parallel_hosts();
+    test_corrupted_exception_bounds();
 
     std::cout << "All BF16 + FP8 (E4M3FN & E5M2) AdaCode/PivCo tests passed!\n";
     return 0;

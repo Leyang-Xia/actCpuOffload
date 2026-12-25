@@ -675,6 +675,7 @@ inline void lane_unpack_range(const uint8_t* in, size_t n, uint8_t nbits, uint8_
 }
 
 // Bit-packed exception stream helpers (width = 4 or 5 bits, MSB-first)
+// Bit-packed exception stream helpers (width = 4, 5, or 8 bits, MSB-first)
 inline void pack_bits_msb(const uint8_t* values, size_t n, uint8_t width, uint8_t* out) {
     if (n == 0 || width == 0) return;
     if (width == 8) {
@@ -683,6 +684,22 @@ inline void pack_bits_msb(const uint8_t* values, size_t n, uint8_t width, uint8_
     }
     if (width == 4) {
         size_t i = 0;
+#if ACT_CODEC_FP8_USE_NEON
+        const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+        for (; i + 32 <= n; i += 32) {
+            const uint8x16_t a = vandq_u8(vld1q_u8(values + i), mask0f);
+            const uint8x16_t b = vandq_u8(vld1q_u8(values + i + 16), mask0f);
+            const uint8x16_t even = vuzp1q_u8(a, b);
+            const uint8x16_t odd = vuzp2q_u8(a, b);
+            vst1q_u8(out + (i >> 1), vsliq_n_u8(odd, even, 4));
+        }
+        for (; i + 16 <= n; i += 16) {
+            const uint8x16_t a = vandq_u8(vld1q_u8(values + i), mask0f);
+            const uint8x16_t even = vuzp1q_u8(a, a);
+            const uint8x16_t odd = vuzp2q_u8(a, a);
+            vst1_u8(out + (i >> 1), vsli_n_u8(vget_low_u8(odd), vget_low_u8(even), 4));
+        }
+#endif
         for (; i + 2 <= n; i += 2) {
             out[i >> 1] = static_cast<uint8_t>(((values[i] & 0x0Fu) << 4) | (values[i + 1] & 0x0Fu));
         }
@@ -692,9 +709,37 @@ inline void pack_bits_msb(const uint8_t* values, size_t n, uint8_t width, uint8_
         return;
     }
     const size_t total_bytes = (n * static_cast<size_t>(width) + 7u) / 8u;
-    const uint64_t mask = (1ULL << width) - 1ULL;
     size_t i = 0;
     size_t o = 0;
+#if ACT_CODEC_FP8_USE_NEON
+    if (width == 5) {
+        static constexpr uint8_t kIdx0[16] = {0, 1, 3, 4, 6, 8, 9, 11, 12, 14, 255, 255, 255, 255, 255, 255};
+        static constexpr uint8_t kIdx1[16] = {1, 2, 4, 5, 7, 9, 10, 12, 13, 15, 255, 255, 255, 255, 255, 255};
+        static constexpr uint8_t kIdx2[16] = {255, 3, 255, 6, 255, 255, 11, 255, 14, 255, 255, 255, 255, 255, 255, 255};
+        static constexpr int8_t kSh0[16]   = {3, 6, 4, 7, 5, 3, 6, 4, 7, 5, 0, 0, 0, 0, 0, 0};
+        static constexpr int8_t kSh1[16]   = {-2, 1, -1, 2, 0, -2, 1, -1, 2, 0, 0, 0, 0, 0, 0, 0};
+        static constexpr int8_t kSh2[16]   = {0, -4, 0, -3, 0, 0, -4, 0, -3, 0, 0, 0, 0, 0, 0, 0};
+        const uint8x16_t vIdx0 = vld1q_u8(kIdx0);
+        const uint8x16_t vIdx1 = vld1q_u8(kIdx1);
+        const uint8x16_t vIdx2 = vld1q_u8(kIdx2);
+        const int8x16_t vSh0 = vld1q_s8(kSh0);
+        const int8x16_t vSh1 = vld1q_s8(kSh1);
+        const int8x16_t vSh2 = vld1q_s8(kSh2);
+        const uint8x16_t mask1f = vdupq_n_u8(0x1Fu);
+        for (; i + 16 <= n; i += 16, o += 10) {
+            const uint8x16_t v = vandq_u8(vld1q_u8(values + i), mask1f);
+            const uint8x16_t t0 = vshlq_u8(vqtbl1q_u8(v, vIdx0), vSh0);
+            const uint8x16_t t1 = vshlq_u8(vqtbl1q_u8(v, vIdx1), vSh1);
+            const uint8x16_t t2 = vshlq_u8(vqtbl1q_u8(v, vIdx2), vSh2);
+            const uint8x16_t res = vorrq_u8(vorrq_u8(t0, t1), t2);
+            const uint64_t lo = vgetq_lane_u64(vreinterpretq_u64_u8(res), 0);
+            const uint16_t hi = vgetq_lane_u16(vreinterpretq_u16_u8(res), 4);
+            std::memcpy(out + o, &lo, 8);
+            std::memcpy(out + o + 8, &hi, 2);
+        }
+    }
+#endif
+    const uint64_t mask = (1ULL << width) - 1ULL;
     for (; i + 8 <= n; i += 8, o += width) {
         uint64_t acc = 0;
         for (size_t k = 0; k < 8; ++k) {
@@ -732,6 +777,127 @@ inline uint8_t read_packed_bit_value(const uint8_t* in, size_t in_bytes, size_t 
     }
     const uint32_t shift = 16u - bit_off - static_cast<uint32_t>(width);
     return static_cast<uint8_t>((w >> shift) & ((1u << width) - 1u));
+}
+
+inline void unpack_bits_msb_range(const uint8_t* in, size_t in_bytes, size_t start_idx, size_t count,
+                                  uint8_t width, uint8_t* out) {
+    if (count == 0) return;
+    if (width == 8) {
+        std::memcpy(out, in + start_idx, count);
+        return;
+    }
+    if (width == 4) {
+        size_t idx = start_idx;
+        size_t rem = count;
+        uint8_t* dst = out;
+        if (idx & 1u) {
+            *dst++ = static_cast<uint8_t>(in[idx >> 1] & 0x0Fu);
+            ++idx;
+            --rem;
+        }
+        const uint8_t* p = in + (idx >> 1);
+#if ACT_CODEC_FP8_USE_NEON
+        const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+        while (rem >= 32) {
+            const uint8x16_t pk = vld1q_u8(p);
+            const uint8x16_t hi = vshrq_n_u8(pk, 4);
+            const uint8x16_t lo = vandq_u8(pk, mask0f);
+            vst1q_u8(dst, vzip1q_u8(hi, lo));
+            vst1q_u8(dst + 16, vzip2q_u8(hi, lo));
+            p += 16;
+            dst += 32;
+            rem -= 32;
+        }
+        if (rem >= 16) {
+            const uint8x8_t pk = vld1_u8(p);
+            const uint8x8_t hi = vshr_n_u8(pk, 4);
+            const uint8x8_t lo = vand_u8(pk, vget_low_u8(mask0f));
+            vst1q_u8(dst, vzip1q_u8(vcombine_u8(hi, hi), vcombine_u8(lo, lo)));
+            p += 8;
+            dst += 16;
+            rem -= 16;
+        }
+#endif
+        while (rem >= 2) {
+            const uint8_t b = *p++;
+            dst[0] = static_cast<uint8_t>((b >> 4) & 0x0Fu);
+            dst[1] = static_cast<uint8_t>(b & 0x0Fu);
+            dst += 2;
+            rem -= 2;
+        }
+        if (rem > 0) {
+            *dst = static_cast<uint8_t>((*p >> 4) & 0x0Fu);
+        }
+        return;
+    }
+    if (width == 5) {
+        size_t idx = start_idx;
+        size_t rem = count;
+        uint8_t* dst = out;
+        while ((idx & 7u) != 0 && rem > 0) {
+            *dst++ = read_packed_bit_value(in, in_bytes, idx++, 5);
+            --rem;
+        }
+        const uint8_t* p = in + (idx >> 3) * 5u;
+        const uint8_t* in_end = in + in_bytes;
+#if ACT_CODEC_FP8_USE_NEON
+        static constexpr uint8_t kIdxLo[16] = {0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 6, 7, 8, 8, 9};
+        static constexpr uint8_t kIdxHi[16] = {255, 1, 255, 2, 3, 255, 4, 255, 255, 6, 255, 7, 8, 255, 9, 255};
+        static constexpr int8_t kShLo[16]   = {-3, 2, -1, 4, 1, -2, 3, 0, -3, 2, -1, 4, 1, -2, 3, 0};
+        static constexpr int8_t kShHi[16]   = {0, -6, 0, -4, -7, 0, -5, 0, 0, -6, 0, -4, -7, 0, -5, 0};
+        const uint8x16_t vIdxLo = vld1q_u8(kIdxLo);
+        const uint8x16_t vIdxHi = vld1q_u8(kIdxHi);
+        const int8x16_t vShLo = vld1q_s8(kShLo);
+        const int8x16_t vShHi = vld1q_s8(kShHi);
+        const uint8x16_t mask1f = vdupq_n_u8(0x1Fu);
+        while (rem >= 16) {
+            uint8x16_t b;
+            if (p + 16 <= in_end) {
+                b = vld1q_u8(p);
+            } else {
+                uint64_t lo = 0;
+                uint16_t hi = 0;
+                std::memcpy(&lo, p, 8);
+                std::memcpy(&hi, p + 8, 2);
+                b = vcombine_u8(vcreate_u8(lo), vcreate_u8(static_cast<uint64_t>(hi)));
+            }
+            const uint8x16_t t0 = vshlq_u8(vqtbl1q_u8(b, vIdxLo), vShLo);
+            const uint8x16_t t1 = vshlq_u8(vqtbl1q_u8(b, vIdxHi), vShHi);
+            vst1q_u8(dst, vandq_u8(vorrq_u8(t0, t1), mask1f));
+            p += 10;
+            dst += 16;
+            idx += 16;
+            rem -= 16;
+        }
+#endif
+        while (rem >= 8) {
+            const uint64_t acc = (static_cast<uint64_t>(p[0]) << 32) |
+                                 (static_cast<uint64_t>(p[1]) << 24) |
+                                 (static_cast<uint64_t>(p[2]) << 16) |
+                                 (static_cast<uint64_t>(p[3]) << 8) |
+                                  static_cast<uint64_t>(p[4]);
+            dst[0] = static_cast<uint8_t>((acc >> 35) & 0x1Fu);
+            dst[1] = static_cast<uint8_t>((acc >> 30) & 0x1Fu);
+            dst[2] = static_cast<uint8_t>((acc >> 25) & 0x1Fu);
+            dst[3] = static_cast<uint8_t>((acc >> 20) & 0x1Fu);
+            dst[4] = static_cast<uint8_t>((acc >> 15) & 0x1Fu);
+            dst[5] = static_cast<uint8_t>((acc >> 10) & 0x1Fu);
+            dst[6] = static_cast<uint8_t>((acc >> 5)  & 0x1Fu);
+            dst[7] = static_cast<uint8_t>( acc        & 0x1Fu);
+            p += 5;
+            dst += 8;
+            idx += 8;
+            rem -= 8;
+        }
+        while (rem > 0) {
+            *dst++ = read_packed_bit_value(in, in_bytes, idx++, 5);
+            --rem;
+        }
+        return;
+    }
+    for (size_t k = 0; k < count; ++k) {
+        out[k] = read_packed_bit_value(in, in_bytes, start_idx + k, width);
+    }
 }
 
 }  // namespace detail

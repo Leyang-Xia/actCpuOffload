@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-REPO = Path("/Users/leyang/Projects/actCpuOffload-pivco")
+REPO = Path(__file__).resolve().parents[2]
 CLI = REPO / "native/build-arm64/codec_bench_cli"
 OUT_DIR = REPO / "benchmarks/neon_bf16_fp8_compare"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
