@@ -123,7 +123,9 @@ target_link_libraries(pivco_huffman PUBLIC Threads::Threads)
 
 add_library(act_codec STATIC
     src/adacode.cpp
+    src/adacode_fp8.cpp
     src/pivco_bf16.cpp
+    src/pivco_fp8.cpp
 )
 target_include_directories(act_codec PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -211,3 +213,12 @@ target_compile_options(dump_pivco_baseline PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(check_pivco_small bench/check_pivco_small.cpp)
 target_link_libraries(check_pivco_small PRIVATE act_codec)
 target_compile_options(check_pivco_small PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(test_fp8_codecs tests/test_fp8_codecs.cpp)
+target_link_libraries(test_fp8_codecs PRIVATE act_codec)
+target_compile_options(test_fp8_codecs PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_fp8_codecs COMMAND test_fp8_codecs)
+
+add_executable(codec_bench_cli bench/codec_bench_cli.cpp)
+target_link_libraries(codec_bench_cli PRIVATE act_codec)
+target_compile_options(codec_bench_cli PRIVATE -Wall -Wextra -Wpedantic)

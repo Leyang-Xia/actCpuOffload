@@ -1,4 +1,5 @@
 #include "act_codec/pivco_bf16.hpp"
+#include "detail/worker_pool.hpp"
 
 #include "pivco_huffman.h"
 
@@ -179,147 +180,10 @@ pivco_decoder_t* tls_decoder() {
 }
 
 
-struct WorkerScratch {
-    std::vector<uint8_t> block_buf;
-    std::vector<uint8_t> exp_buf;
-};
-
-WorkerScratch& tls_worker_scratch() {
-    thread_local WorkerScratch s;
-    return s;
-}
-
-inline void cpu_pause() {
-#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
-    _mm_pause();
-#else
-    std::this_thread::yield();
-#endif
-}
-
-class WorkerPool {
-   public:
-    explicit WorkerPool(size_t max_threads)
-        : slots_(std::make_unique<WorkerSlot[]>(max_threads)) {
-        threads_.reserve(max_threads);
-        for (size_t i = 0; i < max_threads; ++i) {
-            threads_.emplace_back([this, i]() { worker_loop(i); });
-        }
-    }
-
-    ~WorkerPool() {
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            stop_ = true;
-            ++epoch_;
-        }
-        // Wake every resident slot on shutdown.
-        for (size_t i = 0; i < threads_.size(); ++i) slots_[i].cv.notify_one();
-        for (auto& th : threads_) {
-            if (th.joinable()) th.join();
-        }
-    }
-
-    // Caller participates as worker 0; permanent threads are workers 1..N.
-    size_t max_workers() const { return threads_.size() + 1; }
-    size_t resident_threads() const { return threads_.size(); }
-
-    template <typename Fn>
-    void run(size_t requested_workers, Fn&& fn) {
-        std::lock_guard<std::mutex> call_lk(call_mtx_);
-        const size_t workers = std::min(requested_workers, threads_.size() + 1);
-        std::function<void(size_t, WorkerScratch&)> wrapped(std::forward<Fn>(fn));
-        const size_t active = workers - 1;  // permanent threads to wake
-        remaining_.store(active, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            active_workers_ = active;
-            fn_ = &wrapped;
-            ++epoch_;
-        }
-        // Wake ONLY the slots that will participate (0..active-1). Do not notify_all.
-        for (size_t i = 0; i < active; ++i) {
-            slots_[i].cv.notify_one();
-        }
-
-        wrapped(0, caller_scratch_);
-
-        if (remaining_.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> dlk(done_mtx_);
-            // Short spin on the completion wait as well.
-            for (int i = 0; i < 64 && remaining_.load(std::memory_order_acquire) != 0; ++i) {
-                dlk.unlock();
-                for (int j = 0; j < 32; ++j) cpu_pause();
-                dlk.lock();
-            }
-            cv_done_.wait(dlk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
-        }
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            active_workers_ = 0;
-            fn_ = nullptr;
-        }
-    }
-
-   private:
-    struct alignas(64) WorkerSlot {
-        WorkerScratch scratch;
-        std::condition_variable cv;
-    };
-
-    void worker_loop(size_t slot_idx) {
-        uint64_t seen_epoch = 0;
-        const size_t tid = slot_idx + 1;
-        for (;;) {
-            bool participate = false;
-            const std::function<void(size_t, WorkerScratch&)>* local_fn = nullptr;
-            {
-                std::unique_lock<std::mutex> lk(mtx_);
-                auto pred = [&]() { return stop_ || epoch_ != seen_epoch; };
-                // Short spin before sleeping: helps short 4T jobs avoid a full futex wait.
-                bool ready = false;
-                for (int i = 0; i < 64; ++i) {
-                    if (pred()) { ready = true; break; }
-                    lk.unlock();
-                    for (int j = 0; j < 32; ++j) cpu_pause();
-                    lk.lock();
-                }
-                if (!ready) {
-                    slots_[slot_idx].cv.wait(lk, pred);
-                }
-                if (stop_) return;
-                seen_epoch = epoch_;
-                participate = (tid <= active_workers_) && (fn_ != nullptr);
-                local_fn = fn_;
-            }
-            if (participate) {
-                (*local_fn)(tid, slots_[slot_idx].scratch);
-                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> dlk(done_mtx_);
-                    cv_done_.notify_one();
-                }
-            }
-        }
-    }
-
-    std::mutex call_mtx_;
-    std::mutex mtx_;
-    std::mutex done_mtx_;
-    std::condition_variable cv_done_;
-    std::atomic<size_t> remaining_{0};
-    uint64_t epoch_ = 0;
-    size_t active_workers_ = 0;
-    bool stop_ = false;
-    const std::function<void(size_t, WorkerScratch&)>* fn_ = nullptr;
-    WorkerScratch caller_scratch_;
-    std::unique_ptr<WorkerSlot[]> slots_;
-    std::vector<std::thread> threads_;
-};
-
-WorkerPool& get_worker_pool() {
-    static WorkerPool pool(std::max<size_t>(1, std::thread::hardware_concurrency()));
-    return pool;
-}
+using detail::WorkerScratch;
+using detail::tls_worker_scratch;
+using detail::WorkerPool;
+using detail::get_worker_pool;
 
 void split_bf16_range(const uint16_t* data, size_t n, uint8_t* sign_mass, uint8_t* exp_out) {
     size_t i = 0;

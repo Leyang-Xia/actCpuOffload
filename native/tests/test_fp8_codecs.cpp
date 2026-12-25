@@ -1,0 +1,299 @@
+#include "act_codec/adacode.hpp"
+#include "act_codec/adacode_fp8.hpp"
+#include "act_codec/pivco_bf16.hpp"
+#include "act_codec/pivco_fp8.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#define REQUIRE(cond) \
+    do { \
+        if (!(cond)) { \
+            std::cerr << "Assertion failed at " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n"; \
+            std::exit(1); \
+        } \
+    } while (0)
+
+namespace {
+
+bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamsize sz = in.tellg();
+    if (sz < 0) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0 && !in.read(reinterpret_cast<char*>(out.data()), sz)) return false;
+    return true;
+}
+
+bool write_file(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+    if (!data.empty() && !out.write(reinterpret_cast<const char*>(data.data()),
+                                    static_cast<std::streamsize>(data.size()))) return false;
+    return true;
+}
+
+std::vector<uint8_t> make_concentrated_fp8(size_t n, act_codec::adacode_fp8::Format fmt, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> data(n);
+    const bool is_e4m3 = (fmt == act_codec::adacode_fp8::Format::E4M3FN);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rng();
+        const uint8_t sign = static_cast<uint8_t>((r >> 31) & 1u);
+        uint8_t exp = 0;
+        const uint32_t p = r & 0xFFu;
+        if (p < 180) exp = is_e4m3 ? 7 : 15;
+        else if (p < 220) exp = is_e4m3 ? 6 : 14;
+        else if (p < 245) exp = is_e4m3 ? 8 : 16;
+        else if (p < 252) exp = 0;
+        else exp = static_cast<uint8_t>((r >> 8) & (is_e4m3 ? 0x0Fu : 0x1Fu));
+        if (is_e4m3) {
+            const uint8_t mant = static_cast<uint8_t>((r >> 16) & 0x07u);
+            data[i] = static_cast<uint8_t>((sign << 7) | ((exp & 0x0Fu) << 3) | mant);
+        } else {
+            const uint8_t mant = static_cast<uint8_t>((r >> 16) & 0x03u);
+            data[i] = static_cast<uint8_t>((sign << 7) | ((exp & 0x1Fu) << 2) | mant);
+        }
+    }
+    return data;
+}
+
+std::vector<uint8_t> make_uniform_bytes(size_t n, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> data(n);
+    for (size_t i = 0; i < n; ++i) data[i] = static_cast<uint8_t>(rng() & 0xFFu);
+    return data;
+}
+
+void check_adacode_fp8_roundtrip(const std::vector<uint8_t>& input,
+                                 act_codec::adacode_fp8::Format fmt,
+                                 const act_codec::adacode_fp8::EncodeOptions& opts =
+                                     act_codec::adacode_fp8::EncodeOptions{},
+                                 const act_codec::adacode_fp8::Prior* prior = nullptr) {
+    using namespace act_codec::adacode_fp8;
+    std::vector<uint8_t> enc1, enc4, dec1, dec4;
+    Header h1, h4;
+    encode(input.data(), input.size(), fmt, enc1, opts, prior);
+    encode_parallel(input.data(), input.size(), fmt, enc4, 4, opts, prior);
+    REQUIRE(enc1 == enc4);
+    REQUIRE(decode(enc1.data(), enc1.size(), dec1, &h1));
+    REQUIRE(decode_parallel(enc4.data(), enc4.size(), dec4, 4, &h4));
+    REQUIRE(h1.mode != kModeByte);
+    REQUIRE(dec1 == input);
+    REQUIRE(dec4 == input);
+}
+
+void check_pivco_fp8_roundtrip(const std::vector<uint8_t>& input,
+                               act_codec::pivco_fp8::Format fmt,
+                               const act_codec::pivco_fp8::EncodeOptions& opts =
+                                   act_codec::pivco_fp8::EncodeOptions{},
+                               const act_codec::pivco_fp8::Prior* prior = nullptr) {
+    using namespace act_codec::pivco_fp8;
+    std::vector<uint8_t> enc1, enc4, dec1, dec4;
+    Header h1, h4;
+    encode(input.data(), input.size(), fmt, enc1, opts, prior);
+    encode_parallel(input.data(), input.size(), fmt, enc4, 4, opts, prior);
+    REQUIRE(enc1 == enc4);
+    REQUIRE(decode(enc1.data(), enc1.size(), dec1, &h1));
+    REQUIRE(decode_parallel(enc4.data(), enc4.size(), dec4, 4, &h4));
+    REQUIRE(dec1 == input);
+    REQUIRE(dec4 == input);
+}
+
+void test_bf16_sanity() {
+    std::mt19937 rng(123);
+    std::vector<uint16_t> bf16(50000);
+    for (size_t i = 0; i < bf16.size(); ++i) {
+        const uint8_t exp = static_cast<uint8_t>(125 + (rng() % 5));
+        const uint16_t sign = static_cast<uint16_t>((rng() & 1u) << 15);
+        const uint16_t mant = static_cast<uint16_t>(rng() & 0x7Fu);
+        bf16[i] = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 7) | mant);
+    }
+    std::vector<uint8_t> a1, a4, p1, p4;
+    std::vector<uint16_t> da1, da4, dp1, dp4;
+    act_codec::encode(bf16.data(), bf16.size(), a1);
+    act_codec::encode_parallel(bf16.data(), bf16.size(), a4, 4);
+    REQUIRE(a1 == a4);
+    REQUIRE(act_codec::decode(a1.data(), a1.size(), da1));
+    REQUIRE(act_codec::decode_parallel(a4.data(), a4.size(), da4, 4));
+    REQUIRE(da1 == bf16 && da4 == bf16);
+
+    act_codec::pivco_bf16::encode(bf16.data(), bf16.size(), p1);
+    act_codec::pivco_bf16::encode_parallel(bf16.data(), bf16.size(), p4, 4);
+    REQUIRE(p1 == p4);
+    REQUIRE(act_codec::pivco_bf16::decode(p1.data(), p1.size(), dp1));
+    REQUIRE(act_codec::pivco_bf16::decode_parallel(p4.data(), p4.size(), dp4, 4));
+    REQUIRE(dp1 == bf16 && dp4 == bf16);
+}
+
+void test_all_byte_values_and_tails() {
+    std::vector<uint8_t> all256(256);
+    for (size_t i = 0; i < 256; ++i) all256[i] = static_cast<uint8_t>(i);
+    check_adacode_fp8_roundtrip(all256, act_codec::adacode_fp8::Format::E4M3FN);
+    check_adacode_fp8_roundtrip(all256, act_codec::adacode_fp8::Format::E5M2);
+    check_pivco_fp8_roundtrip(all256, act_codec::pivco_fp8::Format::E4M3FN);
+    check_pivco_fp8_roundtrip(all256, act_codec::pivco_fp8::Format::E5M2);
+
+    const size_t lengths[] = {
+        0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+        1023, 1024, 1025, 16383, 16384, 16385, 40000
+    };
+    for (size_t n : lengths) {
+        const auto e4 = make_concentrated_fp8(n, act_codec::adacode_fp8::Format::E4M3FN, 1000u + static_cast<uint32_t>(n));
+        const auto e5 = make_concentrated_fp8(n, act_codec::adacode_fp8::Format::E5M2, 2000u + static_cast<uint32_t>(n));
+        check_adacode_fp8_roundtrip(e4, act_codec::adacode_fp8::Format::E4M3FN);
+        check_adacode_fp8_roundtrip(e5, act_codec::adacode_fp8::Format::E5M2);
+        check_pivco_fp8_roundtrip(e4, act_codec::pivco_fp8::Format::E4M3FN);
+        check_pivco_fp8_roundtrip(e5, act_codec::pivco_fp8::Format::E5M2);
+    }
+}
+
+void test_single_symbol_and_raw_fallback() {
+    // Single-symbol fast path (same exponent, varying sign+mantissa)
+    for (int f = 0; f < 2; ++f) {
+        const bool is_e4 = (f == 0);
+        std::vector<uint8_t> single(20000);
+        for (size_t i = 0; i < single.size(); ++i) {
+            const uint8_t sign = static_cast<uint8_t>(i & 1u);
+            if (is_e4) {
+                single[i] = static_cast<uint8_t>((sign << 7) | (7u << 3) | (i & 7u));
+            } else {
+                single[i] = static_cast<uint8_t>((sign << 7) | (15u << 2) | (i & 3u));
+            }
+        }
+        const auto pfmt = is_e4 ? act_codec::pivco_fp8::Format::E4M3FN : act_codec::pivco_fp8::Format::E5M2;
+        const auto afmt = is_e4 ? act_codec::adacode_fp8::Format::E4M3FN : act_codec::adacode_fp8::Format::E5M2;
+        std::vector<uint8_t> enc, dec;
+        act_codec::pivco_fp8::Header ph;
+        act_codec::pivco_fp8::encode(single.data(), single.size(), pfmt, enc);
+        REQUIRE(act_codec::pivco_fp8::decode(enc.data(), enc.size(), dec, &ph));
+        REQUIRE((ph.flags & act_codec::pivco_fp8::kFlagSingleSymbol) != 0);
+        REQUIRE(dec == single);
+        check_pivco_fp8_roundtrip(single, pfmt);
+        check_adacode_fp8_roundtrip(single, afmt);
+    }
+
+    // Raw fallback on incompressible uniform random bytes
+    const auto rnd = make_uniform_bytes(65536, 999);
+    for (int f = 0; f < 2; ++f) {
+        const bool is_e4 = (f == 0);
+        const auto pfmt = is_e4 ? act_codec::pivco_fp8::Format::E4M3FN : act_codec::pivco_fp8::Format::E5M2;
+        const auto afmt = is_e4 ? act_codec::adacode_fp8::Format::E4M3FN : act_codec::adacode_fp8::Format::E5M2;
+        std::vector<uint8_t> enc, dec;
+        act_codec::pivco_fp8::Header ph;
+        act_codec::pivco_fp8::encode(rnd.data(), rnd.size(), pfmt, enc);
+        REQUIRE(act_codec::pivco_fp8::decode(enc.data(), enc.size(), dec, &ph));
+        REQUIRE((ph.flags & act_codec::pivco_fp8::kFlagRawFallback) != 0);
+        REQUIRE(dec == rnd);
+
+        act_codec::adacode_fp8::Header ah;
+        act_codec::adacode_fp8::encode(rnd.data(), rnd.size(), afmt, enc);
+        REQUIRE(act_codec::adacode_fp8::decode(enc.data(), enc.size(), dec, &ah));
+        REQUIRE(ah.mode == act_codec::adacode_fp8::kModeRaw);
+        REQUIRE(dec == rnd);
+    }
+}
+
+void test_selectors_and_reuse_prior() {
+    for (int f = 0; f < 2; ++f) {
+        const bool is_e4 = (f == 0);
+        const auto afmt = is_e4 ? act_codec::adacode_fp8::Format::E4M3FN : act_codec::adacode_fp8::Format::E5M2;
+        const auto pfmt = is_e4 ? act_codec::pivco_fp8::Format::E4M3FN : act_codec::pivco_fp8::Format::E5M2;
+        const auto train = make_concentrated_fp8(65536, afmt, 42 + f);
+        const auto test_same = make_concentrated_fp8(65536, afmt, 142 + f);
+        // Tensor with unseen exponents to test safe prior fallback
+        auto test_unseen = test_same;
+        for (size_t i = 0; i < 256; ++i) test_unseen[i] = static_cast<uint8_t>(i);
+
+        // AdaCode FP8 selectors & fixed nbits
+        const act_codec::adacode_fp8::Selector sels[] = {
+            act_codec::adacode_fp8::Selector::Contiguous,
+            act_codec::adacode_fp8::Selector::ZeroAware,
+            act_codec::adacode_fp8::Selector::Both,
+        };
+        for (auto sel : sels) {
+            act_codec::adacode_fp8::EncodeOptions opts;
+            opts.selector = sel;
+            opts.fallback_on_expansion = false;
+            check_adacode_fp8_roundtrip(train, afmt, opts);
+            const auto prior = act_codec::adacode_fp8::fit_prior(train.data(), train.size(), afmt, sel);
+            check_adacode_fp8_roundtrip(test_same, afmt, opts, &prior);
+            check_adacode_fp8_roundtrip(test_unseen, afmt, opts, &prior);
+        }
+        const uint8_t max_nb = is_e4 ? 3 : 4;
+        for (uint8_t nb = 1; nb <= max_nb; ++nb) {
+            act_codec::adacode_fp8::EncodeOptions opts;
+            opts.selector = act_codec::adacode_fp8::Selector::Contiguous;
+            opts.fixed_nbits = nb;
+            opts.fallback_on_expansion = false;
+            check_adacode_fp8_roundtrip(test_same, afmt, opts);
+        }
+
+        // PivCo FP8 reuse-prior (both matching & unseen symbols)
+        const auto pprior = act_codec::pivco_fp8::fit_prior(train.data(), train.size(), pfmt);
+        check_pivco_fp8_roundtrip(test_same, pfmt, act_codec::pivco_fp8::EncodeOptions{}, &pprior);
+        check_pivco_fp8_roundtrip(test_unseen, pfmt, act_codec::pivco_fp8::EncodeOptions{}, &pprior);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--interop-encode") {
+        if (argc < 6) return 2;
+        const std::string fmt_s = argv[2];
+        const std::string sel_s = argv[3];
+        const std::string in_path = argv[4];
+        const std::string out_path = argv[5];
+        const size_t threads = (argc >= 7) ? static_cast<size_t>(std::stoul(argv[6])) : 1;
+        std::vector<uint8_t> raw, enc;
+        if (!read_file(in_path, raw)) return 3;
+        const auto fmt = (fmt_s == "e4m3") ? act_codec::adacode_fp8::Format::E4M3FN
+                                           : act_codec::adacode_fp8::Format::E5M2;
+        act_codec::adacode_fp8::EncodeOptions opts;
+        if (sel_s == "contiguous") opts.selector = act_codec::adacode_fp8::Selector::Contiguous;
+        else if (sel_s == "zero_aware") opts.selector = act_codec::adacode_fp8::Selector::ZeroAware;
+        else opts.selector = act_codec::adacode_fp8::Selector::Both;
+        if (threads <= 1) act_codec::adacode_fp8::encode(raw.data(), raw.size(), fmt, enc, opts);
+        else act_codec::adacode_fp8::encode_parallel(raw.data(), raw.size(), fmt, enc, threads, opts);
+        if (!write_file(out_path, enc)) return 4;
+        return 0;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--interop-decode") {
+        if (argc < 4) return 2;
+        const std::string in_path = argv[2];
+        const std::string out_path = argv[3];
+        const size_t threads = (argc >= 5) ? static_cast<size_t>(std::stoul(argv[4])) : 1;
+        std::vector<uint8_t> enc, dec;
+        if (!read_file(in_path, enc)) return 3;
+        const bool ok = (threads <= 1) ? act_codec::adacode_fp8::decode(enc.data(), enc.size(), dec)
+                                       : act_codec::adacode_fp8::decode_parallel(enc.data(), enc.size(), dec, threads);
+        if (!ok) return 5;
+        if (!write_file(out_path, dec)) return 4;
+        return 0;
+    }
+
+    std::cout << "isa_adacode_bf16_simd=" << act_codec::simd_backend_name() << "\n";
+    std::cout << "isa_adacode_fp8_simd=" << act_codec::adacode_fp8::simd_backend_name() << "\n";
+    std::cout << "isa_e5m2_pack3=" << act_codec::adacode_fp8::e5m2_pack3_backend_name() << "\n";
+    std::cout << "isa_pivco_bf16_split_merge=" << act_codec::pivco_bf16::bf16_simd_backend_name() << "\n";
+    std::cout << "isa_pivco_fp8_split_merge=" << act_codec::pivco_fp8::fp8_simd_backend_name() << "\n";
+    std::cout << "isa_pivco_prims=" << act_codec::pivco_fp8::pivco_prims_backend_name()
+              << " (histogram=scalar)\n";
+
+    test_bf16_sanity();
+    test_all_byte_values_and_tails();
+    test_single_symbol_and_raw_fallback();
+    test_selectors_and_reuse_prior();
+
+    std::cout << "All BF16 + FP8 (E4M3FN & E5M2) AdaCode/PivCo tests passed!\n";
+    return 0;
+}
