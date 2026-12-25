@@ -20,19 +20,19 @@
 2. 如果内网仍有上次的真实 FP8 E4M3 激活（`act_dump_fp8`），在这些真实文件上同时测 AdaCode 和 PivCo 的压缩率与吞吐。上次鲲鹏只测了 Python 版 FP8 AdaCode 的压缩率，没有测 C++ 吞吐，也没有测 PivCo。
 3. 核对优化后的 FP8 AdaCode 线格式没有改变压缩结果：同一输入上，压缩率只由 `comp_bytes` 和 `raw_bytes` 决定。
 
-前次在 `4d341bf` 上的鲲鹏运行已暴露：BF16 AdaCode 旧 `WorkerPool` 每次 `run()` 调用 `notify_all`，唤醒按 `hardware_concurrency()` 拉起的全部常驻线程（鲲鹏上 191 个），导致 BF16 4T 退化。本次复测目标是包含 BF16 AdaCode `WorkerPool` 按 slot `notify_one` 修复的最新提交，同时保留 FP8 AdaCode 深度 ARM64-NEON 优化与官方原版纯 PH PivCo。
+前次鲲鹏运行：`4d341bf` 暴露 BF16 AdaCode 旧 `WorkerPool` 每次 `run()` 调用 `notify_all`、唤醒全部常驻线程（鲲鹏上 191 个）导致 BF16 4T 退化；`1c9d25e` 复测确认该退化已由按 slot `notify_one` 修复关闭。本次复测目标是 `feat/codec-bf16-fp8-pivco` 最新提交，它在上述修复与 FP8 AdaCode 深度 ARM64-NEON 优化之外，新增 PivCo BF16/FP8 多线程优化；需确认优化后 PivCo 在鲲鹏上的 1T/4T 吞吐变化，以及 `comp_bytes` 与前次一致。
 
 对比口径需要事先写明：
 
 - PivCo-Huffman 的核心熵编解码是原封未动的官方源码，vendor 自 `MarcinZukowski/pivco-huffman` 提交 `16b48fcfcbd5cd71d945eb48e2702eec398bb36b`，编译关闭 FSE（`PIVCO_FSE=OFF`），走纯 PH。外围的 BF16/FP8 字节拆分与合并、容器、raw fallback 和 `WorkerPool` 是本仓库的适配层。
 - ARM64 上官方 NEON 原语覆盖核心编解码，直方图仍是上游的标量实现。CLI 应如实上报 `isa_pivco_prims` 为 `neon (histogram=scalar)`。
-- 本轮深度优化只改了 FP8 AdaCode（`adacode_fp8`）及其共用的位操作和线程池，没有改官方 PivCo 源码。因此吞吐对比是「深度优化后的 AdaCode」对「官方原版 PivCo（纯 PH）」，不是对另行魔改过的 PivCo。
+- PivCo 的核心熵编解码仍是纯 PH 官方实现；本轮 PivCo 多线程优化改的是本仓库的 BF16/FP8 PivCo 适配层（`native/src/pivco_bf16.cpp`、`native/src/pivco_fp8.cpp`）中的并行路径。回传时写明这一点。
 
 ### 二、代码版本
 
 - 分支：`feat/codec-bf16-fp8-pivco`。
 - 优化前的已推送基线是 `69c0cc2`。前次鲲鹏运行的 HEAD 是 `4d341bf68f30631aaaa6dcb5410575700de2ae53`，该次运行已暴露 BF16 AdaCode 旧线程池 `notify_all` 导致 4T 退化。
-- 本次要测的是包含 BF16 AdaCode `WorkerPool` 按 slot `notify_one` 修复的最新提交；该提交同时保留 FP8 AdaCode 深度 ARM64-NEON 优化与官方原版纯 PH PivCo。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
+- 上次鲲鹏复测的 HEAD 是 `1c9d25ee6cdcc2db536cb0321d9331e2148f5b3a`。本次要测的是 `feat/codec-bf16-fp8-pivco` 最新提交，包含 PivCo BF16/FP8 多线程优化，并保留 FP8 AdaCode 深度 ARM64-NEON 优化与 BF16 AdaCode `WorkerPool` 按 slot `notify_one` 修复。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
 - 不要改用 `feat/ascend-mindspeed-mm-swapcore` 或其他分支。
 
 ```bash

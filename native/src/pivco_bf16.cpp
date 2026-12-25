@@ -394,6 +394,186 @@ bool prior_covers_histogram(const Prior& p, const uint32_t hist[256]) {
     return true;
 }
 
+bool prior_covers_all_256(const Prior& p) {
+    if (p.num_symbols < 256) return false;
+    for (size_t s = 0; s < 256; ++s) {
+        if (p.code_lens[s] == 0) return false;
+    }
+    return true;
+}
+
+struct Bf16RangeCheck {
+    bool use_range = false;
+    bool allow_zero = false;
+    uint8_t lo = 0;
+    uint8_t span = 0;
+};
+
+Bf16RangeCheck analyze_bf16_covered_range(const uint8_t uncovered[256]) {
+    Bf16RangeCheck rc;
+    int first = -1;
+    int last = -1;
+    for (int s = 1; s < 256; ++s) {
+        if (uncovered[s] == 0) {
+            if (first < 0) first = s;
+            last = s;
+        }
+    }
+    if (first < 0) return rc;
+    for (int s = first; s <= last; ++s) {
+        if (uncovered[s] != 0) return rc;
+    }
+    rc.use_range = true;
+    rc.allow_zero = (uncovered[0] == 0);
+    rc.lo = static_cast<uint8_t>(first);
+    rc.span = static_cast<uint8_t>(last - first);
+    return rc;
+}
+
+bool prior_covers_slice(const uint16_t* data, size_t n, const uint8_t uncovered[256],
+                        const Bf16RangeCheck& rc) {
+    size_t i = 0;
+#if ACT_CODEC_USE_NEON
+    if (rc.use_range) {
+        const uint8x16_t vlo = vdupq_n_u8(rc.lo);
+        const uint8x16_t vspan = vdupq_n_u8(rc.span);
+        if (rc.allow_zero) {
+            while (i + 32u <= n) {
+                const size_t chunk_end = std::min(n & ~size_t(31), i + 2048u);
+                uint8x16_t acc = vdupq_n_u8(0);
+                for (; i < chunk_end; i += 32u) {
+                    const uint8x16_t e0 = vcombine_u8(
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 0), 7)),
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 8), 7)));
+                    const uint8x16_t e1 = vcombine_u8(
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 16), 7)),
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 24), 7)));
+                    const uint8x16_t b0 = vbicq_u8(vcgtq_u8(vsubq_u8(e0, vlo), vspan), vceqzq_u8(e0));
+                    const uint8x16_t b1 = vbicq_u8(vcgtq_u8(vsubq_u8(e1, vlo), vspan), vceqzq_u8(e1));
+                    acc = vorrq_u8(acc, vorrq_u8(b0, b1));
+                }
+                if (vmaxvq_u8(acc) != 0) return false;
+            }
+        } else {
+            while (i + 32u <= n) {
+                const size_t chunk_end = std::min(n & ~size_t(31), i + 2048u);
+                uint8x16_t acc = vdupq_n_u8(0);
+                for (; i < chunk_end; i += 32u) {
+                    const uint8x16_t e0 = vcombine_u8(
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 0), 7)),
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 8), 7)));
+                    const uint8x16_t e1 = vcombine_u8(
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 16), 7)),
+                        vmovn_u16(vshrq_n_u16(vld1q_u16(data + i + 24), 7)));
+                    const uint8x16_t b0 = vcgtq_u8(vsubq_u8(e0, vlo), vspan);
+                    const uint8x16_t b1 = vcgtq_u8(vsubq_u8(e1, vlo), vspan);
+                    acc = vorrq_u8(acc, vorrq_u8(b0, b1));
+                }
+                if (vmaxvq_u8(acc) != 0) return false;
+            }
+        }
+    }
+#else
+    (void)rc;
+#endif
+#if ACT_CODEC_LITTLE_ENDIAN
+    while (i + 8 <= n) {
+        const size_t chunk_end = std::min(n & ~size_t(7), i + 2048u);
+        uint32_t bad0 = 0, bad1 = 0, bad2 = 0, bad3 = 0;
+        for (; i < chunk_end; i += 8) {
+            uint64_t w0, w1;
+            std::memcpy(&w0, data + i, 8);
+            std::memcpy(&w1, data + i + 4, 8);
+            bad0 |= uncovered[(w0 >> 7) & 0xFFu];
+            bad1 |= uncovered[(w0 >> 23) & 0xFFu];
+            bad2 |= uncovered[(w0 >> 39) & 0xFFu];
+            bad3 |= uncovered[(w0 >> 55) & 0xFFu];
+            bad0 |= uncovered[(w1 >> 7) & 0xFFu];
+            bad1 |= uncovered[(w1 >> 23) & 0xFFu];
+            bad2 |= uncovered[(w1 >> 39) & 0xFFu];
+            bad3 |= uncovered[(w1 >> 55) & 0xFFu];
+        }
+        if ((bad0 | bad1 | bad2 | bad3) != 0) return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        if (uncovered[(data[i] >> 7) & 0xFFu] != 0) return false;
+    }
+    return true;
+}
+
+bool prior_covers_data_parallel(const uint16_t* data, size_t n, const Prior& p,
+                                size_t requested_workers, WorkerPool* pool,
+                                std::unique_lock<std::mutex>* lease) {
+    if (p.num_symbols == 0) return false;
+    if (prior_covers_all_256(p)) return true;
+
+    uint8_t uncovered[256];
+    if (p.num_symbols == 1) {
+        std::memset(uncovered, 1, 256);
+        uncovered[p.single_exp] = 0;
+    } else {
+        for (size_t s = 0; s < 256; ++s) {
+            uncovered[s] = (p.code_lens[s] == 0) ? 1u : 0u;
+        }
+    }
+    const Bf16RangeCheck rc = analyze_bf16_covered_range(uncovered);
+
+    if (requested_workers <= 1 || n < 32768u || !pool || !lease) {
+        return prior_covers_slice(data, n, uncovered, rc);
+    }
+    const size_t workers = std::min(requested_workers, pool->max_workers());
+    if (workers <= 1) {
+        return prior_covers_slice(data, n, uncovered, rc);
+    }
+
+    std::atomic<bool> ok{true};
+    pool->run_unlocked(*lease, workers, [&](size_t tid, WorkerScratch&) {
+        const size_t s0 = (n * tid) / workers;
+        const size_t s1 = (n * (tid + 1)) / workers;
+        if (!ok.load(std::memory_order_relaxed)) return;
+        if (!prior_covers_slice(data + s0, s1 - s0, uncovered, rc)) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    return ok.load(std::memory_order_relaxed);
+}
+
+void compute_exponent_histogram_parallel(const uint16_t* data, size_t n, uint32_t hist[256],
+                                         size_t requested_workers, WorkerPool* pool,
+                                         std::unique_lock<std::mutex>* lease) {
+    if (requested_workers <= 1 || n < 32768u || !pool || !lease) {
+        compute_exponent_histogram(data, n, hist);
+        return;
+    }
+    const size_t workers = std::min(requested_workers, pool->max_workers());
+    if (workers <= 1) {
+        compute_exponent_histogram(data, n, hist);
+        return;
+    }
+    struct alignas(64) LocalHist {
+        uint32_t bins[256];
+    };
+    LocalHist stack_locals[16];
+    std::vector<LocalHist> heap_locals;
+    LocalHist* locals = stack_locals;
+    if (workers > 16) {
+        heap_locals.resize(workers);
+        locals = heap_locals.data();
+    }
+    pool->run_unlocked(*lease, workers, [&](size_t tid, WorkerScratch&) {
+        const size_t s0 = (n * tid) / workers;
+        const size_t s1 = (n * (tid + 1)) / workers;
+        compute_exponent_histogram(data + s0, s1 - s0, locals[tid].bins);
+    });
+    std::memcpy(hist, locals[0].bins, sizeof(uint32_t) * 256);
+    for (size_t w = 1; w < workers; ++w) {
+        for (size_t b = 0; b < 256; ++b) {
+            hist[b] += locals[w].bins[b];
+        }
+    }
+}
+
 Prior fit_prior_from_histogram(const uint32_t hist[256], uint8_t codebook_version) {
     Prior p;
     p.codebook_version = codebook_version;
@@ -435,19 +615,52 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
         return;
     }
 
-    uint64_t t0 = prof ? steady_ns() : 0;
-    uint32_t hist[256];
-    compute_exponent_histogram(data, n, hist);
-    if (prof) prof->hist_ns += steady_ns() - t0;
+    size_t requested_workers = num_threads;
+    if (requested_workers == 0) requested_workers = std::max<size_t>(1, std::thread::hardware_concurrency());
 
-    t0 = prof ? steady_ns() : 0;
+    // Acquire a single cross-wave pool lease lazily only when multiple workers will run.
+    WorkerPool* pool_ptr = nullptr;
+    std::unique_lock<std::mutex> lease;
+    auto ensure_lease = [&]() -> WorkerPool& {
+        if (!pool_ptr) {
+            pool_ptr = &get_worker_pool();
+            lease = pool_ptr->acquire();
+        }
+        return *pool_ptr;
+    };
+
+    uint64_t t0 = prof ? steady_ns() : 0;
     Prior active_prior;
-    if (prior != nullptr && prior_covers_histogram(*prior, hist)) {
-        active_prior = *prior;
-    } else {
-        active_prior = fit_prior_from_histogram(hist, opts.codebook_version);
+    bool prior_ok = false;
+    if (prior != nullptr && prior->num_symbols > 0) {
+        if (prior_covers_all_256(*prior)) {
+            prior_ok = true;
+        } else {
+            if (requested_workers > 1 && n >= 32768u) ensure_lease();
+            prior_ok = prior_covers_data_parallel(data, n, *prior, requested_workers, pool_ptr,
+                                                  pool_ptr ? &lease : nullptr);
+        }
     }
-    if (prof) prof->prior_or_table_ns += steady_ns() - t0;
+    if (prior_ok) {
+        if (prof) prof->hist_ns += steady_ns() - t0;
+        t0 = prof ? steady_ns() : 0;
+        active_prior = *prior;
+        if (prof) prof->prior_or_table_ns += steady_ns() - t0;
+    } else {
+        uint32_t hist[256];
+        if (requested_workers > 1 && n >= 32768u) ensure_lease();
+        compute_exponent_histogram_parallel(data, n, hist, requested_workers, pool_ptr,
+                                            pool_ptr ? &lease : nullptr);
+        if (prof) prof->hist_ns += steady_ns() - t0;
+
+        t0 = prof ? steady_ns() : 0;
+        if (prior != nullptr && prior_covers_histogram(*prior, hist)) {
+            active_prior = *prior;
+        } else {
+            active_prior = fit_prior_from_histogram(hist, opts.codebook_version);
+        }
+        if (prof) prof->prior_or_table_ns += steady_ns() - t0;
+    }
 
     if (active_prior.num_symbols == 0) {
         write_raw_fallback(data, n, opts.codebook_version, block_size, out);
@@ -475,27 +688,47 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
         return;
     }
 
+    uint8_t codebook_buf[2 + 256 * 2];
     uint16_t num_entries = 0;
-    for (size_t s = 0; s < 256; ++s) if (active_prior.code_lens[s] > 0) ++num_entries;
-    std::vector<uint8_t> codebook_bytes(2 + static_cast<size_t>(num_entries) * 2);
-    write_u16_le(codebook_bytes.data(), num_entries);
     size_t cb_pos = 2;
     for (size_t s = 0; s < 256; ++s) {
         if (active_prior.code_lens[s] > 0) {
-            codebook_bytes[cb_pos++] = static_cast<uint8_t>(s);
-            codebook_bytes[cb_pos++] = active_prior.code_lens[s];
+            ++num_entries;
+            codebook_buf[cb_pos++] = static_cast<uint8_t>(s);
+            codebook_buf[cb_pos++] = active_prior.code_lens[s];
         }
     }
+    write_u16_le(codebook_buf, num_entries);
+    const size_t codebook_len = cb_pos;
     if (prof) prof->prior_or_table_ns += steady_ns() - t0;
 
     const uint32_t num_blocks = static_cast<uint32_t>((n + block_size - 1) / block_size);
-    std::vector<uint8_t> sign_mass(n);
-    std::vector<uint8_t> exps(n);
-    std::vector<std::vector<uint8_t>> encoded_blocks(num_blocks);
+    const size_t sign_mass_offset = kHeaderSize + codebook_len;
+    const size_t block_table_offset = sign_mass_offset + n;
+    const size_t block_table_bytes = static_cast<size_t>(num_blocks) * 4u;
+    const size_t blocks_data_offset = block_table_offset + block_table_bytes;
 
-    size_t workers = num_threads;
-    if (workers == 0) workers = std::max<size_t>(1, std::thread::hardware_concurrency());
-    workers = std::min<size_t>(workers, num_blocks);
+    // Reserve enough capacity so the final resize(total_size) avoids reallocating/copying sign_mass.
+    const size_t reserve_hint = opts.fallback_on_expansion
+                                    ? std::max(blocks_data_offset, kHeaderSize + n * 2u)
+                                    : (blocks_data_offset + n);
+    if (out.capacity() < reserve_hint) out.reserve(reserve_hint);
+    out.resize(blocks_data_offset);
+    uint8_t* sign_mass_dst = out.data() + sign_mass_offset;
+
+    uint32_t stack_block_lens[512];
+    std::vector<uint32_t> heap_block_lens;
+    uint32_t* block_lens = stack_block_lens;
+    if (num_blocks > 512u) {
+        heap_block_lens.resize(num_blocks);
+        block_lens = heap_block_lens.data();
+    }
+
+    size_t workers = std::min<size_t>(requested_workers, num_blocks);
+    if (workers > 1) {
+        WorkerPool& pool = ensure_lease();
+        workers = std::min(workers, pool.max_workers());
+    }
     if (prof) {
         prof->num_blocks = num_blocks;
         prof->workers = static_cast<uint32_t>(workers);
@@ -508,56 +741,90 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
     std::atomic<uint64_t> sum_pivco_ns{0};
     std::atomic<uint64_t> sum_split_ns{0};
 
-    // Cap workers by resident pool; single-block / workers==1 never constructs std::thread.
-    WorkerPool& pool = get_worker_pool();
-    workers = std::min(workers, pool.max_workers());
-    if (prof) prof->workers = static_cast<uint32_t>(workers);
+    const uint8_t* stack_worker_ptrs[32] = {};
+    size_t stack_worker_bytes[32] = {};
+    size_t stack_worker_dst_off[32] = {};
+    std::vector<const uint8_t*> heap_worker_ptrs;
+    std::vector<size_t> heap_worker_bytes;
+    std::vector<size_t> heap_worker_dst_off;
+    const uint8_t** worker_ptrs = stack_worker_ptrs;
+    size_t* worker_bytes = stack_worker_bytes;
+    size_t* worker_dst_off = stack_worker_dst_off;
+    if (workers > 32u) {
+        heap_worker_ptrs.assign(workers, nullptr);
+        heap_worker_bytes.assign(workers, 0);
+        heap_worker_dst_off.assign(workers, 0);
+        worker_ptrs = heap_worker_ptrs.data();
+        worker_bytes = heap_worker_bytes.data();
+        worker_dst_off = heap_worker_dst_off.data();
+    }
 
-    auto encode_block_into = [&](uint32_t b, WorkerScratch& scratch) {
-        const uint64_t b0 = prof ? steady_ns() : 0;
-        const size_t start = static_cast<size_t>(b) * block_size;
-        const size_t len = std::min<size_t>(block_size, n - start);
-        const uint64_t s0 = prof ? steady_ns() : 0;
-        split_bf16_range(data + start, len, sign_mass.data() + start, exps.data() + start);
-        if (prof) sum_split_ns.fetch_add(steady_ns() - s0, std::memory_order_relaxed);
+    auto encode_range = [&](size_t tid, uint32_t b0, uint32_t b1, WorkerScratch& scratch) {
         pivco_encoder_t* enc = tls_encoder();
-        if (!enc) { failed.store(true, std::memory_order_relaxed); return; }
-        const size_t out_cap = std::max<size_t>(len * 2 + 4096, static_cast<size_t>(PIVCO_MAX_ENCODED_SIZE));
-        const uint64_t a0 = prof ? steady_ns() : 0;
-        if (scratch.block_buf.size() < out_cap) scratch.block_buf.resize(out_cap);
-        if (prof) sum_alloc_ns.fetch_add(steady_ns() - a0, std::memory_order_relaxed);
-        size_t block_out_len = 0;
-        const uint64_t p0 = prof ? steady_ns() : 0;
-        const int rc = pivco_encode(enc, &table, exps.data() + start, len, scratch.block_buf.data(), &block_out_len);
-        if (prof) sum_pivco_ns.fetch_add(steady_ns() - p0, std::memory_order_relaxed);
-        if (rc != PIVCO_OK || block_out_len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        if (!enc) {
             failed.store(true, std::memory_order_relaxed);
             return;
         }
-        encoded_blocks[b].assign(scratch.block_buf.data(), scratch.block_buf.data() + block_out_len);
-        if (prof) sum_block_cpu_ns.fetch_add(steady_ns() - b0, std::memory_order_relaxed);
+        const size_t max_blk_len = std::min<size_t>(block_size, n);
+        const size_t out_cap = std::max<size_t>(max_blk_len * 2u + 4096u,
+                                                static_cast<size_t>(PIVCO_MAX_ENCODED_SIZE));
+        if (scratch.exp_buf.size() < max_blk_len) scratch.exp_buf.resize(max_blk_len);
+
+        const size_t num_local = static_cast<size_t>(b1 - b0);
+        const size_t est_bytes = num_local * (max_blk_len / 2u + 256u) + out_cap;
+        const uint64_t a_init = prof ? steady_ns() : 0;
+        if (scratch.exc_buf.size() < est_bytes) scratch.exc_buf.resize(est_bytes);
+        if (prof) sum_alloc_ns.fetch_add(steady_ns() - a_init, std::memory_order_relaxed);
+
+        size_t cur_off = 0;
+        for (uint32_t b = b0; b < b1; ++b) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            const uint64_t b_t0 = prof ? steady_ns() : 0;
+            const size_t start = static_cast<size_t>(b) * block_size;
+            const size_t len = std::min<size_t>(block_size, n - start);
+
+            const uint64_t s0 = prof ? steady_ns() : 0;
+            split_bf16_range(data + start, len, sign_mass_dst + start, scratch.exp_buf.data());
+            if (prof) sum_split_ns.fetch_add(steady_ns() - s0, std::memory_order_relaxed);
+
+            const size_t blk_cap = std::max<size_t>(len * 2u + 4096u,
+                                                    static_cast<size_t>(PIVCO_MAX_ENCODED_SIZE));
+            if (scratch.exc_buf.size() < cur_off + blk_cap) {
+                const uint64_t a0 = prof ? steady_ns() : 0;
+                scratch.exc_buf.resize(std::max(cur_off + blk_cap, scratch.exc_buf.size() * 2u));
+                if (prof) sum_alloc_ns.fetch_add(steady_ns() - a0, std::memory_order_relaxed);
+            }
+
+            size_t block_out_len = 0;
+            const uint64_t p0 = prof ? steady_ns() : 0;
+            const int rc = pivco_encode(enc, &table, scratch.exp_buf.data(), len,
+                                        scratch.exc_buf.data() + cur_off, &block_out_len);
+            if (prof) sum_pivco_ns.fetch_add(steady_ns() - p0, std::memory_order_relaxed);
+            if (rc != PIVCO_OK || block_out_len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            block_lens[b] = static_cast<uint32_t>(block_out_len);
+            cur_off += block_out_len;
+            if (prof) sum_block_cpu_ns.fetch_add(steady_ns() - b_t0, std::memory_order_relaxed);
+        }
+        worker_ptrs[tid] = scratch.exc_buf.data();
+        worker_bytes[tid] = cur_off;
     };
 
     if (workers <= 1) {
         const uint64_t wall0 = prof ? steady_ns() : 0;
         WorkerScratch& local_scratch = tls_worker_scratch();
-        for (uint32_t b = 0; b < num_blocks; ++b) {
-            encode_block_into(b, local_scratch);
-            if (failed.load(std::memory_order_relaxed)) break;
-        }
+        encode_range(0, 0, num_blocks, local_scratch);
         if (prof) prof->serial_block_wall_ns += steady_ns() - wall0;
     } else {
-        std::atomic<uint32_t> next_block{0};
         const uint64_t wall0 = prof ? steady_ns() : 0;
-        pool.run(workers, [&](size_t /*tid*/, WorkerScratch& scratch) {
-            while (!failed.load(std::memory_order_relaxed)) {
-                const uint32_t b = next_block.fetch_add(1, std::memory_order_relaxed);
-                if (b >= num_blocks) break;
-                encode_block_into(b, scratch);
-            }
+        pool_ptr->run_unlocked(lease, workers, [&](size_t tid, WorkerScratch& scratch) {
+            const uint32_t b0 = static_cast<uint32_t>((static_cast<size_t>(num_blocks) * tid) / workers);
+            const uint32_t b1 = static_cast<uint32_t>((static_cast<size_t>(num_blocks) * (tid + 1)) / workers);
+            encode_range(tid, b0, b1, scratch);
         });
         if (prof) {
-            // No per-call std::thread create; pool wait is included in parallel_wall.
             prof->thread_create_ns += 0;
             prof->parallel_wall_ns += steady_ns() - wall0;
         }
@@ -576,11 +843,13 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
 
     const uint64_t c0 = prof ? steady_ns() : 0;
     size_t blocks_total_bytes = 0;
-    for (uint32_t b = 0; b < num_blocks; ++b) blocks_total_bytes += encoded_blocks[b].size();
-    const size_t block_table_bytes = static_cast<size_t>(num_blocks) * 4;
-    const size_t total_size = kHeaderSize + codebook_bytes.size() + n + block_table_bytes + blocks_total_bytes;
+    for (size_t w = 0; w < workers; ++w) {
+        worker_dst_off[w] = blocks_total_bytes;
+        blocks_total_bytes += worker_bytes[w];
+    }
+    const size_t total_size = blocks_data_offset + blocks_total_bytes;
 
-    if (opts.fallback_on_expansion && total_size >= kHeaderSize + n * 2) {
+    if (opts.fallback_on_expansion && total_size >= kHeaderSize + n * 2u) {
         write_raw_fallback(data, n, opts.codebook_version, block_size, out);
         return;
     }
@@ -588,19 +857,24 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
     out.resize(total_size);
     write_header(out.data(), 0, active_prior.codebook_version, 0,
                  static_cast<uint32_t>(n), block_size, num_blocks);
-    size_t pos = kHeaderSize;
-    std::memcpy(out.data() + pos, codebook_bytes.data(), codebook_bytes.size());
-    pos += codebook_bytes.size();
-    std::memcpy(out.data() + pos, sign_mass.data(), n);
-    pos += n;
+    std::memcpy(out.data() + kHeaderSize, codebook_buf, codebook_len);
+    uint8_t* bt_dst = out.data() + block_table_offset;
     for (uint32_t b = 0; b < num_blocks; ++b) {
-        write_u32_le(out.data() + pos, static_cast<uint32_t>(encoded_blocks[b].size()));
-        pos += 4;
+        write_u32_le(bt_dst + static_cast<size_t>(b) * 4u, block_lens[b]);
     }
-    for (uint32_t b = 0; b < num_blocks; ++b) {
-        if (!encoded_blocks[b].empty()) {
-            std::memcpy(out.data() + pos, encoded_blocks[b].data(), encoded_blocks[b].size());
-            pos += encoded_blocks[b].size();
+
+    uint8_t* blocks_dst = out.data() + blocks_data_offset;
+    if (workers > 1 && blocks_total_bytes >= 262144u) {
+        pool_ptr->run_unlocked(lease, workers, [&](size_t tid, WorkerScratch&) {
+            if (worker_bytes[tid] > 0) {
+                std::memcpy(blocks_dst + worker_dst_off[tid], worker_ptrs[tid], worker_bytes[tid]);
+            }
+        });
+    } else {
+        for (size_t w = 0; w < workers; ++w) {
+            if (worker_bytes[w] > 0) {
+                std::memcpy(blocks_dst + worker_dst_off[w], worker_ptrs[w], worker_bytes[w]);
+            }
         }
     }
     if (prof) prof->concat_ns += steady_ns() - c0;
@@ -680,8 +954,19 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint16_t>& out,
     const size_t block_table_bytes = static_cast<size_t>(hdr.num_blocks) * 4;
     if (pos + block_table_bytes > in_size) return false;
 
-    std::vector<size_t> block_offsets(hdr.num_blocks);
-    std::vector<uint32_t> block_lens(hdr.num_blocks);
+    size_t stack_offsets[512];
+    uint32_t stack_lens[512];
+    std::vector<size_t> heap_offsets;
+    std::vector<uint32_t> heap_lens;
+    size_t* block_offsets = stack_offsets;
+    uint32_t* block_lens = stack_lens;
+    if (hdr.num_blocks > 512u) {
+        heap_offsets.resize(hdr.num_blocks);
+        heap_lens.resize(hdr.num_blocks);
+        block_offsets = heap_offsets.data();
+        block_lens = heap_lens.data();
+    }
+
     size_t cursor = pos + block_table_bytes;
     for (uint32_t b = 0; b < hdr.num_blocks; ++b) {
         const uint32_t blen = read_u32_le(in + pos + static_cast<size_t>(b) * 4);
@@ -706,13 +991,6 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint16_t>& out,
     std::atomic<uint64_t> sum_pivco_ns{0};
     std::atomic<uint64_t> sum_merge_ns{0};
     MtSegmentProfile* prof = g_mt_profile;
-    WorkerPool& pool = get_worker_pool();
-    workers = std::min(workers, pool.max_workers());
-    if (prof) {
-        prof->num_blocks = hdr.num_blocks;
-        prof->workers = static_cast<uint32_t>(workers);
-        ++prof->calls;
-    }
 
     auto decode_block_into = [&](uint32_t b, WorkerScratch& scratch) {
         const uint64_t b0 = prof ? steady_ns() : 0;
@@ -741,6 +1019,11 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint16_t>& out,
     };
 
     if (workers <= 1) {
+        if (prof) {
+            prof->num_blocks = hdr.num_blocks;
+            prof->workers = 1;
+            ++prof->calls;
+        }
         const uint64_t wall0 = prof ? steady_ns() : 0;
         WorkerScratch& local_scratch = tls_worker_scratch();
         for (uint32_t b = 0; b < hdr.num_blocks; ++b) {
@@ -749,12 +1032,19 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint16_t>& out,
         }
         if (prof) prof->serial_block_wall_ns += steady_ns() - wall0;
     } else {
-        std::atomic<uint32_t> next_block{0};
+        WorkerPool& pool = get_worker_pool();
+        workers = std::min(workers, pool.max_workers());
+        if (prof) {
+            prof->num_blocks = hdr.num_blocks;
+            prof->workers = static_cast<uint32_t>(workers);
+            ++prof->calls;
+        }
         const uint64_t wall0 = prof ? steady_ns() : 0;
-        pool.run(workers, [&](size_t /*tid*/, WorkerScratch& scratch) {
-            while (!failed.load(std::memory_order_relaxed)) {
-                const uint32_t b = next_block.fetch_add(1, std::memory_order_relaxed);
-                if (b >= hdr.num_blocks) break;
+        pool.run(workers, [&](size_t tid, WorkerScratch& scratch) {
+            const uint32_t b0 = static_cast<uint32_t>((static_cast<size_t>(hdr.num_blocks) * tid) / workers);
+            const uint32_t b1 = static_cast<uint32_t>((static_cast<size_t>(hdr.num_blocks) * (tid + 1)) / workers);
+            for (uint32_t b = b0; b < b1; ++b) {
+                if (failed.load(std::memory_order_relaxed)) break;
                 decode_block_into(b, scratch);
             }
         });
@@ -776,7 +1066,6 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint16_t>& out,
     if (out_header) *out_header = hdr;
     return true;
 }
-
 
 }  // namespace
 
@@ -801,6 +1090,50 @@ bool select_pivco_prims_backend(const char* name) { return pivco_prims_select(na
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
     std::memset(hist, 0, sizeof(uint32_t) * 256);
     if (!data || n == 0) return;
+    if (n < 512u) {
+        for (size_t i = 0; i < n; ++i) ++hist[(data[i] >> 7) & 0xFFu];
+        return;
+    }
+#if ACT_CODEC_LITTLE_ENDIAN
+    if (n >= 8192u) {
+        uint32_t h0[256] = {}, h1[256] = {}, h2[256] = {}, h3[256] = {};
+        uint32_t h4[256] = {}, h5[256] = {}, h6[256] = {}, h7[256] = {};
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t w0, w1;
+            std::memcpy(&w0, data + i, 8);
+            std::memcpy(&w1, data + i + 4, 8);
+            ++h0[(w0 >> 7) & 0xFFu];
+            ++h1[(w0 >> 23) & 0xFFu];
+            ++h2[(w0 >> 39) & 0xFFu];
+            ++h3[(w0 >> 55) & 0xFFu];
+            ++h4[(w1 >> 7) & 0xFFu];
+            ++h5[(w1 >> 23) & 0xFFu];
+            ++h6[(w1 >> 39) & 0xFFu];
+            ++h7[(w1 >> 55) & 0xFFu];
+        }
+        for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
+        for (size_t b = 0; b < 256; ++b) {
+            hist[b] = h0[b] + h1[b] + h2[b] + h3[b] + h4[b] + h5[b] + h6[b] + h7[b];
+        }
+        return;
+    }
+    {
+        uint32_t h0[256] = {}, h1[256] = {}, h2[256] = {}, h3[256] = {};
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            uint64_t w;
+            std::memcpy(&w, data + i, 8);
+            ++h0[(w >> 7) & 0xFFu];
+            ++h1[(w >> 23) & 0xFFu];
+            ++h2[(w >> 39) & 0xFFu];
+            ++h3[(w >> 55) & 0xFFu];
+        }
+        for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
+        for (size_t b = 0; b < 256; ++b) hist[b] = h0[b] + h1[b] + h2[b] + h3[b];
+        return;
+    }
+#else
     uint32_t h0[256] = {}, h1[256] = {}, h2[256] = {}, h3[256] = {};
     size_t i = 0;
     for (; i + 4 <= n; i += 4) {
@@ -811,6 +1144,7 @@ void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[25
     }
     for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
     for (size_t b = 0; b < 256; ++b) hist[b] = h0[b] + h1[b] + h2[b] + h3[b];
+#endif
 }
 
 Prior fit_prior(const uint16_t* data, size_t n, uint8_t codebook_version) {

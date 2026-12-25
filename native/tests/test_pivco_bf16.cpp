@@ -7,6 +7,8 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #define REQUIRE(cond) \
@@ -205,6 +207,50 @@ void test_corrupt_inputs_rejected() {
     REQUIRE(!decode(trailing.data(), trailing.size(), out));
 }
 
+
+void test_concurrent_host_threads() {
+    auto d0 = make_narrow_bf16(262144 + 13, 126, 7001);
+    auto d1 = make_narrow_bf16(300000 + 7, 124, 7002);
+    Prior p0 = fit_prior(d0.data(), d0.size(), 1);
+    // Stale prior missing an exponent present in d1 (force unseen-symbol fallback)
+    auto d1_stale = d1;
+    d1_stale[d1_stale.size() / 2] = 0x7F80u;
+    Prior p1 = fit_prior(d1.data(), d1.size(), 1);
+
+    std::vector<uint8_t> ref0_online, ref0_reuse, ref1_online, ref1_stale;
+    encode(d0.data(), d0.size(), ref0_online, EncodeOptions{}, nullptr);
+    encode(d0.data(), d0.size(), ref0_reuse, EncodeOptions{}, &p0);
+    encode(d1.data(), d1.size(), ref1_online, EncodeOptions{}, nullptr);
+    encode(d1_stale.data(), d1_stale.size(), ref1_stale, EncodeOptions{}, &p1);
+    REQUIRE(ref0_online == ref0_reuse);
+
+    std::atomic<int> failures{0};
+    auto worker = [&](int id) {
+        std::vector<uint8_t> enc;
+        std::vector<uint16_t> dec;
+        for (int iter = 0; iter < 16; ++iter) {
+            if (id == 0) {
+                const bool use_prior = (iter & 1) != 0;
+                encode_parallel(d0.data(), d0.size(), enc, 4, EncodeOptions{}, use_prior ? &p0 : nullptr);
+                if (enc != (use_prior ? ref0_reuse : ref0_online)) { failures.fetch_add(1); return; }
+                if (!decode_parallel(enc.data(), enc.size(), dec, 4) || dec != d0) { failures.fetch_add(1); return; }
+            } else {
+                const bool use_stale = (iter & 1) != 0;
+                const auto& cur = use_stale ? d1_stale : d1;
+                encode_parallel(cur.data(), cur.size(), enc, 4, EncodeOptions{}, use_stale ? &p1 : nullptr);
+                if (enc != (use_stale ? ref1_stale : ref1_online)) { failures.fetch_add(1); return; }
+                if (!decode_parallel(enc.data(), enc.size(), dec, 4) || dec != cur) { failures.fetch_add(1); return; }
+            }
+        }
+    };
+    std::thread th0(worker, 0);
+    std::thread th1(worker, 1);
+    th0.join();
+    th1.join();
+    REQUIRE(failures.load() == 0);
+    std::cout << "concurrent pivco_bf16 host threads test passed\n";
+}
+
 void test_compression_rate_formula() {
     REQUIRE(std::fabs(compression_rate_percent(0, 0) - 0.0) < 1e-12);
     REQUIRE(std::fabs(compression_rate_percent(1000, 625) - 37.5) < 1e-12);
@@ -225,6 +271,7 @@ int main() {
     test_simd_vs_scalar_consistency();
     test_corrupt_inputs_rejected();
     test_compression_rate_formula();
+    test_concurrent_host_threads();
     std::cout << "All test_pivco_bf16 checks passed.\n";
     return 0;
 }

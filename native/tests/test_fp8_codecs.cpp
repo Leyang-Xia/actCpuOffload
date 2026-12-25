@@ -312,6 +312,61 @@ void test_concurrent_encode_parallel_hosts() {
     std::cout << "concurrent dual-host encode_parallel regression passed\n";
 }
 
+
+void test_concurrent_pivco_fp8_hosts() {
+    using namespace act_codec::pivco_fp8;
+    std::mt19937 rng0(9101), rng1(9102);
+    const size_t n0 = 524288 + 19;
+    const size_t n1 = 524288 + 27;
+    std::vector<uint8_t> d_e4(n0), d_e5(n1);
+    for (size_t i = 0; i < n0; ++i) {
+        const uint8_t exp = static_cast<uint8_t>(4u + (rng0() % 6u));
+        d_e4[i] = static_cast<uint8_t>(((rng0() & 1u) << 7) | (exp << 3) | (rng0() & 7u));
+    }
+    for (size_t i = 0; i < n1; ++i) {
+        const uint8_t exp = static_cast<uint8_t>(10u + (rng1() % 10u));
+        d_e5[i] = static_cast<uint8_t>(((rng1() & 1u) << 7) | (exp << 2) | (rng1() & 3u));
+    }
+    Prior p_e4 = fit_prior(d_e4.data(), d_e4.size(), Format::E4M3FN, 1);
+    Prior p_e5 = fit_prior(d_e5.data(), d_e5.size(), Format::E5M2, 1);
+    auto d_e5_stale = d_e5;
+    d_e5_stale[d_e5_stale.size() / 2] = static_cast<uint8_t>(30u << 2);  // unseen exponent 30
+
+    std::vector<uint8_t> ref_e4_on, ref_e4_re, ref_e5_on, ref_e5_stale;
+    encode(d_e4.data(), d_e4.size(), Format::E4M3FN, ref_e4_on, EncodeOptions{}, nullptr);
+    encode(d_e4.data(), d_e4.size(), Format::E4M3FN, ref_e4_re, EncodeOptions{}, &p_e4);
+    encode(d_e5.data(), d_e5.size(), Format::E5M2, ref_e5_on, EncodeOptions{}, nullptr);
+    encode(d_e5_stale.data(), d_e5_stale.size(), Format::E5M2, ref_e5_stale, EncodeOptions{}, &p_e5);
+    REQUIRE(ref_e4_on == ref_e4_re);
+
+    std::atomic<int> failures{0};
+    auto worker = [&](int id) {
+        std::vector<uint8_t> enc, dec;
+        for (int iter = 0; iter < 16; ++iter) {
+            if (id == 0) {
+                const bool use_prior = (iter & 1) != 0;
+                encode_parallel(d_e4.data(), d_e4.size(), Format::E4M3FN, enc, 4, EncodeOptions{},
+                                use_prior ? &p_e4 : nullptr);
+                if (enc != (use_prior ? ref_e4_re : ref_e4_on)) { failures.fetch_add(1); return; }
+                if (!decode_parallel(enc.data(), enc.size(), dec, 4) || dec != d_e4) { failures.fetch_add(1); return; }
+            } else {
+                const bool use_stale = (iter & 1) != 0;
+                const auto& cur = use_stale ? d_e5_stale : d_e5;
+                encode_parallel(cur.data(), cur.size(), Format::E5M2, enc, 4, EncodeOptions{},
+                                use_stale ? &p_e5 : nullptr);
+                if (enc != (use_stale ? ref_e5_stale : ref_e5_on)) { failures.fetch_add(1); return; }
+                if (!decode_parallel(enc.data(), enc.size(), dec, 4) || dec != cur) { failures.fetch_add(1); return; }
+            }
+        }
+    };
+    std::thread th0(worker, 0);
+    std::thread th1(worker, 1);
+    th0.join();
+    th1.join();
+    REQUIRE(failures.load() == 0);
+    std::cout << "concurrent pivco_fp8 host threads test passed\n";
+}
+
 void test_corrupted_exception_bounds() {
     using namespace act_codec::adacode_fp8;
     for (Format fmt : {Format::E4M3FN, Format::E5M2}) {
@@ -411,6 +466,7 @@ int main(int argc, char** argv) {
     test_single_symbol_and_raw_fallback();
     test_selectors_and_reuse_prior();
     test_concurrent_encode_parallel_hosts();
+    test_concurrent_pivco_fp8_hosts();
     test_corrupted_exception_bounds();
 
     std::cout << "All BF16 + FP8 (E4M3FN & E5M2) AdaCode/PivCo tests passed!\n";
