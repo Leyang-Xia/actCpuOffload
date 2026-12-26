@@ -15,6 +15,15 @@ namespace act_codec {
 namespace adacode_fp8 {
 namespace {
 
+// Small-tensor parallel cutoff, in input bytes. Below 64 KiB the WorkerPool wake/join
+// cost (~10-20 us on Apple M5, ~15-25 us per-slot notify_one on Kunpeng-920) exceeds the
+// work saved by 4 threads: on M5 the forced-4T paths only overtake 1T at ~128-256 KiB, and
+// 8-32 KiB runs several times (decode: >10x) slower than 1T. Kunpeng-920 single-core
+// throughput is ~1/4-1/6 of M5, so its crossover in bytes is ~3-5x smaller; 64 KiB keeps
+// 64-128 KiB eligible for 4T there while sending < 64 KiB (8/16/32 KiB) to the serial path.
+// FP8: n is in elements = bytes.
+constexpr size_t kParallelMinInputBytes = 64u * 1024u;
+
 constexpr char kMagic[4] = {'A', 'D', 'F', '8'};
 constexpr size_t kHeaderSize = 20;
 
@@ -819,7 +828,7 @@ inline bool decode_block_fused(Format fmt, uint8_t nbits, const uint8_t* payload
 
 void compute_exponent_histogram_parallel(const uint8_t* data, size_t n, Format fmt,
                                          size_t num_threads, uint32_t hist[32]) {
-    if (num_threads <= 1 || n < 65536) {
+    if (num_threads <= 1 || n < kParallelMinInputBytes) {
         compute_exponent_histogram(data, n, fmt, hist);
         return;
     }
@@ -923,6 +932,7 @@ void encode_impl(const uint8_t* data, size_t n, Format fmt, std::vector<uint8_t>
     uint8_t* lane_out = payload_out + payload_len;
 
     size_t workers = std::min<size_t>(resolved_threads, num_blocks);
+    if (n < kParallelMinInputBytes) workers = 1;  // small tensor: serial encode
     uint32_t stack_counts[2048];
     std::vector<uint32_t> heap_counts;
     uint32_t* block_exc_counts = stack_counts;
@@ -1194,6 +1204,7 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint8_t>& out,
     size_t workers = num_threads;
     if (workers == 0) workers = std::max<size_t>(1, std::thread::hardware_concurrency());
     workers = std::min<size_t>(workers, num_blocks);
+    if (n < kParallelMinInputBytes) workers = 1;  // small tensor: serial decode
 
     std::atomic<bool> failed{false};
 

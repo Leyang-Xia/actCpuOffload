@@ -58,6 +58,15 @@
 namespace act_codec {
 
 namespace {
+// Small-tensor parallel cutoff, in input bytes. Below 64 KiB the WorkerPool wake/join
+// cost (~10-20 us on Apple M5, ~15-25 us per-slot notify_one on Kunpeng-920) exceeds the
+// work saved by 4 threads: on M5 the forced-4T paths only overtake 1T at ~128-256 KiB, and
+// 8-32 KiB runs several times (decode: >10x) slower than 1T. Kunpeng-920 single-core
+// throughput is ~1/4-1/6 of M5, so its crossover in bytes is ~3-5x smaller; 64 KiB keeps
+// 64-128 KiB eligible for 4T there while sending < 64 KiB (8/16/32 KiB) to the serial path.
+// Compared against n * sizeof(uint16_t).
+constexpr size_t kParallelMinInputBytes = 64u * 1024u;
+
 
 inline void write_u16_le(uint8_t* dst, uint16_t v) {
 #if ACT_CODEC_LITTLE_ENDIAN
@@ -1919,7 +1928,8 @@ void encode_parallel(
     const size_t num_blocks = (n + block_size - 1) / block_size;
     WorkerPool& pool = get_worker_pool();
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
-    if (workers <= 1 || n < 16384) {
+    // n is in BF16 elements (2 bytes each).
+    if (workers <= 1 || n * sizeof(uint16_t) < kParallelMinInputBytes) {
         encode(data, n, out, opts, prior);
         return;
     }
@@ -2202,7 +2212,8 @@ bool decode_parallel(
     }
     WorkerPool& pool = get_worker_pool();
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
-    if (workers <= 1 || n < 4096) {
+    // n is in BF16 elements (2 bytes each).
+    if (workers <= 1 || n * sizeof(uint16_t) < kParallelMinInputBytes) {
         return dispatch_decode_block_range(
             0, num_blocks, n, block_size, h.num_exceptions, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data());
     }

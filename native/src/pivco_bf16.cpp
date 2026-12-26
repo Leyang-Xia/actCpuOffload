@@ -71,6 +71,15 @@ namespace act_codec {
 namespace pivco_bf16 {
 namespace {
 
+// Small-tensor parallel cutoff, in input bytes. Below 64 KiB the WorkerPool wake/join
+// cost (~10-20 us on Apple M5, ~15-25 us per-slot notify_one on Kunpeng-920) exceeds the
+// work saved by 4 threads: on M5 the forced-4T paths only overtake 1T at ~128-256 KiB, and
+// 8-32 KiB runs several times (decode: >10x) slower than 1T. Kunpeng-920 single-core
+// throughput is ~1/4-1/6 of M5, so its crossover in bytes is ~3-5x smaller; 64 KiB keeps
+// 64-128 KiB eligible for 4T there while sending < 64 KiB (8/16/32 KiB) to the serial path.
+// Compared against n * sizeof(uint16_t).
+constexpr size_t kParallelMinInputBytes = 64u * 1024u;
+
 constexpr char kMagic[4] = {'P', 'B', 'F', '1'};
 constexpr size_t kHeaderSize = 20;
 
@@ -519,7 +528,7 @@ bool prior_covers_data_parallel(const uint16_t* data, size_t n, const Prior& p,
     }
     const Bf16RangeCheck rc = analyze_bf16_covered_range(uncovered);
 
-    if (requested_workers <= 1 || n < 32768u || !pool || !lease) {
+    if (requested_workers <= 1 || n * sizeof(uint16_t) < kParallelMinInputBytes || !pool || !lease) {
         return prior_covers_slice(data, n, uncovered, rc);
     }
     const size_t workers = std::min(requested_workers, pool->max_workers());
@@ -542,7 +551,7 @@ bool prior_covers_data_parallel(const uint16_t* data, size_t n, const Prior& p,
 void compute_exponent_histogram_parallel(const uint16_t* data, size_t n, uint32_t hist[256],
                                          size_t requested_workers, WorkerPool* pool,
                                          std::unique_lock<std::mutex>* lease) {
-    if (requested_workers <= 1 || n < 32768u || !pool || !lease) {
+    if (requested_workers <= 1 || n * sizeof(uint16_t) < kParallelMinInputBytes || !pool || !lease) {
         compute_exponent_histogram(data, n, hist);
         return;
     }
@@ -636,7 +645,7 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
         if (prior_covers_all_256(*prior)) {
             prior_ok = true;
         } else {
-            if (requested_workers > 1 && n >= 32768u) ensure_lease();
+            if (requested_workers > 1 && n * sizeof(uint16_t) >= kParallelMinInputBytes) ensure_lease();
             prior_ok = prior_covers_data_parallel(data, n, *prior, requested_workers, pool_ptr,
                                                   pool_ptr ? &lease : nullptr);
         }
@@ -648,7 +657,7 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
         if (prof) prof->prior_or_table_ns += steady_ns() - t0;
     } else {
         uint32_t hist[256];
-        if (requested_workers > 1 && n >= 32768u) ensure_lease();
+        if (requested_workers > 1 && n * sizeof(uint16_t) >= kParallelMinInputBytes) ensure_lease();
         compute_exponent_histogram_parallel(data, n, hist, requested_workers, pool_ptr,
                                             pool_ptr ? &lease : nullptr);
         if (prof) prof->hist_ns += steady_ns() - t0;
@@ -725,6 +734,7 @@ void encode_impl(const uint16_t* data, size_t n, std::vector<uint8_t>& out, size
     }
 
     size_t workers = std::min<size_t>(requested_workers, num_blocks);
+    if (n * sizeof(uint16_t) < kParallelMinInputBytes) workers = 1;  // small tensor: serial block encode
     if (workers > 1) {
         WorkerPool& pool = ensure_lease();
         workers = std::min(workers, pool.max_workers());
@@ -985,6 +995,9 @@ bool decode_impl(const uint8_t* in, size_t in_size, std::vector<uint16_t>& out,
     size_t workers = num_threads;
     if (workers == 0) workers = std::max<size_t>(1, std::thread::hardware_concurrency());
     workers = std::min<size_t>(workers, static_cast<size_t>(hdr.num_blocks));
+    if (static_cast<size_t>(hdr.num_elements) * sizeof(uint16_t) < kParallelMinInputBytes) {
+        workers = 1;  // small tensor: serial block decode
+    }
 
     std::atomic<bool> failed{false};
     std::atomic<uint64_t> sum_block_cpu_ns{0};
