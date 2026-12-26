@@ -20,7 +20,7 @@
 2. 如果内网仍有上次的真实 FP8 E4M3 激活（`act_dump_fp8`），在这些真实文件上同时测 AdaCode 和 PivCo 的压缩率与吞吐。上次鲲鹏只测了 Python 版 FP8 AdaCode 的压缩率，没有测 C++ 吞吐，也没有测 PivCo。
 3. 核对优化后的 FP8 AdaCode 线格式没有改变压缩结果：同一输入上，压缩率只由 `comp_bytes` 和 `raw_bytes` 决定。
 
-前次鲲鹏运行：`4d341bf` 暴露 BF16 AdaCode 旧 `WorkerPool` 每次 `run()` 调用 `notify_all`、唤醒全部常驻线程（鲲鹏上 191 个）导致 BF16 4T 退化；`1c9d25e` 复测确认该退化已由按 slot `notify_one` 修复关闭。本次复测目标是 `feat/codec-bf16-fp8-pivco` 最新提交，它在上述修复与 FP8 AdaCode 深度 ARM64-NEON 优化之外，新增 PivCo BF16/FP8 多线程优化；需确认优化后 PivCo 在鲲鹏上的 1T/4T 吞吐变化，以及 `comp_bytes` 与前次一致。
+前次鲲鹏运行：`4d341bf` 暴露 BF16 AdaCode 旧 `WorkerPool` 每次 `run()` 调用 `notify_all`、唤醒全部常驻线程（鲲鹏上 191 个）导致 BF16 4T 退化；`1c9d25e` 复测确认该退化已由按 slot `notify_one` 修复关闭。本次复测目标是 `feat/codec-bf16-fp8-pivco` 最新提交，它在上述修复与 FP8 AdaCode 深度 ARM64-NEON 优化之外，新增 PivCo BF16/FP8 多线程优化；需确认优化后 PivCo 在鲲鹏上的 1T/4T 吞吐变化，以及 `comp_bytes` 与前次一致。本次鲲鹏复测同时覆盖最新的 BF16 AdaCode 编码优化（含 online 路径）与 PivCo 多线程优化。
 
 对比口径需要事先写明：
 

@@ -21,7 +21,7 @@
       "neon (histogram=scalar)"
     ]
   },
-  "elapsed_seconds": 8.0,
+  "elapsed_seconds": 7.83,
   "commands": [
     "/Users/leyang/Projects/actCpuOffload-fp8-opt/native/build-arm64/codec_bench_cli --dtype all --algo all --mode all --threads 1,4 --size 8192 --dist gaussian --warmup 5 --repeats 30 --format json",
     "/Users/leyang/Projects/actCpuOffload-fp8-opt/native/build-arm64/codec_bench_cli --dtype all --algo all --mode all --threads 1,4 --size 65536 --dist gaussian --warmup 5 --repeats 30 --format json",

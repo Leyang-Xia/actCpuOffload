@@ -1638,40 +1638,123 @@ const char* simd_backend_name() {
 }
 
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
-    uint32_t h0[256] = {0};
-    uint32_t h1[256] = {0};
-    uint32_t h2[256] = {0};
-    uint32_t h3[256] = {0};
+    if (n < 256) {
+        std::memset(hist, 0, 256 * sizeof(uint32_t));
+        for (size_t i = 0; i < n; ++i) {
+            hist[(data[i] >> 7) & 0xFFu] += 1;
+        }
+        return;
+    }
 
-    size_t i = 0;
 #if ACT_CODEC_LITTLE_ENDIAN
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w0, w1;
-        std::memcpy(&w0, data + i, 8);
-        std::memcpy(&w1, data + i + 4, 8);
-        h0[(w0 >> 7) & 0xFFu] += 1;
-        h1[(w0 >> 23) & 0xFFu] += 1;
-        h2[(w0 >> 39) & 0xFFu] += 1;
-        h3[(w0 >> 55) & 0xFFu] += 1;
-        h0[(w1 >> 7) & 0xFFu] += 1;
-        h1[(w1 >> 23) & 0xFFu] += 1;
-        h2[(w1 >> 39) & 0xFFu] += 1;
-        h3[(w1 >> 55) & 0xFFu] += 1;
+    if (n < 16384) {
+        // Tier 1 (< 32 KiB): 16-way interleaved uint16_t (8 KiB stack, 32 B/bin).
+        // Avoids 4 KiB aliasing and store-to-load forwarding stalls while keeping
+        // zeroing overhead low for small tensors (e.g. 8 KiB).
+        alignas(64) uint16_t h[256][16] = {};
+        size_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            uint64_t w0, w1, w2, w3;
+            std::memcpy(&w0, data + i, 8);
+            std::memcpy(&w1, data + i + 4, 8);
+            std::memcpy(&w2, data + i + 8, 8);
+            std::memcpy(&w3, data + i + 12, 8);
+            ++h[(w0 >> 7) & 0xFFu][0];   ++h[(w0 >> 23) & 0xFFu][1];
+            ++h[(w0 >> 39) & 0xFFu][2];  ++h[(w0 >> 55) & 0xFFu][3];
+            ++h[(w1 >> 7) & 0xFFu][4];   ++h[(w1 >> 23) & 0xFFu][5];
+            ++h[(w1 >> 39) & 0xFFu][6];  ++h[(w1 >> 55) & 0xFFu][7];
+            ++h[(w2 >> 7) & 0xFFu][8];   ++h[(w2 >> 23) & 0xFFu][9];
+            ++h[(w2 >> 39) & 0xFFu][10]; ++h[(w2 >> 55) & 0xFFu][11];
+            ++h[(w3 >> 7) & 0xFFu][12];  ++h[(w3 >> 23) & 0xFFu][13];
+            ++h[(w3 >> 39) & 0xFFu][14]; ++h[(w3 >> 55) & 0xFFu][15];
+        }
+        for (; i < n; ++i) {
+            ++h[(data[i] >> 7) & 0xFFu][0];
+        }
+        for (size_t b = 0; b < 256; ++b) {
+            uint32_t s = 0;
+            for (size_t k = 0; k < 16; ++k) {
+                s += h[b][k];
+            }
+            hist[b] = s;
+        }
+        return;
+    }
+
+    // Tier 2 (>= 32 KiB): 32-way interleaved uint16_t (16 KiB stack, 1 full 64 B cache line/bin).
+    // Chunked at 32 * 65500 elements (~4 MiB) so each uint16_t lane is guaranteed <= 65531 < 65535.
+    constexpr size_t kChunk = 32u * 65500u;
+    size_t pos = 0;
+    while (pos < n) {
+        const size_t end = std::min(n, pos + kChunk);
+        alignas(64) uint16_t h[256][32] = {};
+        size_t i = pos;
+        for (; i + 32 <= end; i += 32) {
+            uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+            std::memcpy(&w0, data + i, 8);      std::memcpy(&w1, data + i + 4, 8);
+            std::memcpy(&w2, data + i + 8, 8);  std::memcpy(&w3, data + i + 12, 8);
+            std::memcpy(&w4, data + i + 16, 8); std::memcpy(&w5, data + i + 20, 8);
+            std::memcpy(&w6, data + i + 24, 8); std::memcpy(&w7, data + i + 28, 8);
+            ++h[(w0 >> 7) & 0xFFu][0];   ++h[(w0 >> 23) & 0xFFu][1];
+            ++h[(w0 >> 39) & 0xFFu][2];  ++h[(w0 >> 55) & 0xFFu][3];
+            ++h[(w1 >> 7) & 0xFFu][4];   ++h[(w1 >> 23) & 0xFFu][5];
+            ++h[(w1 >> 39) & 0xFFu][6];  ++h[(w1 >> 55) & 0xFFu][7];
+            ++h[(w2 >> 7) & 0xFFu][8];   ++h[(w2 >> 23) & 0xFFu][9];
+            ++h[(w2 >> 39) & 0xFFu][10]; ++h[(w2 >> 55) & 0xFFu][11];
+            ++h[(w3 >> 7) & 0xFFu][12];  ++h[(w3 >> 23) & 0xFFu][13];
+            ++h[(w3 >> 39) & 0xFFu][14]; ++h[(w3 >> 55) & 0xFFu][15];
+            ++h[(w4 >> 7) & 0xFFu][16];  ++h[(w4 >> 23) & 0xFFu][17];
+            ++h[(w4 >> 39) & 0xFFu][18]; ++h[(w4 >> 55) & 0xFFu][19];
+            ++h[(w5 >> 7) & 0xFFu][20];  ++h[(w5 >> 23) & 0xFFu][21];
+            ++h[(w5 >> 39) & 0xFFu][22]; ++h[(w5 >> 55) & 0xFFu][23];
+            ++h[(w6 >> 7) & 0xFFu][24];  ++h[(w6 >> 23) & 0xFFu][25];
+            ++h[(w6 >> 39) & 0xFFu][26]; ++h[(w6 >> 55) & 0xFFu][27];
+            ++h[(w7 >> 7) & 0xFFu][28];  ++h[(w7 >> 23) & 0xFFu][29];
+            ++h[(w7 >> 39) & 0xFFu][30]; ++h[(w7 >> 55) & 0xFFu][31];
+        }
+        for (; i < end; ++i) {
+            ++h[(data[i] >> 7) & 0xFFu][0];
+        }
+        if (pos == 0) {
+            for (size_t b = 0; b < 256; ++b) {
+                uint32_t s = 0;
+                for (size_t k = 0; k < 32; ++k) {
+                    s += h[b][k];
+                }
+                hist[b] = s;
+            }
+        } else {
+            for (size_t b = 0; b < 256; ++b) {
+                uint32_t s = 0;
+                for (size_t k = 0; k < 32; ++k) {
+                    s += h[b][k];
+                }
+                hist[b] += s;
+            }
+        }
+        pos = end;
     }
 #else
-    for (; i + 4 <= n; i += 4) {
-        h0[(data[i] >> 7) & 0xFFu] += 1;
-        h1[(data[i + 1] >> 7) & 0xFFu] += 1;
-        h2[(data[i + 2] >> 7) & 0xFFu] += 1;
-        h3[(data[i + 3] >> 7) & 0xFFu] += 1;
+    alignas(64) uint32_t h[256][8] = {};
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        ++h[(data[i] >> 7) & 0xFFu][0];
+        ++h[(data[i + 1] >> 7) & 0xFFu][1];
+        ++h[(data[i + 2] >> 7) & 0xFFu][2];
+        ++h[(data[i + 3] >> 7) & 0xFFu][3];
+        ++h[(data[i + 4] >> 7) & 0xFFu][4];
+        ++h[(data[i + 5] >> 7) & 0xFFu][5];
+        ++h[(data[i + 6] >> 7) & 0xFFu][6];
+        ++h[(data[i + 7] >> 7) & 0xFFu][7];
+    }
+    for (; i < n; ++i) {
+        ++h[(data[i] >> 7) & 0xFFu][0];
+    }
+    for (size_t b = 0; b < 256; ++b) {
+        hist[b] = h[b][0] + h[b][1] + h[b][2] + h[b][3]
+                + h[b][4] + h[b][5] + h[b][6] + h[b][7];
     }
 #endif
-    for (; i < n; ++i) {
-        h0[(data[i] >> 7) & 0xFFu] += 1;
-    }
-    for (size_t e = 0; e < 256; ++e) {
-        hist[e] = h0[e] + h1[e] + h2[e] + h3[e];
-    }
 }
 
 Prior fit_prior(
@@ -1746,20 +1829,31 @@ void encode(
         ? (n * 2 - fixed_size - 1)
         : std::numeric_limits<size_t>::max();
 
-    const size_t exc_reserve = has_hist ? expected_exc : (n / 8);
-    if (out.capacity() < fixed_size + exc_reserve) {
-        out.reserve(fixed_size + exc_reserve);
-    }
-    if (out.size() < fixed_size) {
-        out.resize(fixed_size);
+    uint8_t* exc_buf = nullptr;
+    if (has_hist) {
+        // Exact exception count is known from the full histogram; write exceptions
+        // directly into out with 16 bytes of SIMD tail slop to avoid tls_scratch()
+        // and the trailing memcpy.
+        const size_t exact_with_slop = fixed_size + expected_exc + 16;
+        if (out.size() < exact_with_slop) {
+            out.resize(exact_with_slop);
+        }
+        exc_buf = out.data() + fixed_size;
+    } else {
+        const size_t exc_reserve = n / 8;
+        if (out.capacity() < fixed_size + exc_reserve) {
+            out.reserve(fixed_size + exc_reserve);
+        }
+        if (out.size() < fixed_size) {
+            out.resize(fixed_size);
+        }
+        RawScratch& scratch = tls_scratch();
+        exc_buf = scratch.ensure(n + 32);
     }
 
     uint8_t* sign_mass = out.data() + kAdacHeaderSize;
     uint8_t* exp_data = sign_mass + n;
     uint8_t* block_base_ptr = exp_data + exp_bytes;
-
-    RawScratch& scratch = tls_scratch();
-    uint8_t* exc_buf = scratch.ensure(n + 32);
 
     uint32_t exc_count = 0;
     const bool ok = dispatch_encode_block_range(
@@ -1800,7 +1894,7 @@ void encode(
     h.num_exceptions = exc_count;
     write_header(out.data(), h);
 
-    if (exc_count > 0) {
+    if (!has_hist && exc_count > 0) {
         std::memcpy(out.data() + fixed_size, exc_buf, exc_count);
     }
 }
@@ -1825,7 +1919,7 @@ void encode_parallel(
     const size_t num_blocks = (n + block_size - 1) / block_size;
     WorkerPool& pool = get_worker_pool();
     const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
-    if (workers <= 1 || n < 4096) {
+    if (workers <= 1 || n < 16384) {
         encode(data, n, out, opts, prior);
         return;
     }
@@ -1838,16 +1932,31 @@ void encode_parallel(
     uint32_t hist[256];
     const bool has_hist = (prior == nullptr);
     if (has_hist) {
-        std::vector<std::array<uint32_t, 256>> local_hists(workers);
+        alignas(64) uint32_t stack_hists[16][256];
+        std::vector<std::array<uint32_t, 256>> heap_hists;
+        uint32_t* hist_ptrs_stack[64];
+        std::vector<uint32_t*> hist_ptrs_heap;
+        uint32_t** hist_ptrs = hist_ptrs_stack;
+        if (workers <= 16) {
+            for (size_t t = 0; t < workers; ++t) hist_ptrs[t] = stack_hists[t];
+        } else {
+            heap_hists.resize(workers);
+            if (workers > 64) {
+                hist_ptrs_heap.resize(workers);
+                hist_ptrs = hist_ptrs_heap.data();
+            }
+            for (size_t t = 0; t < workers; ++t) hist_ptrs[t] = heap_hists[t].data();
+        }
         pool.run_unlocked(pool_lease, workers, [&](size_t tid, RawScratch&) {
             const size_t i0 = (n * tid) / workers;
             const size_t i1 = (n * (tid + 1)) / workers;
-            compute_exponent_histogram(data + i0, i1 - i0, local_hists[tid].data());
+            compute_exponent_histogram(data + i0, i1 - i0, hist_ptrs[tid]);
         });
-        std::fill(hist, hist + 256, 0u);
-        for (size_t t = 0; t < workers; ++t) {
+        std::memcpy(hist, hist_ptrs[0], 256 * sizeof(uint32_t));
+        for (size_t t = 1; t < workers; ++t) {
+            const uint32_t* src_h = hist_ptrs[t];
             for (size_t e = 0; e < 256; ++e) {
-                hist[e] += local_hists[t][e];
+                hist[e] += src_h[e];
             }
         }
         active = fit_prior_from_hist(hist, n, opts.selector, opts.fixed_nbits, opts.codebook_version);
@@ -1896,9 +2005,37 @@ void encode_parallel(
     uint8_t* exp_data = sign_mass + n;
     uint8_t* block_base_ptr = exp_data + exp_bytes;
 
-    std::vector<uint32_t> local_block_exc(num_blocks);
-    std::vector<const uint8_t*> worker_exc_ptrs(workers, nullptr);
-    std::vector<uint32_t> worker_exc_counts(workers, 0);
+    uint32_t stack_block_exc[1024];
+    std::vector<uint32_t> heap_block_exc;
+    uint32_t* local_block_exc_ptr = stack_block_exc;
+    if (num_blocks > 1024) {
+        heap_block_exc.resize(num_blocks);
+        local_block_exc_ptr = heap_block_exc.data();
+    }
+
+    const uint8_t* stack_exc_ptrs[64];
+    uint32_t stack_exc_counts[64];
+    size_t stack_exc_offsets[64];
+    std::vector<const uint8_t*> heap_exc_ptrs;
+    std::vector<uint32_t> heap_exc_counts;
+    std::vector<size_t> heap_exc_offsets;
+    const uint8_t** worker_exc_ptrs = stack_exc_ptrs;
+    uint32_t* worker_exc_counts = stack_exc_counts;
+    size_t* worker_exc_offsets = stack_exc_offsets;
+    if (workers > 64) {
+        heap_exc_ptrs.assign(workers, nullptr);
+        heap_exc_counts.assign(workers, 0);
+        heap_exc_offsets.assign(workers, 0);
+        worker_exc_ptrs = heap_exc_ptrs.data();
+        worker_exc_counts = heap_exc_counts.data();
+        worker_exc_offsets = heap_exc_offsets.data();
+    } else {
+        for (size_t t = 0; t < workers; ++t) {
+            worker_exc_ptrs[t] = nullptr;
+            worker_exc_counts[t] = 0;
+            worker_exc_offsets[t] = 0;
+        }
+    }
 
     pool.run_unlocked(pool_lease, workers, [&](size_t tid, RawScratch& scratch) {
         const size_t b0 = (num_blocks * tid) / workers;
@@ -1920,21 +2057,19 @@ void encode_parallel(
             exp_data,
             exc_buf,
             nullptr,
-            local_block_exc.data() + b0,
+            local_block_exc_ptr + b0,
             std::numeric_limits<size_t>::max(),
             w_exc);
         worker_exc_ptrs[tid] = exc_buf;
         worker_exc_counts[tid] = w_exc;
     });
-
-    std::vector<size_t> worker_exc_offsets(workers, 0);
     size_t running_exc = 0;
     for (size_t t = 0; t < workers; ++t) {
         const size_t b0 = (num_blocks * t) / workers;
         const size_t b1 = (num_blocks * (t + 1)) / workers;
         worker_exc_offsets[t] = running_exc;
         for (size_t b = b0; b < b1; ++b) {
-            write_u32_le(block_base_ptr + b * 4, static_cast<uint32_t>(running_exc + local_block_exc[b]));
+            write_u32_le(block_base_ptr + b * 4, static_cast<uint32_t>(running_exc + local_block_exc_ptr[b]));
         }
         running_exc += worker_exc_counts[t];
     }
