@@ -433,11 +433,59 @@ Bf16RangeCheck analyze_bf16_covered_range(const uint8_t uncovered[256]) {
     return rc;
 }
 
+#if ACT_CODEC_USE_NEON
+inline uint8x16_t bf16_exponents_16(const uint16_t* p) {
+    return vcombine_u8(vmovn_u16(vshrq_n_u16(vld1q_u16(p), 7)),
+                       vmovn_u16(vshrq_n_u16(vld1q_u16(p + 8), 7)));
+}
+
+// 0xFF in lanes whose exponent bit is set in the 32-byte uncovered bitmap.
+inline uint8x16_t bitmap_uncovered_lanes(uint8x16x2_t bitmap, uint8x16_t bit_lut,
+                                         uint8x16_t exp) {
+    const uint8x16_t byte_idx = vshrq_n_u8(exp, 3);
+    const uint8x16_t bit_idx = vandq_u8(exp, vdupq_n_u8(7));
+    const uint8x16_t bm_byte = vqtbl2q_u8(bitmap, byte_idx);
+    const uint8x16_t bit_mask = vqtbl1q_u8(bit_lut, bit_idx);
+    return vtstq_u8(bm_byte, bit_mask);
+}
+#endif
+
 bool prior_covers_slice(const uint16_t* data, size_t n, const uint8_t uncovered[256],
                         const Bf16RangeCheck& rc) {
     size_t i = 0;
 #if ACT_CODEC_USE_NEON
-    if (rc.use_range) {
+    if (!rc.use_range) {
+        // Arbitrary (possibly non-contiguous) covered set: 256-bit bitmap + TBL.
+        alignas(16) uint8_t bm[32] = {};
+        for (int s = 0; s < 256; ++s) {
+            if (uncovered[s] != 0) {
+                bm[s >> 3] = static_cast<uint8_t>(bm[s >> 3] | static_cast<uint8_t>(1u << (s & 7)));
+            }
+        }
+        uint8x16x2_t bitmap;
+        bitmap.val[0] = vld1q_u8(bm);
+        bitmap.val[1] = vld1q_u8(bm + 16);
+        alignas(16) static const uint8_t kBitMask8[16] = {
+            1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8x16_t bit_lut = vld1q_u8(kBitMask8);
+        while (i + 64u <= n) {
+            const size_t chunk_end = std::min(n & ~size_t(63), i + 2048u);
+            uint8x16_t acc = vdupq_n_u8(0);
+            for (; i < chunk_end; i += 64u) {
+                const uint8x16_t b0 = bitmap_uncovered_lanes(bitmap, bit_lut, bf16_exponents_16(data + i));
+                const uint8x16_t b1 = bitmap_uncovered_lanes(bitmap, bit_lut, bf16_exponents_16(data + i + 16));
+                const uint8x16_t b2 = bitmap_uncovered_lanes(bitmap, bit_lut, bf16_exponents_16(data + i + 32));
+                const uint8x16_t b3 = bitmap_uncovered_lanes(bitmap, bit_lut, bf16_exponents_16(data + i + 48));
+                acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(b0, b1), vorrq_u8(b2, b3)));
+            }
+            if (vmaxvq_u8(acc) != 0) return false;
+        }
+        uint8x16_t tail_acc = vdupq_n_u8(0);
+        for (; i + 16u <= n; i += 16u) {
+            tail_acc = vorrq_u8(tail_acc, bitmap_uncovered_lanes(bitmap, bit_lut, bf16_exponents_16(data + i)));
+        }
+        if (vmaxvq_u8(tail_acc) != 0) return false;
+    } else if (rc.use_range) {
         const uint8x16_t vlo = vdupq_n_u8(rc.lo);
         const uint8x16_t vspan = vdupq_n_u8(rc.span);
         if (rc.allow_zero) {
@@ -1095,62 +1143,126 @@ const char* pivco_prims_backend_name() { return pivco_prims_name(); }
 bool select_pivco_prims_backend(const char* name) { return pivco_prims_select(name) == 0; }
 
 void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
-    std::memset(hist, 0, sizeof(uint32_t) * 256);
-    if (!data || n == 0) return;
-    if (n < 512u) {
-        for (size_t i = 0; i < n; ++i) ++hist[(data[i] >> 7) & 0xFFu];
+    if (!data || n == 0) {
+        std::memset(hist, 0, sizeof(uint32_t) * 256);
         return;
     }
+    if (n < 256) {
+        std::memset(hist, 0, 256 * sizeof(uint32_t));
+        for (size_t i = 0; i < n; ++i) {
+            hist[(data[i] >> 7) & 0xFFu] += 1;
+        }
+        return;
+    }
+
 #if ACT_CODEC_LITTLE_ENDIAN
-    if (n >= 8192u) {
-        uint32_t h0[256] = {}, h1[256] = {}, h2[256] = {}, h3[256] = {};
-        uint32_t h4[256] = {}, h5[256] = {}, h6[256] = {}, h7[256] = {};
+    if (n < 16384) {
+        // Tier 1 (< 32 KiB): 16-way interleaved uint16_t (8 KiB stack, 32 B/bin).
+        // Avoids 4 KiB aliasing and store-to-load forwarding stalls while keeping
+        // zeroing overhead low for small tensors (e.g. 8 KiB).
+        alignas(64) uint16_t h[256][16] = {};
         size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            uint64_t w0, w1;
+        for (; i + 16 <= n; i += 16) {
+            uint64_t w0, w1, w2, w3;
             std::memcpy(&w0, data + i, 8);
             std::memcpy(&w1, data + i + 4, 8);
-            ++h0[(w0 >> 7) & 0xFFu];
-            ++h1[(w0 >> 23) & 0xFFu];
-            ++h2[(w0 >> 39) & 0xFFu];
-            ++h3[(w0 >> 55) & 0xFFu];
-            ++h4[(w1 >> 7) & 0xFFu];
-            ++h5[(w1 >> 23) & 0xFFu];
-            ++h6[(w1 >> 39) & 0xFFu];
-            ++h7[(w1 >> 55) & 0xFFu];
+            std::memcpy(&w2, data + i + 8, 8);
+            std::memcpy(&w3, data + i + 12, 8);
+            ++h[(w0 >> 7) & 0xFFu][0];   ++h[(w0 >> 23) & 0xFFu][1];
+            ++h[(w0 >> 39) & 0xFFu][2];  ++h[(w0 >> 55) & 0xFFu][3];
+            ++h[(w1 >> 7) & 0xFFu][4];   ++h[(w1 >> 23) & 0xFFu][5];
+            ++h[(w1 >> 39) & 0xFFu][6];  ++h[(w1 >> 55) & 0xFFu][7];
+            ++h[(w2 >> 7) & 0xFFu][8];   ++h[(w2 >> 23) & 0xFFu][9];
+            ++h[(w2 >> 39) & 0xFFu][10]; ++h[(w2 >> 55) & 0xFFu][11];
+            ++h[(w3 >> 7) & 0xFFu][12];  ++h[(w3 >> 23) & 0xFFu][13];
+            ++h[(w3 >> 39) & 0xFFu][14]; ++h[(w3 >> 55) & 0xFFu][15];
         }
-        for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
+        for (; i < n; ++i) {
+            ++h[(data[i] >> 7) & 0xFFu][0];
+        }
         for (size_t b = 0; b < 256; ++b) {
-            hist[b] = h0[b] + h1[b] + h2[b] + h3[b] + h4[b] + h5[b] + h6[b] + h7[b];
+            uint32_t s = 0;
+            for (size_t k = 0; k < 16; ++k) {
+                s += h[b][k];
+            }
+            hist[b] = s;
         }
         return;
     }
-    {
-        uint32_t h0[256] = {}, h1[256] = {}, h2[256] = {}, h3[256] = {};
-        size_t i = 0;
-        for (; i + 4 <= n; i += 4) {
-            uint64_t w;
-            std::memcpy(&w, data + i, 8);
-            ++h0[(w >> 7) & 0xFFu];
-            ++h1[(w >> 23) & 0xFFu];
-            ++h2[(w >> 39) & 0xFFu];
-            ++h3[(w >> 55) & 0xFFu];
+
+    // Tier 2 (>= 32 KiB): 32-way interleaved uint16_t (16 KiB stack, 1 full 64 B cache line/bin).
+    // Chunked at 32 * 65500 elements (~4 MiB) so each uint16_t lane is guaranteed <= 65531 < 65535.
+    constexpr size_t kChunk = 32u * 65500u;
+    size_t pos = 0;
+    while (pos < n) {
+        const size_t end = std::min(n, pos + kChunk);
+        alignas(64) uint16_t h[256][32] = {};
+        size_t i = pos;
+        for (; i + 32 <= end; i += 32) {
+            uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+            std::memcpy(&w0, data + i, 8);      std::memcpy(&w1, data + i + 4, 8);
+            std::memcpy(&w2, data + i + 8, 8);  std::memcpy(&w3, data + i + 12, 8);
+            std::memcpy(&w4, data + i + 16, 8); std::memcpy(&w5, data + i + 20, 8);
+            std::memcpy(&w6, data + i + 24, 8); std::memcpy(&w7, data + i + 28, 8);
+            ++h[(w0 >> 7) & 0xFFu][0];   ++h[(w0 >> 23) & 0xFFu][1];
+            ++h[(w0 >> 39) & 0xFFu][2];  ++h[(w0 >> 55) & 0xFFu][3];
+            ++h[(w1 >> 7) & 0xFFu][4];   ++h[(w1 >> 23) & 0xFFu][5];
+            ++h[(w1 >> 39) & 0xFFu][6];  ++h[(w1 >> 55) & 0xFFu][7];
+            ++h[(w2 >> 7) & 0xFFu][8];   ++h[(w2 >> 23) & 0xFFu][9];
+            ++h[(w2 >> 39) & 0xFFu][10]; ++h[(w2 >> 55) & 0xFFu][11];
+            ++h[(w3 >> 7) & 0xFFu][12];  ++h[(w3 >> 23) & 0xFFu][13];
+            ++h[(w3 >> 39) & 0xFFu][14]; ++h[(w3 >> 55) & 0xFFu][15];
+            ++h[(w4 >> 7) & 0xFFu][16];  ++h[(w4 >> 23) & 0xFFu][17];
+            ++h[(w4 >> 39) & 0xFFu][18]; ++h[(w4 >> 55) & 0xFFu][19];
+            ++h[(w5 >> 7) & 0xFFu][20];  ++h[(w5 >> 23) & 0xFFu][21];
+            ++h[(w5 >> 39) & 0xFFu][22]; ++h[(w5 >> 55) & 0xFFu][23];
+            ++h[(w6 >> 7) & 0xFFu][24];  ++h[(w6 >> 23) & 0xFFu][25];
+            ++h[(w6 >> 39) & 0xFFu][26]; ++h[(w6 >> 55) & 0xFFu][27];
+            ++h[(w7 >> 7) & 0xFFu][28];  ++h[(w7 >> 23) & 0xFFu][29];
+            ++h[(w7 >> 39) & 0xFFu][30]; ++h[(w7 >> 55) & 0xFFu][31];
         }
-        for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
-        for (size_t b = 0; b < 256; ++b) hist[b] = h0[b] + h1[b] + h2[b] + h3[b];
-        return;
+        for (; i < end; ++i) {
+            ++h[(data[i] >> 7) & 0xFFu][0];
+        }
+        if (pos == 0) {
+            for (size_t b = 0; b < 256; ++b) {
+                uint32_t s = 0;
+                for (size_t k = 0; k < 32; ++k) {
+                    s += h[b][k];
+                }
+                hist[b] = s;
+            }
+        } else {
+            for (size_t b = 0; b < 256; ++b) {
+                uint32_t s = 0;
+                for (size_t k = 0; k < 32; ++k) {
+                    s += h[b][k];
+                }
+                hist[b] += s;
+            }
+        }
+        pos = end;
     }
 #else
-    uint32_t h0[256] = {}, h1[256] = {}, h2[256] = {}, h3[256] = {};
+    alignas(64) uint32_t h[256][8] = {};
     size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        ++h0[(data[i] >> 7) & 0xFFu];
-        ++h1[(data[i + 1] >> 7) & 0xFFu];
-        ++h2[(data[i + 2] >> 7) & 0xFFu];
-        ++h3[(data[i + 3] >> 7) & 0xFFu];
+    for (; i + 8 <= n; i += 8) {
+        ++h[(data[i] >> 7) & 0xFFu][0];
+        ++h[(data[i + 1] >> 7) & 0xFFu][1];
+        ++h[(data[i + 2] >> 7) & 0xFFu][2];
+        ++h[(data[i + 3] >> 7) & 0xFFu][3];
+        ++h[(data[i + 4] >> 7) & 0xFFu][4];
+        ++h[(data[i + 5] >> 7) & 0xFFu][5];
+        ++h[(data[i + 6] >> 7) & 0xFFu][6];
+        ++h[(data[i + 7] >> 7) & 0xFFu][7];
     }
-    for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
-    for (size_t b = 0; b < 256; ++b) hist[b] = h0[b] + h1[b] + h2[b] + h3[b];
+    for (; i < n; ++i) {
+        ++h[(data[i] >> 7) & 0xFFu][0];
+    }
+    for (size_t b = 0; b < 256; ++b) {
+        hist[b] = h[b][0] + h[b][1] + h[b][2] + h[b][3]
+                + h[b][4] + h[b][5] + h[b][6] + h[b][7];
+    }
 #endif
 }
 

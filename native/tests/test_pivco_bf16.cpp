@@ -251,6 +251,74 @@ void test_concurrent_host_threads() {
     std::cout << "concurrent pivco_bf16 host threads test passed\n";
 }
 
+
+void test_noncontiguous_prior_coverage() {
+    const uint8_t covered[] = {0, 2, 5, 127, 129, 255};
+    std::vector<uint16_t> train;
+    for (int rep = 0; rep < 32; ++rep) {
+        for (uint8_t e : covered) {
+            train.push_back(static_cast<uint16_t>((static_cast<uint16_t>(e) << 7) | (rep & 0x7F)));
+        }
+    }
+    Prior p = fit_prior(train.data(), train.size());
+    int present = 0;
+    for (int s = 0; s < 256; ++s) {
+        if (p.code_lens[s] != 0) ++present;
+    }
+    REQUIRE(present == 6);
+    REQUIRE(p.code_lens[1] == 0 && p.code_lens[3] == 0 && p.code_lens[128] == 0);
+
+    const size_t sizes[] = {1, 15, 16, 17, 63, 64, 65, 1000, 4096, 70000};
+    for (size_t n : sizes) {
+        std::vector<uint16_t> data(n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t e = covered[i % 6];
+            data[i] = static_cast<uint16_t>((static_cast<uint16_t>(e) << 7) | (i & 0x7F));
+        }
+        Prior self = fit_prior(data.data(), data.size());
+        std::vector<uint8_t> online, reuse1, reuse4;
+        encode(data.data(), n, online);
+        encode(data.data(), n, reuse1, EncodeOptions{}, &self);
+        encode_parallel(data.data(), n, reuse4, 4, EncodeOptions{}, &self);
+        REQUIRE(reuse1 == online);
+        REQUIRE(reuse4 == online);
+        check_roundtrip(data, EncodeOptions{}, &p, 1);
+        check_roundtrip(data, EncodeOptions{}, &p, 4);
+
+        std::vector<uint8_t> custom1, custom4;
+        encode(data.data(), n, custom1, EncodeOptions{}, &p);
+        encode_parallel(data.data(), n, custom4, 4, EncodeOptions{}, &p);
+        REQUIRE(custom1 == custom4);
+
+        const size_t positions[] = {0, n / 2, n - 1};
+        for (size_t pos : positions) {
+            auto bad = data;
+            bad[pos] = static_cast<uint16_t>(3u << 7);  // exponent 3 is not covered
+            std::vector<uint8_t> on2, re1, re4;
+            encode(bad.data(), n, on2);
+            encode(bad.data(), n, re1, EncodeOptions{}, &p);
+            encode_parallel(bad.data(), n, re4, 4, EncodeOptions{}, &p);
+            REQUIRE(re1 == on2);
+            REQUIRE(re4 == on2);
+            check_roundtrip(bad, EncodeOptions{}, &p, 1);
+            check_roundtrip(bad, EncodeOptions{}, &p, 4);
+        }
+    }
+
+    // Single-symbol prior whose only covered exponent is 0 (non-range path).
+    std::vector<uint16_t> zeros(65, 0);
+    Prior pz = fit_prior(zeros.data(), zeros.size());
+    REQUIRE(pz.num_symbols == 1);
+    check_roundtrip(zeros, EncodeOptions{}, &pz, 1);
+    zeros[64] = static_cast<uint16_t>(5u << 7);
+    std::vector<uint8_t> onz, rez;
+    encode(zeros.data(), zeros.size(), onz);
+    encode(zeros.data(), zeros.size(), rez, EncodeOptions{}, &pz);
+    REQUIRE(rez == onz);
+    check_roundtrip(zeros, EncodeOptions{}, &pz, 1);
+    std::cout << "noncontiguous prior coverage test passed\n";
+}
+
 void test_compression_rate_formula() {
     REQUIRE(std::fabs(compression_rate_percent(0, 0) - 0.0) < 1e-12);
     REQUIRE(std::fabs(compression_rate_percent(1000, 625) - 37.5) < 1e-12);
@@ -268,6 +336,7 @@ int main() {
     test_single_symbol_fast_path();
     test_parallel_and_block_sizes();
     test_prior_and_stale_prior();
+    test_noncontiguous_prior_coverage();
     test_simd_vs_scalar_consistency();
     test_corrupt_inputs_rejected();
     test_compression_rate_formula();

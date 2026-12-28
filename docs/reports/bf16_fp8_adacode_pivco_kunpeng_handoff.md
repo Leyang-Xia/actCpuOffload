@@ -55,6 +55,14 @@
 - 需要的版本：包含 1T 纯编解码分相采集（`codec_bench_cli` 支持 `--phase`、`--no-verify`、`--input`，`scripts/profile_kunpeng_microarch.sh` 支持 `--fp8-input` / `--bf16-input`）以及 BF16 AdaCode 1T 路径不误建线程池修复的最新提交。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
 - 不要改用 `feat/ascend-mindspeed-mm-swapcore` 或其他分支。
 
+**本轮相对 `0e12140` 的新增优化点（BF16 PivCo）：**
+
+- `native/src/pivco_bf16.cpp`：
+  - `prior_covers_slice`：在原有连续区间判断之外，新增 ARMv8.2 NEON 256-bit 位图路径（`vqtbl2q_u8` / `vqtbl1q_u8` 查表），用于 prior 覆盖的指数集合为任意非连续集合（`rc.use_range` 为假）的情形；该函数用于 reuse 编码前检查输入是否被 prior 覆盖。
+  - `compute_exponent_histogram`：改为分档交错 16 位分块计数。小端平台上，元素数 `< 256` 走标量；`256 <= n < 16384`（输入 `< 32 KiB`）用 16 路交错 `uint16_t` 计数表（8 KiB 栈）；`n >= 16384`（输入 `>= 32 KiB`）用 32 路交错 `uint16_t` 计数表（16 KiB 栈，每个 bin 占一条 64 B 缓存行，按约 4 MiB 分块防止 16 位计数溢出），适配鲲鹏-920 的 L1d。本次 1 MiB 与 8 MiB 采集走 32 路分档。
+- `native/src/pivco_fp8.cpp` 本轮未改动；待鲲鹏复测确认 E4M3 直方图热点后再决定是否做 16 桶专用优化。
+- **鲲鹏侧在 `git pull` 后必须重新编译，再运行采集**：`cmake --build native/build-kunpeng -j`（见「四、环境确认与构建」Step 1）。旧二进制不含上述改动，直接运行采集得到的仍是 `0e12140` 的结果。
+
 ```bash
 git fetch origin feat/codec-bf16-fp8-pivco
 git checkout feat/codec-bf16-fp8-pivco
@@ -108,6 +116,7 @@ cmake -S native -B native/build-kunpeng -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build-kunpeng -j"$(nproc)"
 ```
 
+- 拉取本轮代码后，即使 `native/build-kunpeng` 已存在，也要重新执行 `cmake --build native/build-kunpeng -j`，确保 `pivco_bf16.cpp` 的改动被重新编译。
 - 不要打开 `ACT_CODEC_FORCE_SCALAR`。
 - 脚本默认读取 `native/build-kunpeng/codec_bench_cli`。
 - 调试符号：脚本不要求额外的调试符号。Release 构建保留符号表，`objdump -d -C` 与 `perf report` 可以按函数名定位；如需在 `perf annotate` 中看到源码行，可改用 `-DCMAKE_BUILD_TYPE=RelWithDebInfo`，但这会改变优化级别，吞吐不能与 Release 结果直接比较，回传时写明构建类型。不要对二进制执行 `strip`。
@@ -353,6 +362,16 @@ bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/a
 - **online 与 reuse 对照**：reuse encode 跳过直方图统计与建表，因此对比同一 dtype 的 PivCo online encode 与 reuse encode 标签，可以看出直方图统计与建表相关符号在 online 编码中的占比；reuse encode 标签中的热点更集中在字节拆分、外围适配层和核心 NEON 编码函数。
 - **静态反汇编回退**：`perf record` 不可用或被跳过时，`BF16_PivCo_reuse_encode` 与 `E4M3FN_PivCo_reuse_encode` 会单独列出 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon` 的指令统计，可据此查看这三个函数的 NEON、访存与栈相对访存条数；online encode 标签的静态回退不单独列出这三个函数。
 
+**本轮鲲鹏复测相对 `0e12140` 基线的重点观察项：**
+
+| 实验组 | 配置说明 | `0e12140` 基线 | 本轮重点观察 |
+|---|---|---|---|
+| BF16 PivCo online encode | 鲲鹏-920 ARM64-NEON，1T，离线 BF16 输入；Part A encode 行与 Part C `BF16_PivCo_online_encode` | 吞吐 `966.7 MB/s`；`compute_exponent_histogram` 热点占比 `34.14%` | 吞吐、`instr/byte`、`cycles/byte` 相对基线的变化，以及 `compute_exponent_histogram` 热点占比是否下降 |
+| BF16 PivCo reuse encode | 鲲鹏-920 ARM64-NEON，1T，离线 BF16 输入；Part A encode 行与 Part C `BF16_PivCo_reuse_encode` | 吞吐 `1019.8 MB/s`；`prior_covers_slice` 热点占比 `28.24%` | 吞吐相对基线的变化，以及 `prior_covers_slice` 热点占比是否下降 |
+| E4M3 PivCo online encode | 鲲鹏-920 ARM64-NEON，1T，真实 E4M3 激活输入；Part C `E4M3FN_PivCo_online_encode` | `compute_exponent_histogram` 热点占比约 `24%` | 确认 `compute_exponent_histogram` 是否仍占约 `24%`，作为下一轮是否做 FP8 16 桶直方图专用优化的依据 |
+
+- 基线数字来自 `0e12140` 的鲲鹏采集回传，仅作对照；本轮结果以本次 `SUMMARY.txt` 为准。热点占比以 Part C 的 `perf report` self 采样占比为准；静态反汇编回退没有采样占比，此时只比较吞吐与 Part A 计数。
+
 ### 七、热点汇编中的向量化与寄存器溢出（Part C）
 
 - **采集什么**：`perf report` 热点（可用时），过滤非 codec 符号后按 self 采样占比排序的前 3 个 codec 符号，以及它们的 `hot insn`（按采样占比排序的最多 8 条指令）和 `hot loop`（按循环采样占比排序的最多 3 个内层循环）。静态反汇编回退时为预设符号整体和最多 3 个最大内层循环的统计。
@@ -456,6 +475,7 @@ cat benchmarks/kunpeng_microarch_out_token/SUMMARY.txt
 - L1d / LLC 缓存缺失：<...>
 - 分支预测失败：<...>
 - PivCo 编码重点（直方图统计、字节拆分与外围适配层、slot_enc_init_neon / part_full_neon / merge_vec_vec_neon）：<...>
+- 相对 `0e12140` 基线的 BF16 PivCo 复测（online encode 吞吐 / `instr/byte` / `cycles/byte` / `compute_exponent_histogram` 占比；reuse encode 吞吐 / `prior_covers_slice` 占比；E4M3 PivCo online encode 的 `compute_exponent_histogram` 占比）：<...>
 - 热点逐行指令与寄存器溢出：<...>
 
 ## 8. 可选：4T、NUMA 与小张量并行阈值
