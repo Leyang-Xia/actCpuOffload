@@ -71,14 +71,8 @@ namespace act_codec {
 namespace pivco_bf16 {
 namespace {
 
-// Small-tensor parallel cutoff, in input bytes. Below 64 KiB the WorkerPool wake/join
-// cost (~10-20 us on Apple M5, ~15-25 us per-slot notify_one on Kunpeng-920) exceeds the
-// work saved by 4 threads: on M5 the forced-4T paths only overtake 1T at ~128-256 KiB, and
-// 8-32 KiB runs several times (decode: >10x) slower than 1T. Kunpeng-920 single-core
-// throughput is ~1/4-1/6 of M5, so its crossover in bytes is ~3-5x smaller; 64 KiB keeps
-// 64-128 KiB eligible for 4T there while sending < 64 KiB (8/16/32 KiB) to the serial path.
+#include "detail/parallel_threshold.hpp"
 // Compared against n * sizeof(uint16_t).
-constexpr size_t kParallelMinInputBytes = 64u * 1024u;
 
 constexpr char kMagic[4] = {'P', 'B', 'F', '1'};
 constexpr size_t kHeaderSize = 20;
