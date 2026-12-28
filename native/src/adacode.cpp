@@ -1920,13 +1920,17 @@ void encode_parallel(
     }
     const size_t block_size = size_t{1} << bshift;
     const size_t num_blocks = (n + block_size - 1) / block_size;
-    WorkerPool& pool = get_worker_pool();
-    const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
+    // Decide the serial fallback before touching the process WorkerPool: constructing it
+    // spawns hardware_concurrency() threads, which 1T and small-tensor calls must never do.
+    // pool.max_workers() == resident threads + 1 >= 2, so it cannot turn workers into 1.
+    size_t workers = std::min(num_threads, num_blocks);
     // n is in BF16 elements (2 bytes each).
     if (workers <= 1 || n * sizeof(uint16_t) < kParallelMinInputBytes) {
         encode(data, n, out, opts, prior);
         return;
     }
+    WorkerPool& pool = get_worker_pool();
+    workers = std::min(workers, pool.max_workers());
 
     // Hold the pool lease for the full multi-wave encode so RawScratch exception
     // buffers cannot be overwritten by a concurrent encode_parallel host.
@@ -2204,13 +2208,15 @@ bool decode_parallel(
     if (num_threads == 0) {
         num_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
     }
-    WorkerPool& pool = get_worker_pool();
-    const size_t workers = std::min({num_threads, num_blocks, pool.max_workers()});
+    // Same ordering as encode_parallel: serial early-exit before get_worker_pool().
+    size_t workers = std::min(num_threads, num_blocks);
     // n is in BF16 elements (2 bytes each).
     if (workers <= 1 || n * sizeof(uint16_t) < kParallelMinInputBytes) {
         return dispatch_decode_block_range(
             0, num_blocks, n, block_size, h.num_exceptions, h.nbits, code_lut, sign_mass, exp_data, block_base_ptr, invalid_exp, out.data());
     }
+    WorkerPool& pool = get_worker_pool();
+    workers = std::min(workers, pool.max_workers());
 
     std::atomic<bool> all_ok{true};
     pool.run(workers, [&](size_t tid, RawScratch&) {

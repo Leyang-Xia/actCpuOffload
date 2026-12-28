@@ -135,7 +135,7 @@ void fill_isa(BenchRow& r) {
 }
 
 BenchRow run_bf16(const std::vector<uint16_t>& data, const std::string& algo, const std::string& mode,
-                  size_t threads, int warmup, int repeats) {
+                  size_t threads, int warmup, int repeats, const std::string& phase, bool verify) {
     BenchRow r;
     r.dtype = "bf16";
     r.algo = algo;
@@ -166,21 +166,37 @@ BenchRow run_bf16(const std::vector<uint16_t>& data, const std::string& algo, co
             return (threads <= 1) ? act_codec::decode(enc.data(), enc.size(), dec)
                                   : act_codec::decode_parallel(enc.data(), enc.size(), dec, threads);
         };
-        for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            do_enc();
-            auto t1 = std::chrono::steady_clock::now();
-            enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        const bool do_encode_phase = (phase != "decode");
+        const bool do_decode_phase = (phase != "encode");
+        if (phase == "both") {
+            for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
+        } else if (phase == "encode") {
+            for (int i = 0; i < warmup; ++i) do_enc();
+        } else {
+            do_enc();  // one pre-encode outside the timed loop to obtain the compressed stream
+            for (int i = 0; i < warmup; ++i) do_dec();
+        }
+        if (do_encode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                do_enc();
+                auto t1 = std::chrono::steady_clock::now();
+                enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
         bool ok = true;
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            ok = do_dec() && ok;
-            auto t1 = std::chrono::steady_clock::now();
-            dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        if (do_decode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                ok = do_dec() && ok;
+                auto t1 = std::chrono::steady_clock::now();
+                dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
-        r.roundtrip_ok = ok && (dec == data);
+        if (phase == "encode" && verify) {
+            ok = do_dec();  // single roundtrip check outside the timed loop
+        }
+        r.roundtrip_ok = verify ? (ok && (dec == data)) : ok;
     } else {
         act_codec::pivco_bf16::EncodeOptions opts;
         act_codec::pivco_bf16::Prior prior;
@@ -197,21 +213,37 @@ BenchRow run_bf16(const std::vector<uint16_t>& data, const std::string& algo, co
             return (threads <= 1) ? act_codec::pivco_bf16::decode(enc.data(), enc.size(), dec)
                                   : act_codec::pivco_bf16::decode_parallel(enc.data(), enc.size(), dec, threads);
         };
-        for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            do_enc();
-            auto t1 = std::chrono::steady_clock::now();
-            enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        const bool do_encode_phase = (phase != "decode");
+        const bool do_decode_phase = (phase != "encode");
+        if (phase == "both") {
+            for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
+        } else if (phase == "encode") {
+            for (int i = 0; i < warmup; ++i) do_enc();
+        } else {
+            do_enc();  // one pre-encode outside the timed loop to obtain the compressed stream
+            for (int i = 0; i < warmup; ++i) do_dec();
+        }
+        if (do_encode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                do_enc();
+                auto t1 = std::chrono::steady_clock::now();
+                enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
         bool ok = true;
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            ok = do_dec() && ok;
-            auto t1 = std::chrono::steady_clock::now();
-            dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        if (do_decode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                ok = do_dec() && ok;
+                auto t1 = std::chrono::steady_clock::now();
+                dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
-        r.roundtrip_ok = ok && (dec == data);
+        if (phase == "encode" && verify) {
+            ok = do_dec();  // single roundtrip check outside the timed loop
+        }
+        r.roundtrip_ok = verify ? (ok && (dec == data)) : ok;
     }
 
     r.comp_bytes = enc.size();
@@ -224,7 +256,8 @@ BenchRow run_bf16(const std::vector<uint16_t>& data, const std::string& algo, co
 }
 
 BenchRow run_fp8(const std::vector<uint8_t>& data, const std::string& dtype, const std::string& algo,
-                 const std::string& mode, size_t threads, int warmup, int repeats) {
+                 const std::string& mode, size_t threads, int warmup, int repeats,
+                 const std::string& phase, bool verify) {
     BenchRow r;
     r.dtype = dtype;
     r.algo = algo;
@@ -256,21 +289,37 @@ BenchRow run_fp8(const std::vector<uint8_t>& data, const std::string& dtype, con
             return (threads <= 1) ? act_codec::adacode_fp8::decode(enc.data(), enc.size(), dec)
                                   : act_codec::adacode_fp8::decode_parallel(enc.data(), enc.size(), dec, threads);
         };
-        for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            do_enc();
-            auto t1 = std::chrono::steady_clock::now();
-            enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        const bool do_encode_phase = (phase != "decode");
+        const bool do_decode_phase = (phase != "encode");
+        if (phase == "both") {
+            for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
+        } else if (phase == "encode") {
+            for (int i = 0; i < warmup; ++i) do_enc();
+        } else {
+            do_enc();  // one pre-encode outside the timed loop to obtain the compressed stream
+            for (int i = 0; i < warmup; ++i) do_dec();
+        }
+        if (do_encode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                do_enc();
+                auto t1 = std::chrono::steady_clock::now();
+                enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
         bool ok = true;
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            ok = do_dec() && ok;
-            auto t1 = std::chrono::steady_clock::now();
-            dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        if (do_decode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                ok = do_dec() && ok;
+                auto t1 = std::chrono::steady_clock::now();
+                dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
-        r.roundtrip_ok = ok && (dec == data);
+        if (phase == "encode" && verify) {
+            ok = do_dec();  // single roundtrip check outside the timed loop
+        }
+        r.roundtrip_ok = verify ? (ok && (dec == data)) : ok;
     } else {
         const auto fmt = is_e4 ? act_codec::pivco_fp8::Format::E4M3FN : act_codec::pivco_fp8::Format::E5M2;
         act_codec::pivco_fp8::EncodeOptions opts;
@@ -288,21 +337,37 @@ BenchRow run_fp8(const std::vector<uint8_t>& data, const std::string& dtype, con
             return (threads <= 1) ? act_codec::pivco_fp8::decode(enc.data(), enc.size(), dec)
                                   : act_codec::pivco_fp8::decode_parallel(enc.data(), enc.size(), dec, threads);
         };
-        for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            do_enc();
-            auto t1 = std::chrono::steady_clock::now();
-            enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        const bool do_encode_phase = (phase != "decode");
+        const bool do_decode_phase = (phase != "encode");
+        if (phase == "both") {
+            for (int i = 0; i < warmup; ++i) { do_enc(); do_dec(); }
+        } else if (phase == "encode") {
+            for (int i = 0; i < warmup; ++i) do_enc();
+        } else {
+            do_enc();  // one pre-encode outside the timed loop to obtain the compressed stream
+            for (int i = 0; i < warmup; ++i) do_dec();
+        }
+        if (do_encode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                do_enc();
+                auto t1 = std::chrono::steady_clock::now();
+                enc_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
         bool ok = true;
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::steady_clock::now();
-            ok = do_dec() && ok;
-            auto t1 = std::chrono::steady_clock::now();
-            dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        if (do_decode_phase) {
+            for (int i = 0; i < repeats; ++i) {
+                auto t0 = std::chrono::steady_clock::now();
+                ok = do_dec() && ok;
+                auto t1 = std::chrono::steady_clock::now();
+                dec_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
         }
-        r.roundtrip_ok = ok && (dec == data);
+        if (phase == "encode" && verify) {
+            ok = do_dec();  // single roundtrip check outside the timed loop
+        }
+        r.roundtrip_ok = verify ? (ok && (dec == data)) : ok;
     }
 
     r.comp_bytes = enc.size();
@@ -325,7 +390,9 @@ void print_usage(const char* prog) {
               << "  --dist <gaussian|zero_heavy|uniform> (default: gaussian)\n"
               << "  --warmup <N>                     (default: 5)\n"
               << "  --repeats <N>                    (default: 30)\n"
-              << "  --format <table|csv|json>        (default: table)\n";
+              << "  --format <table|csv|json>        (default: table)\n"
+              << "  --phase <both|encode|decode>     (default: both; encode/decode time only that phase)\n"
+              << "  --no-verify                      (skip the roundtrip comparison; decode status is still checked)\n";
 }
 
 }  // namespace
@@ -341,6 +408,9 @@ int main(int argc, char** argv) {
     size_t raw_size = 1048576;
     int warmup = 5;
     int repeats = 30;
+    std::string phase = "both";
+    bool verify = true;
+    bool size_specified = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -352,12 +422,14 @@ int main(int argc, char** argv) {
         else if (a == "--algo") algo_arg = need_val("--algo");
         else if (a == "--mode") mode_arg = need_val("--mode");
         else if (a == "--threads") threads_arg = need_val("--threads");
-        else if (a == "--size") raw_size = static_cast<size_t>(std::stoull(need_val("--size")));
+        else if (a == "--size") { raw_size = static_cast<size_t>(std::stoull(need_val("--size"))); size_specified = true; }
         else if (a == "--input") input_path = need_val("--input");
         else if (a == "--dist") dist = need_val("--dist");
         else if (a == "--warmup") warmup = std::stoi(need_val("--warmup"));
         else if (a == "--repeats") repeats = std::stoi(need_val("--repeats"));
         else if (a == "--format") out_fmt = need_val("--format");
+        else if (a == "--phase") phase = need_val("--phase");
+        else if (a == "--no-verify") verify = false;
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
         else { std::cerr << "Unknown arg: " << a << "\n"; print_usage(argv[0]); return 2; }
     }
@@ -370,6 +442,11 @@ int main(int argc, char** argv) {
                                                          : std::vector<std::string>{mode_arg};
     std::vector<size_t> thread_list = parse_threads(threads_arg);
 
+    if (phase != "both" && phase != "encode" && phase != "decode") {
+        std::cerr << "--phase must be both|encode|decode\n";
+        return 2;
+    }
+
     if (!input_path.empty() && dtypes.size() != 1) {
         std::cerr << "--input requires a single --dtype (bf16|e4m3|e5m2)\n";
         return 2;
@@ -381,26 +458,44 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> bf16;
             if (!input_path.empty()) {
                 auto bytes = read_file_bytes(input_path);
+                // --size truncates only when given explicitly; otherwise the whole file is used.
+                if (size_specified && bytes.size() > raw_size) bytes.resize(raw_size);
+                if (bytes.size() % 2 != 0) {
+                    std::cerr << "BF16 --input byte length must be even, got " << bytes.size() << "\n";
+                    return 2;
+                }
+                if (bytes.empty()) {
+                    std::cerr << "BF16 --input is empty\n";
+                    return 2;
+                }
                 bf16.resize(bytes.size() / 2);
-                if (!bf16.empty()) std::memcpy(bf16.data(), bytes.data(), bf16.size() * 2);
+                std::memcpy(bf16.data(), bytes.data(), bf16.size() * 2);
             } else {
                 bf16 = gen_synth_bf16(raw_size / 2, dist, 42);
             }
             for (const auto& algo : algos) {
                 for (const auto& mode : modes) {
                     for (size_t th : thread_list) {
-                        rows.push_back(run_bf16(bf16, algo, mode, th, warmup, repeats));
+                        rows.push_back(run_bf16(bf16, algo, mode, th, warmup, repeats, phase, verify));
                     }
                 }
             }
         } else if (dt == "e4m3" || dt == "e5m2") {
-            std::vector<uint8_t> fp8 = input_path.empty()
-                ? gen_synth_fp8(raw_size, dt == "e4m3", dist, dt == "e4m3" ? 43u : 44u)
-                : read_file_bytes(input_path);
+            std::vector<uint8_t> fp8;
+            if (input_path.empty()) {
+                fp8 = gen_synth_fp8(raw_size, dt == "e4m3", dist, dt == "e4m3" ? 43u : 44u);
+            } else {
+                fp8 = read_file_bytes(input_path);
+                if (size_specified && fp8.size() > raw_size) fp8.resize(raw_size);
+                if (fp8.empty()) {
+                    std::cerr << "FP8 --input is empty\n";
+                    return 2;
+                }
+            }
             for (const auto& algo : algos) {
                 for (const auto& mode : modes) {
                     for (size_t th : thread_list) {
-                        rows.push_back(run_fp8(fp8, dt, algo, mode, th, warmup, repeats));
+                        rows.push_back(run_fp8(fp8, dt, algo, mode, th, warmup, repeats, phase, verify));
                     }
                 }
             }

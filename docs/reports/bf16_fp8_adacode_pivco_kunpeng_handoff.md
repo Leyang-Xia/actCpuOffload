@@ -1,11 +1,16 @@
-# BF16 / FP8 AdaCode 与 PivCo-Huffman 鲲鹏-920 微架构瓶颈分析交接
+# BF16 / FP8 AdaCode 与 PivCo-Huffman 鲲鹏-920 单核纯编解码微架构分析交接
 
-> **使用说明**：本文件用于在内网鲲鹏-920（aarch64，ARM64-NEON）上，用一键采集脚本 `scripts/profile_kunpeng_microarch.sh` 分析 C++ 实现的 AdaCode 与 PivCo-Huffman（BF16、FP8 E4M3FN、FP8 E5M2）的微架构瓶颈，并据此确定后续优化方向。
-> 1. **执行任务**：按第 1 部分的准备步骤构建并自检，再运行第 2 部分的采集命令；
+> **目标环境硬约束自检（每次使用前先确认）**
+> - 目标机器：内网鲲鹏-920（aarch64，ARM64-NEON，4 socket × 48 = 192 核，8 NUMA 节点）。
+> - **内网鲲鹏仅支持纯文本回传，严禁回传文件、附件或压缩包。** 回传内容只能是复制粘贴的文字：终端打印的 `SUMMARY.txt` 全文，以及回传模板中要求的必要纯文本补充。
+> - 采集产物目录 `benchmarks/kunpeng_microarch_out/` 只在鲲鹏本地生成和查看，不要求带回。
+
+> **使用说明**：本文件用于在鲲鹏-920 上，用一键采集脚本 `scripts/profile_kunpeng_microarch.sh` 分析 C++ 实现的 AdaCode 与 PivCo-Huffman（BF16、FP8 E4M3FN，可选 FP8 E5M2）在**单核（1T）**下的**纯编码 / 纯解码**微架构瓶颈，并据此确定后续优化方向。
+> 1. **执行任务**：按第 1 部分构建并自检，再运行第 2 部分的采集命令；
 > 2. **分析结果**：按第 3 部分逐项对照脚本输出，判断瓶颈并归纳优化方向；
 > 3. **回传结果**：只回传文字，按第 4 部分的回传模板填写，并复制粘贴完整采集打印的 `SUMMARY.txt` 全文。
 >
-> 本文只涉及合成 `gaussian` 分布上的微架构计数、吞吐、NUMA 绑核对照与反汇编统计，不涉及训练接入、步时或显存/内存测量。鲲鹏结论以实际采集到的数据和机器为准。
+> 本文只涉及 1T 纯编解码分相的微架构计数、吞吐与热点汇编统计，不涉及训练接入、步时或显存/内存测量。鲲鹏结论以实际采集到的数据和机器为准。
 
 ---
 
@@ -13,21 +18,41 @@
 
 ### 一、目标与分析问题
 
-在鲲鹏-920 上采集 AdaCode 与 PivCo 的微架构数据，回答以下问题：
+**本次聚焦：单核（1T）纯编解码分相 + 离线输入。**
 
-1. **每字节开销**：各实验组每处理 1 字节原始输入需要多少 cycles 和指令（cycles/byte、instr/byte），IPC 处于什么水平；AdaCode 与 PivCo、BF16 与 FP8、online 与 reuse 之间的差距主要来自指令数多，还是来自每条指令的等待。
-2. **缓存**：L1d 与 LLC 的 load 缺失率在哪些实验组偏高，1 MiB 与 8 MiB 之间是否有明显变化。
-3. **分支**：分支预测失败率在哪些实验组偏高，是否与数据相关的分支或标量循环有关。
-4. **多线程**：4T 相对 1T 的 cycles/byte、IPC、上下文切换与 CPU 迁移如何变化，4T 的扩展是否受线程调度或同步影响。
-5. **NUMA 与绑核**：8 MiB 4T 在默认调度与同 NUMA 节点绑核之间的吞吐差异，是否存在跨 NUMA 访存带来的损失。
-6. **汇编**：热点函数及其内层循环是否充分使用 NEON 向量指令，内层循环中是否存在栈相对访存（可能的寄存器溢出）。
+- 脚本默认只跑 1T，并对每个实验组分别以 `--phase encode` 与 `--phase decode` 调用 `codec_bench_cli`，编码与解码的 perf 计数相互独立，不再是编解码合并计数。
+- 所有 perf 进程都通过 `codec_bench_cli --input` 读取**事先准备好的离线输入文件**，并带 `--no-verify`。输入文件在任何 perf 运行之前一次性准备并缓存到输出目录的 `inputs/` 下，perf 进程内不再在线生成随机数（不运行 `mt19937` / `log`），也不执行 roundtrip 比对。
+- BF16 AdaCode 的 1T / 小张量路径已修复误建线程池的问题：`encode_parallel` / `decode_parallel` 先判断串行回退，再获取进程级 `WorkerPool`，因此 1T 调用不会拉起按 `hardware_concurrency()` 创建的常驻线程（鲲鹏上为 191 个）。
+
+**两类输入，数据域严格分开：**
+
+| 实验组 | 配置说明 | 输入来源 | 数据域 |
+|---|---|---|---|
+| FP8 E4M3 | `--fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor`，例如鲲鹏服务器上已有的真实 `act_dump_fp8` 目录 | 传入的真实 FP8 E4M3 激活数据，脚本在 perf 前一次性拼接 / 截断并缓存 | 真实激活数据 |
+| FP8 E4M3（回退） | 未传 `--fp8-input` | 脚本在 perf 前离线生成的固定种子 E4M3 `gaussian` 文件，`SUMMARY.txt` 中标记 `smoke/fallback, not real activations` | 离线合成数据，只用于冒烟 |
+| BF16 | `--bf16-input <BF16 文件>`；未传时由脚本在 perf 前一次性离线生成并缓存固定种子 BF16 `gaussian` 文件 | 离线 BF16 二进制文件 | 离线合成数据（除非显式传入真实 BF16 文件） |
+| FP8 E5M2（可选） | `--include-e5m2` | 脚本离线生成的固定种子 E5M2 `gaussian` 文件 | 离线合成数据 |
+
+真实 FP8 E4M3 激活与离线合成的 BF16 输入属于不同数据域，分析时分别下结论，不把两者的差异直接归因于 dtype。
+
+**需要回答的分析问题：**
+
+1. **encode vs decode**：同一 dtype、算法、模式下，纯编码与纯解码的 cycles/byte、instr/byte、IPC 各是多少，差距来自指令数还是等待。
+2. **online vs reuse**：同一算法、dtype、phase 下，online 与 reuse 的编码 cycles/byte 差值，用于隔离直方图统计与建表的开销。
+3. **AdaCode vs PivCo**：同一 dtype、模式、phase 下两者的每字节开销与缓存、分支指标差异。
+4. **缓存与分支**：L1d 与 LLC 的 load 缺失率、分支预测失败率在哪些实验组偏高，1 MiB 与 8 MiB 之间是否有明显变化。
+5. **热点汇编**：Part C 按采样占比排序的逐行热点落在哪些指令和循环，是否充分使用 NEON，是否存在栈相对访存（可能的寄存器溢出）。
+6. **重点：PivCo 编码（BF16 与 FP8）**。PivCo-Huffman 压缩率高、解码也快，后续重点从微架构上优化 PivCo 的编码。需要分别看清 PivCo 编码开销落在哪一段：
+   - 直方图统计：运行时 ISA 输出中 `isa_pivco_prims` 标注 `histogram=scalar`；用 PivCo encode 的 online 与 reuse 差值隔离直方图统计与建表开销；
+   - 字节拆分与外围适配层：`native/src/pivco_bf16.cpp` / `native/src/pivco_fp8.cpp` 中的 `encode_impl`、`split_bf16_range` / `split_e4m3_range` / `split_e5m2_range` 等；
+   - 核心 NEON 编码函数：`slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon`（位于 `native/third_party/pivco_huffman/src/prims/`，已核对二进制中存在这三个独立符号）。
 
 对比维度以脚本实际支持的范围为准，见第 2 部分「二、脚本采集范围」。
 
 ### 二、代码版本
 
 - 分支：`feat/codec-bf16-fp8-pivco`。
-- 需要的版本：包含按架构区分的小张量并行阈值（`native/src/detail/parallel_threshold.hpp`，Linux / 鲲鹏-920 默认 `32 KiB`，Apple Silicon 为 `64 KiB`）与一键采集脚本 `scripts/profile_kunpeng_microarch.sh` 的最新提交。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
+- 需要的版本：包含 1T 纯编解码分相采集（`codec_bench_cli` 支持 `--phase`、`--no-verify`、`--input`，`scripts/profile_kunpeng_microarch.sh` 支持 `--fp8-input` / `--bf16-input`）以及 BF16 AdaCode 1T 路径不误建线程池修复的最新提交。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
 - 不要改用 `feat/ascend-mindspeed-mm-swapcore` 或其他分支。
 
 ```bash
@@ -36,21 +61,21 @@ git checkout feat/codec-bf16-fp8-pivco
 git pull --ff-only origin feat/codec-bf16-fp8-pivco
 git rev-parse HEAD
 git status --porcelain
-ls scripts/profile_kunpeng_microarch.sh native/src/detail/parallel_threshold.hpp
+ls scripts/profile_kunpeng_microarch.sh
+./native/build-kunpeng/codec_bench_cli --help 2>/dev/null | grep -- '--phase' || echo "rebuild needed"
 ```
 
-如果内网不能直接访问 GitHub，用已经包含该脚本的仓库副本，并在回传里写明实际 HEAD。
-
-如果当前版本是 `3bb0371`，且上面的 `git pull --ff-only` 失败，原因是该提交已被修订。确认没有需要保留的本地改动后，执行 `git fetch origin feat/codec-bf16-fp8-pivco`，再执行 `git reset --keep FETCH_HEAD` 切换到修订后的版本。
+如果内网不能直接访问 GitHub，用已经包含上述改动的仓库副本，并在回传里写明实际 HEAD。脚本启动时会检查 `codec_bench_cli --help` 是否包含 `--phase`，不包含则报错退出，此时需要按 Step 1 重新构建。
 
 ### 三、口径与输入约定
 
 - 压缩率唯一公式：`压缩率 = (1 - 压后大小 / 压前大小) × 100%`。压后大小是编码器输出的完整字节数，包含 header、码表、块表、payload、padding 和 raw fallback 头。无压缩为 `0.00%`，膨胀记负值。本次分析以吞吐和微架构计数为主；如需引用压缩率，按 `raw_bytes` 与 `comp_bytes` 用上述公式计算，不使用压前/压后倍率。
 - 吞吐 = `原始字节 / 中位数耗时`，单位 `MB/s`，按 `10^6` B/s，取 `codec_bench_cli` 输出的 `enc_mb_s` 与 `dec_mb_s`。加速比只用于吞吐或耗时。
-- 脚本只使用 `codec_bench_cli` 生成的合成 `gaussian` 分布，不读取真实激活文件。本文的微架构结论只适用于合成 `gaussian`，不要外推为真实激活的结论。
 - `online`：每次编码前统计直方图并现场确定编码参数或码表。`reuse`：复用已经算好的编码参数或码表，跳过重新统计和建表。
-- 线程：脚本只测 `1` 和 `4`。
-- `codec_bench_cli` 的 `--size` 只接受纯字节数（源码用 `std::stoull` 解析）。`--size 8K` 不会报错，但会被解析为 `8` 字节，必须写 `8192` 这样的字节数。脚本内部已按字节数传参。
+- 线程：脚本默认只测 `1`；加 `--include-4t` 时同时测 `4`。
+- `codec_bench_cli` 的 `--input` 只接受单个原始二进制文件，且要求同时指定单个 `--dtype`；`--size` 只接受纯字节数（源码用 `std::stoull` 解析），`--size 8K` 不会报错但会被解析为 `8` 字节。显式给出 `--size` 且文件更大时，只取文件前 `--size` 字节；文件小于 `--size` 时使用整个文件。脚本内部负责把目录输入整理成单个缓存文件，并按字节数传参。
+- `--phase encode`：只计时编码。`--phase decode`：先在计时循环外编码一次以得到压缩流，再只计时解码。`--phase both`（CLI 默认）：编码与解码都计时。
+- `--no-verify`：跳过解码结果与原始输入的逐字节比对，解码是否成功仍会检查。因此脚本输出中 `roundtrip=true` 只表示解码返回成功，不代表已做逐字节比对；正确性以 Step 2 的自检为准。
 
 ### 四、环境确认与构建
 
@@ -69,9 +94,12 @@ c++ --version
 nproc
 perf --version
 cat /proc/sys/kernel/perf_event_paranoid
+# 将 FP8_ROOT 换成服务器上 act_dump_fp8 所在的实际目录
+FP8_ROOT="<内网数据根目录>"
+ls -d "$FP8_ROOT"/act_dump_fp8
 ```
 
-预期 `uname -m` 为 `aarch64`。如果不是 aarch64，停止并回传，不要改编译选项去模拟 NEON。`perf`、`numactl` 不存在时不必安装，脚本会自动降级（见第 2 部分「三、权限与降级」）。
+预期 `uname -m` 为 `aarch64`。如果不是 aarch64，停止并回传，不要改编译选项去模拟 NEON。`perf`、`numactl` 不存在时不必安装，脚本会自动降级（见第 2 部分「三、权限与降级」）。最后一行用于确认真实 FP8 E4M3 激活目录的实际路径，路径以服务器实际为准。
 
 **Step 1：构建**
 
@@ -93,13 +121,24 @@ TEST_FP8_CODECS_BIN=$PWD/native/build-kunpeng/test_fp8_codecs python3 tests/test
 
 互操作脚本默认只查找 `native/build-arm64` 与 `native/build` 下的 `test_fp8_codecs`，鲲鹏构建目录是 `native/build-kunpeng`，因此用 `TEST_FP8_CODECS_BIN` 显式指定。
 
-抽查 ISA 与 roundtrip：
+抽查 ISA 与 roundtrip，并对 1T 的 encode / decode 分相做冒烟（不带 `--no-verify`，确认分相路径的 roundtrip）：
 
 ```bash
 ./native/build-kunpeng/codec_bench_cli \
-  --dtype all --algo all --mode all --threads 1,4 \
+  --dtype all --algo all --mode all --threads 1 \
   --size 1048576 --dist gaussian \
   --warmup 5 --repeats 30 --format csv
+
+for dt in bf16 e4m3; do
+  for algo in adacode pivco; do
+    for phase in encode decode; do
+      ./native/build-kunpeng/codec_bench_cli \
+        --dtype "$dt" --algo "$algo" --mode online --threads 1 \
+        --size 1048576 --dist gaussian --phase "$phase" \
+        --warmup 2 --repeats 5 --format csv
+    done
+  done
+done
 ```
 
 预期：
@@ -117,7 +156,7 @@ TEST_FP8_CODECS_BIN=$PWD/native/build-kunpeng/test_fp8_codecs python3 tests/test
 1. 不要修改 `native/src/`、`native/include/`、`native/third_party/pivco_huffman/`、`native/bench/codec_bench_cli.cpp` 或 `scripts/profile_kunpeng_microarch.sh`。失败时以文字形式复制粘贴原始报错输出并回传。
 2. 不要修改或覆盖 `benchmarks/neon_bf16_fp8_compare/`、`benchmarks/pivco_mt_opt_full_avx2/`、`docs/reports/fp8_adacode_intranet_results.md`、`docs/reports/fp8_adacode_intranet_handoff.md`。
 3. 压缩率一律按 `压缩率 = (1 - 压后大小 / 压前大小) × 100%` 报告，不要换算成倍率。
-4. 不要把合成 `gaussian` 的微架构结论当作真实激活的结论，也不要把其他平台的结果与鲲鹏结果放进同一张表。
+4. 不要把离线合成输入的微架构结论当作真实激活的结论；真实 FP8 E4M3 激活与离线合成 BF16 分开下结论；不要把其他平台的结果与鲲鹏结果放进同一张表。
 5. 对照表用「实验组」作行，带「配置说明」列，指标横排。
 6. 只回传文字内容，不回传文件、附件或压缩包。
 7. 回传时写明 PivCo 的核心熵编解码是官方原版纯 PH（vendor 自 `MarcinZukowski/pivco-huffman`，`PIVCO_FSE=OFF`），外围字节拆分与合并、容器、raw fallback 和 `WorkerPool` 是本仓库的适配层。
@@ -134,45 +173,96 @@ TEST_FP8_CODECS_BIN=$PWD/native/build-kunpeng/test_fp8_codecs python3 tests/test
 bash scripts/profile_kunpeng_microarch.sh --quick
 ```
 
-`--quick` 设置 `warmup=1`、`repeats=2`，Part A 只跑 1 MiB，并跳过 Part C 的 `perf record`。冒烟结果只用于确认流程，不用于瓶颈判断。
+`--quick` 设置 `warmup=1`、`repeats=5`，Part A 只跑 1 MiB，并跳过 Part C 的 `perf record`（Part C 改走静态反汇编）。冒烟结果只用于确认流程，不用于瓶颈判断。
 
-再做完整采集（默认读取 `native/build-kunpeng/codec_bench_cli`，输出到 `benchmarks/kunpeng_microarch_out/`，结束时在终端打印 `SUMMARY.txt`）：
-
-```bash
-bash scripts/profile_kunpeng_microarch.sh
-```
-
-显式指定目录的等价写法：
+再做完整采集。推荐传入真实 FP8 E4M3 激活目录（把 `FP8_ROOT` 换成服务器上的实际路径；`tensor` 与 `token` 是不同数据域，建议分别采集，用 `--out-dir` 分开输出）：
 
 ```bash
-bash scripts/profile_kunpeng_microarch.sh --build-dir native/build-kunpeng --out-dir benchmarks/kunpeng_microarch_out
+FP8_ROOT="<内网数据根目录>"
+bash scripts/profile_kunpeng_microarch.sh \
+  --build-dir native/build-kunpeng \
+  --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor \
+  --out-dir benchmarks/kunpeng_microarch_out_tensor
+
+bash scripts/profile_kunpeng_microarch.sh \
+  --build-dir native/build-kunpeng \
+  --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/token \
+  --out-dir benchmarks/kunpeng_microarch_out_token
 ```
 
-其他参数：
+如果已有离线 BF16 二进制文件，可同时传入：
 
-- `--warmup N`（默认 2）、`--repeats N`（默认 8）：覆盖 `codec_bench_cli` 的计时参数。增大 `repeats` 可以降低进程启动、合成数据生成等固定开销在 perf 计数中的占比。
-- `--skip-record`：只跳过 Part C 的 `perf record`，Part C 改用静态反汇编。
-- `--parse-perf FILE`：解析单个 `perf stat -x,` 输出文件并打印 JSON，用于检查解析是否正常。
-- `-h` 或 `--help`：打印用法。
-- 同名环境变量 `BUILD_DIR`、`OUT_DIR`、`WARMUP`、`REPEATS` 也可设置这些参数。
+```bash
+FP8_ROOT="<内网数据根目录>"
+BF16_FILE="<离线 BF16 文件路径>"
+bash scripts/profile_kunpeng_microarch.sh \
+  --build-dir native/build-kunpeng \
+  --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor \
+  --bf16-input "$BF16_FILE"
+```
 
-`benchmarks/kunpeng_microarch_out/` 是采集产物目录，仅供在鲲鹏上本地查看和复制文字，不回传该目录，也不需要纳入版本管理。
+不传 `--fp8-input` 时脚本会离线生成 E4M3 合成输入，只适合冒烟，不作为真实激活结论。脚本结束时在终端打印 `SUMMARY.txt`。
 
-### 二、脚本采集范围
+可选扩展参数（不影响 1T 主线）：
+
+```bash
+FP8_ROOT="<内网数据根目录>"
+bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-e5m2
+bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-4t
+bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-numa
+```
+
+参数一览：
+
+| 实验组 | 配置说明 | 默认值 | 作用 |
+|---|---|---|---|
+| `--build-dir DIR` | 构建目录，也可用环境变量 `BUILD_DIR` | `native/build-kunpeng` | 查找 `codec_bench_cli` |
+| `--out-dir DIR` | 输出目录，也可用环境变量 `OUT_DIR` | `benchmarks/kunpeng_microarch_out` | 存放 `SUMMARY.txt`、`inputs/` 与各 Part 产物 |
+| `--warmup N` | 也可用环境变量 `WARMUP` | `2` | 传给 `codec_bench_cli --warmup` |
+| `--repeats N` | 也可用环境变量 `REPEATS` | `50` | 传给 `codec_bench_cli --repeats` |
+| `--quick` | 冒烟 | 关闭 | `warmup=1`、`repeats=5`，Part A 只跑 1 MiB，跳过 `perf record` |
+| `--skip-record` | 跳过采样 | 关闭 | 只跳过 Part C 的 `perf record`，Part C 改用静态反汇编 |
+| `--bf16-input FILE` | BF16 原始二进制文件 | 空 | 为空时离线生成固定种子 BF16 `gaussian` 8 MiB 文件 |
+| `--fp8-input FILE\|DIR` | E4M3 原始二进制文件，或含 `*.fp8` 的目录 | 空 | 为空时离线生成固定种子 E4M3 `gaussian` 8 MiB 文件（仅冒烟） |
+| `--include-e5m2` | 可选 | 关闭 | 追加离线生成的 E5M2 输入 |
+| `--include-4t` | 可选 | 关闭 | Part A 同时跑 4T |
+| `--include-numa` | 可选 | 关闭 | 运行 Part B NUMA / 绑核对照（4T，8 MiB） |
+| `--parse-perf FILE` | 自检 | 无 | 解析单个 `perf stat -x,` 输出并打印 JSON |
+| `-h` / `--help` | 用法 | 无 | 打印用法 |
+
+`benchmarks/kunpeng_microarch_out*/` 是采集产物目录，仅供在鲲鹏上本地查看和复制文字，不回传该目录，也不需要纳入版本管理。
+
+### 二、输入准备机制
+
+输入在任何 perf 运行之前一次性准备，写入 `<out-dir>/inputs/`，来源写入 `SUMMARY.txt` 头部的 `bf16_input=`、`fp8_input=`（以及可选的 `e5m2_input=`）：
+
+- **`--bf16-input FILE`**：必须是文件，否则报错退出。复制文件前最多 8 MiB 到 `inputs/bf16_from_file.bin`，长度为奇数时去掉最后一个字节。未传时生成 `inputs/bf16_offline_gaussian_8mib.bin`（固定种子 `gaussian`，8 MiB）。
+- **`--fp8-input FILE`**：复制文件前最多 8 MiB 到 `inputs/e4m3_from_file.bin`。
+- **`--fp8-input DIR`**：递归收集目录下所有 `*.fp8` 文件，按完整路径排序后依次拼接，最多 8 MiB，写入 `inputs/e4m3_from_dir.bin`。如果传入的目录同时包含 `tensor/` 与 `token/`，两者会被拼进同一个输入，因此建议分别传入 `tensor` 与 `token` 子目录。
+- **未传 `--fp8-input`**：生成 `inputs/e4m3_offline_gaussian_8mib.bin`，标记为 `smoke/fallback, not real activations`。
+- 缓存文件小于 8 MiB 时不会补齐。`codec_bench_cli` 在文件小于 `--size` 时使用整个文件，因此 1 MiB 与 8 MiB 两档的实际 `raw_bytes` 可能相同或都小于标称尺寸；以 Part A「配置说明」列中 `bytes=<次数>x<raw_bytes>` 的 `raw_bytes` 为准。回传时抄录 `bf16_input=` 与 `fp8_input=` 两行，确认输入来源和实际字节数。
+
+### 三、脚本采集范围
 
 | 实验组 | 配置说明 | 采集内容 | 输出位置 |
 |---|---|---|---|
-| Part A 计数与计时 | 合成 gaussian；1 MiB 与 8 MiB（`--quick` 只跑 1 MiB）；BF16 / E4M3FN / E5M2 × AdaCode / PivCo × online / reuse × 1T / 4T；完整采集共 48 组 | `perf stat` 计数与 `codec_bench_cli` 吞吐 | `SUMMARY.txt` 的 Part A 段、`part_a_summary.md`、`part_a_summary.csv`、`part_a/` |
-| Part B NUMA 绑核 | 合成 gaussian；8 MiB；4T；BF16 / E4M3FN × AdaCode / PivCo × online / reuse；默认调度与一种绑核方式对照 | `codec_bench_cli` 吞吐及绑核相对默认的吞吐比 | `SUMMARY.txt` 的 Part B 段、`part_b_summary.md`、`part_b/` |
-| Part C 热点与反汇编 | 合成 gaussian；8 MiB；1T；online；BF16 AdaCode、E4M3FN AdaCode、E4M3FN PivCo | `perf record` / `perf report` 热点、`perf annotate` 或静态反汇编的指令统计 | `SUMMARY.txt` 的 Part C 段、`part_c/` |
+| Part A 计数与计时（默认） | 离线输入；1 MiB 与 8 MiB（`--quick` 只跑 1 MiB）；BF16 / E4M3 × AdaCode / PivCo × online / reuse × 1T × encode / decode；默认共 32 组 | `perf stat` 计数、脚本墙钟 `elapsed s` 与 `codec_bench_cli` 分相吞吐 | `SUMMARY.txt` 的 Part A 段、`part_a_summary.md`、`part_a_summary.csv`、`part_a/` |
+| Part A 可选扩展 | `--include-e5m2` 追加 E5M2；`--include-4t` 追加 4T | 同上 | 同上 |
+| Part B NUMA 绑核（默认跳过） | 仅 `--include-numa` 时运行；8 MiB；4T；`--phase both`；BF16 / E4M3 × AdaCode / PivCo × online / reuse；默认调度与一种绑核方式对照 | `codec_bench_cli` 吞吐及绑核相对默认的吞吐比 | `SUMMARY.txt` 的 Part B 段、`part_b_summary.md`、`part_b/` |
+| Part C 热点与反汇编 | 离线输入；8 MiB；1T；BF16 AdaCode、E4M3 AdaCode、E4M3 PivCo、BF16 PivCo 的 online encode 与 online decode，加上 BF16 PivCo、E4M3 PivCo 的 reuse encode，共 10 个标签 | `perf record` / `perf report` 热点、按采样占比排序的 `perf annotate` 逐行热点，或静态反汇编的指令统计 | `SUMMARY.txt` 的 Part C 段、`part_c/` |
 
 说明：
 
-- Part B 不含 E5M2，也不采集 perf 计数。绑核方式优先 `numactl --cpunodebind=0 --membind=0`；`numactl` 不可用时退回 `taskset -c 0-3`；两者都不可用时 Part B 记为跳过。
-- Part C 不含 BF16 PivCo、E5M2 和 reuse。`perf record` 可用时，对每个标签取 `perf report` 中占比最高的 2 个符号做 `perf annotate` 并统计；不可用或被跳过时，对预设符号做静态反汇编：BF16 AdaCode 为 `compute_exponent_histogram`，E4M3FN AdaCode 为 `encode_block_fused` 与 `adacode_fp8` 的 `decode_impl`，E4M3FN PivCo 为 `pivco_fp8` 的 `encode_impl` 与 `decode_impl`。
-- 脚本不支持 `--input`，因此不能直接对真实激活文件采集。
+- Part A 每次调用都带 `--input <缓存文件> --phase <encode|decode> --no-verify`。
+- Part B 默认跳过，`SUMMARY.txt` 中写 `skipped: pass --include-numa ...`。运行时绑核方式优先 `numactl --cpunodebind=0 --membind=0`；`numactl` 不可用时退回 `taskset -c 0-3`；两者都不可用时 Part B 记为跳过。Part B 不含 E5M2，不采集 perf 计数，且使用 `--phase both`、不做 `--no-verify`。
+- Part C 的 10 个标签：`BF16_AdaCode_online_encode`、`BF16_AdaCode_online_decode`、`E4M3FN_AdaCode_online_encode`、`E4M3FN_AdaCode_online_decode`、`E4M3FN_PivCo_online_encode`、`E4M3FN_PivCo_online_decode`、`BF16_PivCo_online_encode`、`BF16_PivCo_online_decode`、`BF16_PivCo_reuse_encode`、`E4M3FN_PivCo_reuse_encode`。reuse 标签只跑 encode，便于用 online 与 reuse 对照隔离不含直方图统计的 PivCo 编码热点。Part C 不含 E5M2、AdaCode reuse 和 4T。`perf record` 可用且未使用 `--quick` / `--skip-record` 时，对每个标签：
+  1. `perf report --stdio --no-children --percent-limit 0.5`，在 `SUMMARY.txt` 中列出前 14 行；
+  2. 过滤掉 `main`、`mt19937`、libc / libstdc++、内核、`memcpy`、内存分配、`std::`、pthread 等非 codec 符号，只保留符号名匹配 `act_codec::`、`slot_enc_`、`part_full_`、`merge_vec_`、`pivco`、`huff` 的符号，按 self 采样占比取前 3 个；
+  3. 对这 3 个符号做 `perf annotate`，输出该符号的指令数、采样占比合计、NEON / 访存 / 栈相对访存条数，再按采样占比从高到低列出最多 8 条热点指令（`hot insn`），以及按循环内采样占比合计排序的最多 3 个内层循环（`hot loop`，含 `insns`、`neon`、`scalar`、`mem`、`stack([sp]/[x29])`）。
+- `perf record` 不可用或被跳过时，Part C 对预设符号做静态反汇编：BF16 AdaCode encode 为 `compute_exponent_histogram` 与 `encode`，BF16 AdaCode decode 为 `decode_parallel` 与 `dispatch_decode_block_range`，E4M3 AdaCode encode 为 `encode_block_fused`，E4M3 AdaCode decode 为 `adacode_fp8` 的 `decode_impl`，BF16 PivCo online encode 为 `pivco_bf16` 的 `compute_exponent_histogram` 与 `encode_impl`，BF16 PivCo decode 为 `pivco_bf16` 的 `decode_impl`，BF16 PivCo reuse encode 为 `pivco_bf16` 的 `encode_impl` 加 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon`，E4M3 PivCo online encode 为 `pivco_fp8` 的 `encode_impl`，E4M3 PivCo decode 为 `pivco_fp8` 的 `decode_impl`，E4M3 PivCo reuse encode 为 `pivco_fp8` 的 `encode_impl` 加 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon`。静态反汇编按符号整体和最多 3 个最大内层循环统计，没有采样占比；三个 PivCo NEON 编码函数只在两个 PivCo reuse encode 标签中单独列出。
+- Part C 的热点与汇编统计全部写入 `SUMMARY.txt`，可随纯文本一起回传。
 
-### 三、权限与降级
+### 四、权限与降级
 
 脚本启动时自动探测 `perf`、`/proc/sys/kernel/perf_event_paranoid`、`numactl`、`taskset` 和反汇编工具，权限受限时自动降级，不会中途退出：
 
@@ -182,36 +272,55 @@ bash scripts/profile_kunpeng_microarch.sh --build-dir native/build-kunpeng --out
 | perf 用户态模式 | 完整事件不可用，`:u` 事件可用 | `mode=user`，事件带 `:u`；`perf record` 使用 `-e cycles:u` | 计数只含用户态，不含内核态 |
 | 无 perf | 没有 `perf`，或事件均不可用 | `mode=none`，只做计时与反汇编 | Part A 的 perf 指标为 `N/A`，Part C 走静态反汇编 |
 | 单个事件不可用 | 某个事件探测失败 | 该事件标记 `unavailable`，其余事件照常采集 | 对应列为 `N/A` |
-| 无绑核工具 | `numactl` 与 `taskset` 都不可用 | Part B 跳过 | 无法判断 NUMA 影响 |
+| 分支事件回退 | `branches` 或 `branch-misses` 不可用 | 分别改用 `br_retired` 或 `br_mis_pred`，成功时标记 `ok(fallback)` | `branch miss %` 按实际命中的事件计算 |
+| 无绑核工具 | `numactl` 与 `taskset` 都不可用 | `--include-numa` 时 Part B 跳过 | 无法判断 NUMA 影响 |
 
-`context-switches` 与 `cpu-migrations` 是软件事件，始终不带 `:u` 后缀。回传时写明 `SUMMARY.txt` 头部的 `perf: present=... paranoid=... mode=...` 与各事件状态。
+`context-switches` 与 `cpu-migrations` 是软件事件，始终不带 `:u` 后缀。`elapsed s` 是脚本在每次调用前后用 `python3 time.perf_counter()` 测得的墙钟时间，不依赖 perf 的 elapsed 行。回传时写明 `SUMMARY.txt` 头部的 `perf: present=... paranoid=... mode=...` 与各事件状态，特别是分支事件实际命中的是 `branches` / `branch-misses` 还是 `br_retired` / `br_mis_pred`。
 
-### 四、计数口径
+### 五、计数口径
 
-- `codec_bench_cli` 没有只编码或只解码的开关。一次调用（单个 dtype / algo / mode / threads）先做 `warmup` 次编码加解码，再做 `repeats` 次编码，再做 `repeats` 次解码。因此 perf 覆盖的编解码调用数为 `2 × (warmup + repeats)`，`bytes_processed = 2 × (warmup + repeats) × raw_bytes`。
-- `cycles/byte` 与 `instr/byte` 以 `bytes_processed` 为分母，是**编码与解码合并**后的每字节开销，不能拆成单独的编码或解码开销。编码与解码的差异要结合 `enc MB/s` 与 `dec MB/s` 判断。
-- perf 计数覆盖整个进程，包含进程启动、合成数据生成，以及 reuse 模式下的参数准备；`repeats` 越大，这部分固定开销的占比越小。
-- `IPC = instructions / cycles`；`L1d miss % = L1-dcache-load-misses / L1-dcache-loads`；`LLC miss % = LLC-load-misses / LLC-loads`；`branch miss % = branch-misses / branches`。
-- 4T 的 perf 计数是进程内所有线程的合计。
-- `enc MB/s` 与 `dec MB/s` 是 `codec_bench_cli` 自身的中位数吞吐。脚本默认的 `warmup=2`、`repeats=8` 与常规基准的 `--warmup 5 --repeats 30` 不同，微架构采集中的吞吐只用于本次采集内部对照。
+- `phase=encode` 或 `phase=decode`：该 phase 共执行 `warmup + repeats` 次调用，`bytes_processed = (warmup + repeats) × raw_bytes`。默认 `warmup=2`、`repeats=50`，即 `52 × raw_bytes`。
+- `phase=decode` 会在计时循环外额外编码一次以得到压缩流，这一次编码的开销包含在 perf 计数中，但不计入分母，占比约为 `1 / (warmup + repeats)`，默认参数下小于 `2%`。因此 decode 行的 cycles/byte 会略偏高，比较 encode 与 decode 时留意这一点。
+- `phase=both`（仅 Part B 使用）：`bytes_processed = 2 × (warmup + repeats) × raw_bytes`。
+- `cycles/byte` 与 `instr/byte` 以 `bytes_processed` 为分母，encode 行与 decode 行分别是纯编码、纯解码的每字节开销。
+- perf 计数覆盖整个进程，包含进程启动、读取离线输入文件，以及 reuse 模式下的参数准备；`repeats` 越大，这部分固定开销的占比越小。
+- `IPC = instructions / cycles`；`L1d miss % = L1-dcache-load-misses / L1-dcache-loads`；`LLC miss % = LLC-load-misses / LLC-loads`；`branch miss % = branch-misses / branches`（或回退事件 `br_mis_pred / br_retired`）。
+- `enc MB/s` 与 `dec MB/s` 是 `codec_bench_cli` 自身的中位数吞吐；encode 行的 `dec MB/s` 与 decode 行的 `enc MB/s` 显示为 `-`。脚本默认的 `warmup=2`、`repeats=50` 与常规基准的 `--warmup 5 --repeats 30` 不同，微架构采集中的吞吐只用于本次采集内部对照。
+- Part A「配置说明」列固定写 `offline input`，不区分真实与合成输入；输入来源以 `SUMMARY.txt` 头部的 `bf16_input=` / `fp8_input=` 为准。
 
 ---
 
 ## 第 3 部分：瓶颈判断与优化方向
 
-以下判断都是**分析建议**：以同一张表内实验组之间的相对比较为依据，不设固定阈值。给出结论时写明比较的是哪两个实验组、哪个指标更高或更低。
+以下判断都是**分析建议**：以同一张表内实验组之间的相对比较为依据，不设固定阈值。给出结论时写明比较的是哪两个实验组、哪个指标更高或更低。所有比较都在同一 phase、同一数据域内进行。
 
-### 一、cycles/byte 与 IPC（Part A）
+### 一、encode vs decode（Part A）
 
-- **采集什么**：`cycles/byte`、`instr/byte`、`IPC`，以及 `enc MB/s`、`dec MB/s`。
+- **采集什么**：同一 dtype、算法、模式、尺寸下，`encode` 行与 `decode` 行的 `cycles/byte`、`instr/byte`、`IPC`，以及 `enc MB/s`、`dec MB/s`。
 - **如何判断**：
-  - 同一 dtype、模式、线程数下比较 AdaCode 与 PivCo。若一方 `cycles/byte` 更高，再看是 `instr/byte` 更高（执行的指令更多），还是 `IPC` 更低（指令更多时间在等待，例如访存、分支或依赖）。
-  - 同一算法下比较 online 与 reuse。两者 `cycles/byte` 的差距反映直方图统计与建表在合并计数中的占比；reuse 的解码路径与 online 相同，因此差距主要来自编码侧。
-  - 比较 1 MiB 与 8 MiB 的同一实验组。若 8 MiB 的 `cycles/byte` 明显更高，结合 LLC miss % 判断是否与缓存容量有关。
-  - `IPC` 低且 `L1d miss %`、`LLC miss %` 或 `branch miss %` 同时偏高时，优先按对应小节继续定位。
-- **优化方向**：`instr/byte` 偏高的一侧，优先减少每字节的指令数，例如合并遍历、减少中间缓冲的读写、把标量循环改为向量化；`IPC` 偏低的一侧，优先减少访存等待、分支失败或循环内依赖。
+  - 若 encode 的 `cycles/byte` 明显高于 decode，再看是 `instr/byte` 更高（编码执行的指令更多），还是 `IPC` 更低（编码更多时间在等待）。
+  - encode 的 `IPC` 偏低且 `L1d miss %`、`LLC miss %` 或 `branch miss %` 同时偏高时，按第三、四小节继续定位。
+  - decode 行含一次未计入分母的预编码，差距很小时不要据此下结论。
+- **优化方向**：编码侧 `instr/byte` 偏高时，优先减少编码每字节的指令数，例如合并遍历、减少中间缓冲读写、向量化；`IPC` 偏低时，优先减少访存等待、分支失败或循环内依赖。
 
-### 二、L1d 与 LLC 缓存缺失（Part A）
+### 二、online vs reuse（Part A）
+
+- **采集什么**：同一 dtype、算法、尺寸下，encode 行的 online 与 reuse 的 `cycles/byte`、`instr/byte`、`enc MB/s`。
+- **如何判断**：
+  - reuse 跳过重新统计直方图和建表，因此 encode 的 online 与 reuse 差值可以直接隔离直方图统计与建表的开销。
+  - 解码路径不依赖 online / reuse，decode 行两者应接近；若 decode 行差异明显，先检查是否有机器负载波动。
+- **优化方向**：online 与 reuse 的编码差距较大时，优先优化直方图统计与建表；差距较小时，编码瓶颈在直方图之后的编码主体。
+
+### 三、AdaCode vs PivCo，以及 BF16 与 E4M3（Part A）
+
+- **采集什么**：同一 dtype、模式、尺寸、phase 下 AdaCode 与 PivCo 的 `cycles/byte`、`instr/byte`、`IPC`、缓存与分支指标。
+- **如何判断**：
+  - 若一方 `cycles/byte` 更高，再区分是 `instr/byte` 更高还是 `IPC` 更低。
+  - 比较 1 MiB 与 8 MiB 的同一实验组。若 8 MiB 的 `cycles/byte` 明显更高，结合 LLC miss % 判断是否与缓存容量有关。
+  - BF16 输入为离线合成数据，E4M3 在传入 `--fp8-input` 时为真实激活数据，两者数据域不同。BF16 与 E4M3 的差异只能作为参考，不能直接归因于 dtype；E4M3 为回退合成输入时，在结论中注明。
+- **优化方向**：按 cycles/byte 差距的来源（指令数或等待）选择减少指令或减少等待的方向。
+
+### 四、L1d 与 LLC 缓存缺失（Part A）
 
 - **采集什么**：`L1d miss %`、`LLC miss %`。
 - **如何判断**：
@@ -220,94 +329,80 @@ bash scripts/profile_kunpeng_microarch.sh --build-dir native/build-kunpeng --out
   - 缓存缺失率偏高且 `IPC` 偏低时，访存更可能是主要瓶颈。
 - **优化方向**：减少对同一数据的重复遍历；让拆分、编码、合并尽量在同一块数据仍在缓存时完成；对大输入考虑分块处理，使工作集留在缓存内；检查中间缓冲的大小与访问顺序。
 
-### 三、分支预测失败（Part A）
+### 五、分支预测失败（Part A）
 
-- **采集什么**：`branch miss %`。
+- **采集什么**：`branch miss %`，以及头部记录的分支事件实际名称。
 - **如何判断**：
-  - 比较 AdaCode 与 PivCo、BF16 与 FP8、online 与 reuse。`branch miss %` 偏高的实验组，结合 Part C 热点函数中的内层循环，看是否存在依赖数据的条件分支（例如异常值处理、变长码判断、逐符号分支）。
+  - 在同一 phase 下比较 AdaCode 与 PivCo、online 与 reuse、encode 与 decode。`branch miss %` 偏高的实验组，结合 Part C 热点指令与热点循环，看是否存在依赖数据的条件分支（例如异常值处理、变长码判断、逐符号分支）。
   - `branch miss %` 偏高且 `IPC` 偏低时，分支失败更可能是主要瓶颈之一。
 - **优化方向**：把数据相关分支改为无分支的选择或查表；把异常值处理移出主循环，单独处理；对可预测的循环结构保持简单。
 
-### 四、1T 与 4T（Part A）
+### 六、重点：PivCo 编码（BF16 与 FP8）
 
-- **采集什么**：同一 dtype、算法、模式、尺寸下 1T 与 4T 的 `enc MB/s`、`dec MB/s`、`cycles/byte`、`IPC`、`ctx-switch`、`cpu-migr`。
+后续优化重点是 PivCo 的编码。按以下三段拆解 PivCo encode 的开销：
+
+| 实验组 | 配置说明 | 主要依据 | 观察内容 | 优化方向 |
+|---|---|---|---|---|
+| PivCo 直方图统计与建表 | Part A，PivCo encode 行，online 与 reuse 对照，BF16 与 E4M3 分别看 | online 与 reuse 的 encode `cycles/byte`、`instr/byte` 差值 | `isa_pivco_prims` 为 `neon (histogram=scalar)`，直方图为标量实现；差值越大，直方图统计与建表占比越高 | 直方图向量化、减少直方图的多次遍历与合并 |
+| PivCo 字节拆分与外围适配层 | Part C，`BF16_PivCo_online_encode`、`E4M3FN_PivCo_online_encode` 及对应的 reuse encode 标签 | `pivco_fp8` `encode_impl` 及其调用的拆分函数的采样占比与热点指令 | `native/src/pivco_fp8.cpp` / `native/src/pivco_bf16.cpp` 中 `encode_impl`、`split_e4m3_range` / `split_e5m2_range` / `split_bf16_range` 的开销 | 合并拆分与后续编码的遍历、减少中间缓冲读写 |
+| PivCo 核心 NEON 编码 | Part C，BF16 与 E4M3 的 PivCo online encode 与 reuse encode 标签；静态反汇编回退时看 reuse encode 标签 | `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon` 的 self 采样占比与 `hot insn` / `hot loop` | 核心 PH 编码原语的热点指令、NEON 利用情况、访存与栈相对访存 | 针对热点指令减少访存、分支或依赖 |
+
+- **直方图**：PivCo encode 的 online 行包含直方图统计与建表，reuse 行复用已有参数。两者 encode `cycles/byte` 的差值就是直方图统计与建表的每字节开销估计。BF16 与 E4M3 分别计算。
+- **字节拆分与外围适配层**：Part C 的 BF16 / E4M3 PivCo encode 标签中，若 `pivco_bf16` / `pivco_fp8` 的 `encode_impl` 或拆分相关符号进入前 3 个 codec 热点，查看其 `hot insn` 与 `hot loop`，判断拆分是否以标量访存为主。
+- **核心 NEON 编码函数**：`slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon` 在二进制中是独立的本地符号，且符号名匹配 Part C 的 codec 过滤规则。`perf record` 可用时，如果它们进入该标签 self 采样占比前 3 的 codec 符号，`SUMMARY.txt` 会给出其 annotate 逐行热点；如果没有进入前 3，说明在该标签中它们的 self 占比低于列出的符号，此时以前 3 个符号为准。
+- **online 与 reuse 对照**：reuse encode 跳过直方图统计与建表，因此对比同一 dtype 的 PivCo online encode 与 reuse encode 标签，可以看出直方图统计与建表相关符号在 online 编码中的占比；reuse encode 标签中的热点更集中在字节拆分、外围适配层和核心 NEON 编码函数。
+- **静态反汇编回退**：`perf record` 不可用或被跳过时，`BF16_PivCo_reuse_encode` 与 `E4M3FN_PivCo_reuse_encode` 会单独列出 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon` 的指令统计，可据此查看这三个函数的 NEON、访存与栈相对访存条数；online encode 标签的静态回退不单独列出这三个函数。
+
+### 七、热点汇编中的向量化与寄存器溢出（Part C）
+
+- **采集什么**：`perf report` 热点（可用时），过滤非 codec 符号后按 self 采样占比排序的前 3 个 codec 符号，以及它们的 `hot insn`（按采样占比排序的最多 8 条指令）和 `hot loop`（按循环采样占比排序的最多 3 个内层循环）。静态反汇编回退时为预设符号整体和最多 3 个最大内层循环的统计。
 - **如何判断**：
-  - 用 4T 与 1T 的吞吐比较扩展情况（吞吐加速比只用于吞吐）。
-  - 4T 的 `cycles/byte` 是所有线程合计的 cycles 除以字节数。若 4T 的 `cycles/byte` 明显高于 1T，而吞吐提升有限，说明并行带来了额外的 cycles 开销，例如线程唤醒、等待或同步。
-  - `ctx-switch` 或 `cpu-migr` 在 4T 明显高于 1T 时，说明线程调度或迁移较多；`cpu-migr` 较多时结合 Part B 判断是否跨 NUMA。
-- **优化方向**：减少每次调用的线程唤醒与汇合次数；让分段粒度更均匀，减少线程间等待；必要时固定线程与内存的 NUMA 位置。
+  - **热点定位**：先看 `hot insn` 中采样占比最高的指令属于哪个符号、是计算、访存还是分支，再看 `hot loop` 中采样占比最高的循环。encode 与 decode 标签分开看。
+  - **向量化**：看热点循环的 `neon` 与 `scalar` 占比。热点循环几乎全是 `scalar` 时，该循环没有向量化，是向量化优化的候选；`neon` 占比较高时，重点转向访存与依赖。
+  - **寄存器溢出**：看热点循环中的 `stack([sp]/[x29])`。循环里出现栈相对访存，可能是寄存器溢出，也可能是有意放在栈上的数据；函数入口和出口的保存与恢复也会产生栈相对的 `ldp/stp`，因此以**内层循环**内的计数为准。脚本注明：直方图放在栈上的计数表属于有意的栈访问，不一定是寄存器溢出。需要确认时，在鲲鹏上本地打开 `part_c/` 下对应的 `annotate` 或 `disasm` 文件，查看这些栈访问是否位于循环体内、是否在反复读写同一变量；如有必要，只复制粘贴相关的少量汇编指令。
+  - **访存密度**：热点循环的 `mem` 相对 `insns` 偏高时，说明循环以访存为主，结合 Part A 同一 phase 的缓存缺失率判断。
+- **优化方向**：对标量热点循环做 NEON 向量化；对热点循环中的溢出，减少同时活跃的变量、拆分过大的循环体或调整内联，降低寄存器压力；对访存密集的循环，减少重复加载与存储。
 
-### 五、NUMA 与绑核（Part B）
-
-- **采集什么**：8 MiB 4T 下默认调度与绑核方式的 `enc MB/s`、`dec MB/s`，以及绑核相对默认的吞吐比。
-- **如何判断**：
-  - 绑核后吞吐明显高于默认调度，说明默认调度下存在跨 NUMA 访存或线程迁移的损失。
-  - 绑核后吞吐与默认调度接近，说明 NUMA 放置不是主要瓶颈。
-  - 绑核后吞吐低于默认调度时，先确认绑核方式（`numactl-node0` 或 `taskset-0-3`）与节点负载，再重复采集。
-  - 结合 `environment.txt` 中的 `numactl -H` 输出确认 NUMA 节点与 CPU 的对应关系，并结合 Part A 4T 的 `cpu-migr`。
-- **优化方向**：在调用侧把编解码线程与输入、输出缓冲绑定到同一 NUMA 节点；首次分配缓冲的线程与后续使用线程保持在同一节点；必要时按 NUMA 节点划分并行任务。
-
-### 六、汇编中的向量化与寄存器溢出（Part C）
-
-- **采集什么**：`perf report` 热点（可用时），以及 `spill_scan.txt` 中每个符号整体和最多 3 个最大内层循环的统计：`insns`、`neon`、`scalar`、`mem`、`stack([sp]/[x29])`、`(ldp/stp=...)`，循环行另有 `branches`。
-- **如何判断**：
-  - **向量化**：看内层循环的 `neon` 与 `scalar` 占比。内层循环几乎全是 `scalar` 时，该循环没有向量化，是向量化优化的候选；`neon` 占比较高时，重点转向访存与依赖。
-  - **寄存器溢出**：看内层循环中的 `stack([sp]/[x29])`。内层循环里出现栈相对访存，可能是寄存器溢出，也可能是有意放在栈上的数据；函数入口和出口的保存与恢复也会产生栈相对的 `ldp/stp`，因此以**内层循环**内的计数为准。脚本注明：直方图放在栈上的计数表属于有意的栈访问，不一定是寄存器溢出。需要确认时，在鲲鹏上本地打开 `part_c/` 下对应的 `annotate` 或 `disasm` 文件，查看这些栈访问是否位于循环体内、是否在反复读写同一变量；如有必要，只复制粘贴相关的少量汇编指令。
-  - **访存密度**：内层循环的 `mem` 相对 `insns` 偏高时，说明循环以访存为主，结合 Part A 的缓存缺失率判断。
-- **优化方向**：对标量内层循环做 NEON 向量化；对内层循环中的溢出，减少同时活跃的变量、拆分过大的循环体或调整内联，降低寄存器压力；对访存密集的循环，减少重复加载与存储。
-
-### 七、从瓶颈到优化方向的归纳
+### 八、从瓶颈到优化方向的归纳
 
 回传时按实验组归纳，每个结论写明依据的指标和对照的实验组：
 
 | 实验组 | 配置说明 | 主要依据 | 可能的瓶颈 | 优化方向 |
 |---|---|---|---|---|
-| 指令数偏多 | Part A，同一对照下 cycles/byte 与 instr/byte 同时偏高 | cycles/byte、instr/byte | 每字节执行指令多 | 合并遍历、减少中间缓冲读写、向量化 |
-| 等待偏多 | Part A，cycles/byte 偏高而 IPC 偏低 | IPC 及缓存、分支指标 | 访存、分支或依赖导致等待 | 按缓存、分支小节继续定位 |
+| 指令数偏多 | Part A，同一 phase 的对照下 cycles/byte 与 instr/byte 同时偏高 | cycles/byte、instr/byte | 每字节执行指令多 | 合并遍历、减少中间缓冲读写、向量化 |
+| 等待偏多 | Part A，同一 phase 下 cycles/byte 偏高而 IPC 偏低 | IPC 及缓存、分支指标 | 访存、分支或依赖导致等待 | 按缓存、分支小节继续定位 |
+| 直方图开销偏大 | Part A，PivCo encode 的 online 明显高于 reuse | online 与 reuse 的 encode cycles/byte 差值 | 标量直方图统计与建表 | 直方图向量化、减少遍历 |
 | 缓存局部性差 | Part A，L1d 或 LLC miss % 偏高 | L1d miss %、LLC miss %，1 MiB 与 8 MiB 对比 | 重复遍历或工作集超出缓存 | 减少重复遍历、分块、调整缓冲布局 |
-| 分支失败偏多 | Part A，branch miss % 偏高 | branch miss %，Part C 内层循环 branches | 数据相关分支 | 无分支选择、异常值移出主循环 |
-| 并行开销偏大 | Part A，4T 相对 1T 吞吐提升有限且 cycles/byte 上升 | 4T/1T 吞吐、cycles/byte、ctx-switch、cpu-migr | 唤醒、同步、迁移 | 减少唤醒与汇合、均衡分段 |
-| NUMA 放置不佳 | Part B，绑核后吞吐明显高于默认 | 绑核/默认吞吐比、cpu-migr | 跨 NUMA 访存 | 线程与缓冲绑定同一 NUMA 节点 |
-| 标量内层循环 | Part C，内层循环 neon 占比低 | neon、scalar | 未向量化 | NEON 向量化 |
-| 内层循环栈访问 | Part C，内层循环 stack 计数偏高 | stack([sp]/[x29])，核对反汇编 | 可能的寄存器溢出 | 降低寄存器压力、拆分循环体 |
+| 分支失败偏多 | Part A，branch miss % 偏高 | branch miss %，Part C 热点循环 | 数据相关分支 | 无分支选择、异常值移出主循环 |
+| 标量热点循环 | Part C，热点循环 neon 占比低 | neon、scalar | 未向量化 | NEON 向量化 |
+| 热点循环栈访问 | Part C，热点循环 stack 计数偏高 | stack([sp]/[x29])，核对反汇编 | 可能的寄存器溢出 | 降低寄存器压力、拆分循环体 |
 
-### 八、可选：小张量并行阈值确认
+### 九、可选：4T、NUMA 与小张量并行阈值
 
-鲲鹏-920 默认并行阈值为 `32 KiB`：输入 `< 32 KiB` 走单线程，`>= 32 KiB` 才并行；该默认值对应用户实测的 4T 交叉点 16–32 KiB。Apple Silicon 为 `64 KiB`。如需再次确认，可用以下命令覆盖边界尺寸 `8 KiB / 16 KiB / 32 KiB / 64 KiB`，`--size` 必须写字节数：
+以下内容不属于本次 1T 主线，只在需要时执行：
 
-```bash
-for size in 8192 16384 32768 65536; do
-  ./native/build-kunpeng/codec_bench_cli \
-    --dtype all --algo all --mode all --threads 1,4 \
-    --size "$size" --dist gaussian \
-    --warmup 5 --repeats 30 --format csv
-done
-```
-
-此项为可选项，不影响微架构采集主线。
+- `--include-4t`：Part A 追加 4T 分相结果，可比较 4T 相对 1T 的吞吐、cycles/byte、`ctx-switch` 与 `cpu-migr`。
+- `--include-numa`：运行 Part B，比较 8 MiB 4T 默认调度与同 NUMA 绑核的吞吐。
+- 鲲鹏-920 默认并行阈值为 `32 KiB`：输入 `< 32 KiB` 走单线程，`>= 32 KiB` 才并行；Apple Silicon 为 `64 KiB`。如需确认，可用 `--size 8192 / 16384 / 32768 / 65536` 对 `--threads 1,4` 做简短对照，`--size` 必须写字节数。
 
 ---
 
 ## 第 4 部分：回传模板
 
-只回传文字，不回传文件、附件或压缩包。完整采集结束后，在仓库根目录执行下面的命令，将打印出的全部文字复制到下方模板：
+**内网仅支持纯文本粘贴，禁止回传文件、附件或压缩包。** 完整采集结束后，在仓库根目录执行下面的命令，将打印出的全部文字复制到下方模板：
 
 ```bash
-cat benchmarks/kunpeng_microarch_out/SUMMARY.txt
-echo "--- NUMA ---"
-if command -v numactl >/dev/null 2>&1; then
-  numactl -H
-else
-  echo "numactl: N/A"
-fi
+cat benchmarks/kunpeng_microarch_out_tensor/SUMMARY.txt
+echo "===== token ====="
+cat benchmarks/kunpeng_microarch_out_token/SUMMARY.txt
 ```
 
-`SUMMARY.txt` 已包含 Part A 的全部指标、Part B 的 NUMA 对照和 Part C 的热点与反汇编统计，因此不需要重复粘贴 `part_a_summary.md`、`part_a_summary.csv`、`part_b_summary.md` 或 `part_c/spill_scan.txt`。请使用完整采集的结果，不要使用 `--quick` 的结果。文字过长时，按行分成多段并标明顺序，不要删减数据。
+如果只采集了一次，只执行对应的一条 `cat`。`SUMMARY.txt` 已包含输入来源、perf 与事件状态、Part A 的全部指标、Part B 状态和 Part C 的热点与汇编统计，因此不需要重复粘贴 `part_a_summary.md`、`part_a_summary.csv` 或 `part_c/spill_scan.txt`。请使用完整采集的结果，不要使用 `--quick` 的结果。文字过长时，按行分成多段并标明顺序，不要删减数据。
 
 请逐项填写；未执行或无法获取的项填 `N/A`，不要删减栏目。
 
 ````markdown
-# 鲲鹏-920 AdaCode 与 PivCo 微架构瓶颈分析回传
+# 鲲鹏-920 AdaCode 与 PivCo 单核纯编解码微架构分析回传
 
 ## 1. 状态
 - 当前状态：SUCCESS | BLOCKED | FAILED | PARTIAL
@@ -328,21 +423,24 @@ fi
 - tests/test_fp8_adacode_interop.py：PASS | FAIL
 - ISA：isa_adacode_simd=<...>；isa_e5m2_pack3=<...>；isa_pivco_split_merge=<...>；isa_pivco_prims=<...>
 - roundtrip：PASS | FAIL
+- 1T encode / decode 分相冒烟：PASS | FAIL
 
 ## 4. 实际执行的采集命令
 ```bash
 # <原样粘贴实际执行的命令>
 ```
 
-## 5. 采集状态
+## 5. 采集状态与输入来源
 - perf：present=<...>；paranoid=<...>；mode=<full | user | none>
 - perf 事件状态：<SUMMARY.txt 头部 events 原文>
-- numactl / taskset 是否可用，Part B 绑核方式：<numactl-node0 | taskset-0-3 | 跳过>
+- 分支事件实际命中：<branches / branch-misses | br_retired / br_mis_pred | unavailable>
+- 输入来源：bf16_input=<SUMMARY.txt 原文>；fp8_input=<SUMMARY.txt 原文>
+- FP8 E4M3 是否为真实激活数据：是 | 否（回退合成输入）
 - Part C 方式：perf record + annotate | 静态反汇编
 
 ## 6. 采集结果
 ```text
-<粘贴上面命令打印的全部文字：完整采集的 SUMMARY.txt（含起止分隔行）及 NUMA 信息>
+<粘贴完整采集打印的 SUMMARY.txt 全文（含起止分隔行）；tensor 与 token 分别粘贴>
 ```
 
 ## 7. 瓶颈判断与优化方向
@@ -350,18 +448,19 @@ fi
 
 | 实验组 | 配置说明 | 主要依据 | 观察到的现象 | 判断的瓶颈 | 建议的优化方向 |
 |---|---|---|---|---|---|
-| <dtype> <algo> <size> <mode> <threads> | 鲲鹏-920 ARM64-NEON，合成 gaussian，<...> | <指标> | <相对比较结果> | <...> | <...> |
+| <dtype> <algo> <size> <mode> 1T <encode\|decode> | 鲲鹏-920 ARM64-NEON，<真实 E4M3 激活 \| 离线合成 BF16>，<...> | <指标> | <相对比较结果> | <...> | <...> |
 
-- cycles/byte 与 IPC：<...>
+- encode vs decode：<...>
+- online vs reuse：<...>
+- AdaCode vs PivCo：<...>
 - L1d / LLC 缓存缺失：<...>
 - 分支预测失败：<...>
-- 1T 与 4T：<...>
-- NUMA 与绑核：<...>
-- 向量化与寄存器溢出：<...>
+- PivCo 编码重点（直方图统计、字节拆分与外围适配层、slot_enc_init_neon / part_full_neon / merge_vec_vec_neon）：<...>
+- 热点逐行指令与寄存器溢出：<...>
 
-## 8. 可选：小张量并行阈值确认
+## 8. 可选：4T、NUMA 与小张量并行阈值
 - 是否执行：是 | 否
-- 结果：<复制粘贴终端输出的 CSV 文字>
+- 结果：<复制粘贴终端输出的文字>
 
 ## 9. 异常与问题
 - <没有则填 无；有异常时复制粘贴相关报错文字，包括 run.log 中的相关内容>
