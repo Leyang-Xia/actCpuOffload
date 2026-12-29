@@ -2,6 +2,10 @@
 #include "act_codec/adacode_fp8.hpp"
 #include "act_codec/pivco_bf16.hpp"
 #include "act_codec/pivco_fp8.hpp"
+#include "../src/detail/fp8_bitops.hpp"
+#include "../third_party/pivco_huffman/include/pivco_huffman.h"
+
+#include <algorithm>
 
 #include <cstdint>
 #include <cstdlib>
@@ -489,6 +493,236 @@ void test_pivco_fp8_enc_init_max_sym() {
     std::cout << "pivco fp8 enc_init max_sym boundary test passed\n";
 }
 
+// Split packing vs an independent scalar reference over all tail lengths, plus
+// PivCo (SIMD vs scalar prims) and AdaCode roundtrips for E4M3 and E5M2.
+void test_split_unroll_tails() {
+    std::vector<size_t> lengths;
+    for (size_t n = 0; n <= 129; ++n) lengths.push_back(n);
+    for (size_t n : {size_t{191}, size_t{192}, size_t{193}, size_t{255}, size_t{256}, size_t{257},
+                     size_t{511}, size_t{512}, size_t{1000}, size_t{4095}, size_t{4096},
+                     size_t{16383}, size_t{16447}, size_t{65537}}) {
+        lengths.push_back(n);
+    }
+    namespace ada = act_codec::adacode_fp8;
+    namespace pfp = act_codec::pivco_fp8;
+    const std::string startup = pfp::pivco_prims_backend_name();
+    for (size_t n : lengths) {
+        const uint32_t seed = 7000u + static_cast<uint32_t>(n);
+        for (int pattern = 0; pattern < 2; ++pattern) {
+            const auto data = pattern ? make_uniform_bytes(n, seed)
+                                      : make_concentrated_fp8(n, ada::Format::E4M3FN, seed);
+            const size_t pb = (n + 1) / 2;
+            std::vector<uint8_t> exp(n, 0xEE), pay(pb, 0xEE);
+            act_codec::detail::split_e4m3_range(data.data(), n, exp.data(), pay.data());
+            for (size_t i = 0; i < n; ++i) REQUIRE(exp[i] == ((data[i] >> 3) & 0x0Fu));
+            for (size_t j = 0; j < pb; ++j) {
+                const uint8_t b0 = data[2 * j];
+                const uint8_t b1 = 2 * j + 1 < n ? data[2 * j + 1] : uint8_t{0};
+                const uint8_t ref = static_cast<uint8_t>((b0 & 0x80u) | ((b0 & 7u) << 4) |
+                                                         ((b1 & 0x80u) >> 4) | (b1 & 7u));
+                REQUIRE(pay[j] == ref);
+            }
+            const size_t pb5 = (n * 3 + 7) / 8;
+            std::vector<uint8_t> exp5(n, 0xEE), pay5(pb5 + 16, 0xEE), joined(n);
+            act_codec::detail::split_e5m2_range(data.data(), n, exp5.data(), pay5.data());
+            for (size_t i = 0; i < n; ++i) REQUIRE(exp5[i] == ((data[i] >> 2) & 0x1Fu));
+            act_codec::detail::join_e5m2_range(exp5.data(), pay5.data(), n, joined.data());
+            REQUIRE(joined == data);
+        }
+
+        for (int f = 0; f < 2; ++f) {
+            const auto afmt = f == 0 ? ada::Format::E4M3FN : ada::Format::E5M2;
+            const auto pfmt = f == 0 ? pfp::Format::E4M3FN : pfp::Format::E5M2;
+            const auto data = make_concentrated_fp8(n, afmt, seed + f);
+            ada::EncodeOptions aopts;
+            aopts.fallback_on_expansion = false;
+            check_adacode_fp8_roundtrip(data, afmt, aopts);
+            const auto aprior = ada::fit_prior(data.data(), n, afmt);
+            check_adacode_fp8_roundtrip(data, afmt, aopts, &aprior);
+
+            pfp::EncodeOptions popts;
+            popts.fallback_on_expansion = false;
+            const auto pprior = pfp::fit_prior(data.data(), n, pfmt);
+            std::vector<uint8_t> simd_on, simd_re, sc_on, sc_re, dec;
+            pfp::encode(data.data(), n, pfmt, simd_on, popts);
+            pfp::encode(data.data(), n, pfmt, simd_re, popts, &pprior);
+            REQUIRE(pfp::select_pivco_prims_backend("scalar"));
+            pfp::encode(data.data(), n, pfmt, sc_on, popts);
+            pfp::encode(data.data(), n, pfmt, sc_re, popts, &pprior);
+            REQUIRE(pfp::select_pivco_prims_backend(nullptr));
+            REQUIRE(simd_on == sc_on);
+            REQUIRE(simd_re == sc_re);
+            REQUIRE(pfp::decode(simd_on.data(), simd_on.size(), dec));
+            REQUIRE(dec == data);
+            REQUIRE(pfp::decode(simd_re.data(), simd_re.size(), dec));
+            REQUIRE(dec == data);
+            check_pivco_fp8_roundtrip(data, pfmt, popts, &pprior);
+        }
+    }
+    REQUIRE(std::string(pfp::pivco_prims_backend_name()) == startup);
+
+    // Codec payload region carries the same scalar packing.
+    for (size_t n : {size_t{63}, size_t{64}, size_t{65}, size_t{1000}, size_t{20001}}) {
+        const auto data = make_concentrated_fp8(n, ada::Format::E4M3FN, 42);
+        pfp::EncodeOptions popts;
+        popts.fallback_on_expansion = false;
+        std::vector<uint8_t> enc;
+        pfp::encode(data.data(), n, pfp::Format::E4M3FN, enc, popts);
+        std::vector<uint8_t> ref((n + 1) / 2);
+        for (size_t j = 0; j < ref.size(); ++j) {
+            const uint8_t b0 = data[2 * j];
+            const uint8_t b1 = 2 * j + 1 < n ? data[2 * j + 1] : uint8_t{0};
+            ref[j] = static_cast<uint8_t>((b0 & 0x80u) | ((b0 & 7u) << 4) | ((b1 & 0x80u) >> 4) | (b1 & 7u));
+        }
+        REQUIRE(std::search(enc.begin(), enc.end(), ref.begin(), ref.end()) != enc.end());
+        ada::EncodeOptions aopts;
+        aopts.fallback_on_expansion = false;
+        std::vector<uint8_t> aenc;
+        ada::encode(data.data(), n, ada::Format::E4M3FN, aenc, aopts);
+        REQUIRE(std::search(aenc.begin(), aenc.end(), ref.begin(), ref.end()) != aenc.end());
+    }
+}
+
+int s2r_dispatch_class(const pivco_table_t& t) {
+    int hi = -1;
+    for (int s = 0; s < PIVCO_MAX_SYMBOLS; ++s) if (t.sym_to_rank[s] != 0) hi = s;
+    return hi < 16 ? 0 : (hi < 32 ? 1 : 2);
+}
+
+// sym_to_rank-driven enc_init dispatch: codebook classes < 16, < 32, >= 32,
+// rank-0 symbols at the alphabet edges and unused symbols outside the codebook.
+void test_sym_to_rank_dispatch() {
+    namespace pfp = act_codec::pivco_fp8;
+    const std::string startup = pfp::pivco_prims_backend_name();
+    pivco_cfg_t cfg = pivco_cfg_default;
+    cfg.tree_mode = PIVCO_TREE_MODE_OPTIMIZED;
+    cfg.effort = PIVCO_EFFORT_PLAIN;
+    cfg.fse_enabled = 0;
+    cfg.fse_static_enabled = 0;
+    cfg.flat_layout = PIVCO_FLAT_VERTICAL;
+    cfg.krt = 0;
+    pivco_encoder_t* enc = pivco_encoder_create();
+    pivco_decoder_t* dec = pivco_decoder_create();
+    REQUIRE(enc && dec);
+    std::vector<uint8_t> buf_a(PIVCO_WIRE_MAX_N * 2 + 4096), buf_b(buf_a.size());
+    std::vector<uint8_t> out(PIVCO_WIRE_MAX_N + 64);
+    std::mt19937 rng(2026);
+
+    auto check_table = [&](const pivco_table_t& t, const std::vector<uint8_t>& syms, bool unused) {
+        for (size_t n : {size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{19}, size_t{20},
+                         size_t{31}, size_t{32}, size_t{33}, size_t{64}, size_t{255}, size_t{1000},
+                         size_t{4097}}) {
+            std::vector<uint8_t> in(n);
+            for (size_t i = 0; i < n; ++i) {
+                in[i] = syms[rng() % syms.size()];
+                if (unused && i % 7 == 3) {
+                    static const uint8_t edges[] = {0, 15, 16, 31, 32, 63, 64, 127, 128, 254, 255};
+                    in[i] = (i % 3) ? edges[rng() % sizeof(edges)] : static_cast<uint8_t>(rng());
+                }
+            }
+            size_t la = 0, lb = 0, consumed = 0;
+            REQUIRE(pivco_encode(enc, &t, in.data(), n, buf_a.data(), &la) == PIVCO_OK);
+            REQUIRE(pivco_decode(dec, &t, buf_a.data(), la, out.data(), &consumed) == PIVCO_OK);
+            for (size_t i = 0; i < n; ++i) {
+                REQUIRE(out[i] == t.dec.rank_to_sym[t.sym_to_rank[in[i]]]);
+                if (!unused) REQUIRE(out[i] == in[i]);
+            }
+            REQUIRE(pfp::select_pivco_prims_backend("scalar"));
+            REQUIRE(pivco_encode(enc, &t, in.data(), n, buf_b.data(), &lb) == PIVCO_OK);
+            REQUIRE(pfp::select_pivco_prims_backend(nullptr));
+            REQUIRE(la == lb);
+            REQUIRE(std::memcmp(buf_a.data(), buf_b.data(), la) == 0);
+        }
+    };
+
+    auto range = [](int a, int b) { std::vector<uint8_t> v; for (int s = a; s <= b; ++s) v.push_back(static_cast<uint8_t>(s)); return v; };
+    const std::vector<std::vector<uint8_t>> books = {
+        {0}, {15}, {16}, {31}, {32}, {255},
+        {0, 15}, {1, 15}, {3, 5, 15}, {0, 1, 14, 15}, range(0, 15), range(8, 15),
+        {0, 16}, {15, 16}, {2, 16, 20}, {0, 31}, {16, 31}, {17, 31}, range(0, 31), range(16, 31),
+        {0, 32}, {15, 32}, {31, 32}, {0, 31, 32}, {0, 255}, {16, 255}, {100, 127, 130},
+        {0, 15, 16, 31, 32, 255}, range(120, 140), range(0, 255),
+    };
+    int seen[3] = {0, 0, 0};
+    for (const auto& book : books) {
+        for (int shape = 0; shape < 3; ++shape) {
+            uint64_t freq[PIVCO_MAX_SYMBOLS] = {};
+            for (size_t k = 0; k < book.size(); ++k) {
+                const size_t pos = shape == 0 ? k : book.size() - 1 - k;
+                freq[book[k]] = shape == 2 ? 100 : (1u << std::min<size_t>(pos, 12));
+            }
+            std::vector<pivco_table_t> th(2);
+            pivco_table_t& t = th[0];
+            REQUIRE(pivco_build_table(&cfg, freq, &t) == PIVCO_OK);
+            pivco_table_t& c = th[1];
+            std::memset(&c, 0xA5, sizeof(c));  // codec table must not leak stale ranks
+            REQUIRE(pivco_build_codec_table(&cfg, t.code_len, &c) == PIVCO_OK);
+            REQUIRE(std::memcmp(t.sym_to_rank, c.sym_to_rank, PIVCO_MAX_SYMBOLS) == 0);
+            ++seen[s2r_dispatch_class(c)];
+            check_table(c, book, false);
+            check_table(c, book, true);
+        }
+    }
+    REQUIRE(seen[0] > 0 && seen[1] > 0 && seen[2] > 0);
+
+    // Pin rank 0 on each boundary symbol so a rank-0 entry outside the tbl range
+    // is exercised regardless of the tree builder's ordering.
+    for (uint8_t anchor : {uint8_t{0}, uint8_t{15}, uint8_t{16}, uint8_t{31}, uint8_t{32}, uint8_t{255}}) {
+        for (uint8_t other : {uint8_t{1}, uint8_t{14}, uint8_t{17}, uint8_t{30}, uint8_t{33}}) {
+            std::vector<uint8_t> book = {anchor, 4, other};
+            uint64_t freq[PIVCO_MAX_SYMBOLS] = {};
+            for (uint8_t s : book) freq[s] = 100;
+            std::vector<pivco_table_t> th(1);
+            pivco_table_t& t = th[0];
+            REQUIRE(pivco_build_table(&cfg, freq, &t) == PIVCO_OK);
+            const uint8_t r = t.sym_to_rank[anchor];
+            const uint8_t zero = t.dec.rank_to_sym[0];
+            t.sym_to_rank[zero] = r;
+            t.sym_to_rank[anchor] = 0;
+            t.dec.rank_to_sym[0] = anchor;
+            t.dec.rank_to_sym[r] = zero;
+            if (t.enc_init_aux.s2r_hi) {
+                auto* hi = const_cast<uint16_t*>(t.enc_init_aux.s2r_hi);
+                hi[zero] = static_cast<uint16_t>(r << 8);
+                hi[anchor] = 0;
+            }
+            check_table(t, book, false);
+            check_table(t, book, true);
+        }
+    }
+    pivco_encoder_free(enc);
+    pivco_decoder_free(dec);
+    REQUIRE(std::string(pfp::pivco_prims_backend_name()) == startup);
+
+    // Same classes through the FP8 and BF16 wrappers with rank-0 on the alphabet edge.
+    for (uint8_t edge : {uint8_t{0}, uint8_t{15}, uint8_t{16}, uint8_t{31}, uint8_t{32}, uint8_t{255}}) {
+        for (uint8_t other : {uint8_t{1}, uint8_t{14}, uint8_t{17}, uint8_t{30}}) {
+            std::vector<uint16_t> bf(5000);
+            std::vector<uint8_t> f8(5000);
+            for (size_t i = 0; i < bf.size(); ++i) {
+                const uint8_t s = (rng() % 4) ? edge : other;
+                bf[i] = static_cast<uint16_t>(s << 7);
+                f8[i] = static_cast<uint8_t>((s & 0x1Fu) << 2);
+            }
+            namespace pbf = act_codec::pivco_bf16;
+            pbf::EncodeOptions bo; bo.fallback_on_expansion = false;
+            pfp::EncodeOptions fo; fo.fallback_on_expansion = false;
+            std::vector<uint8_t> a1, a2, b1, b2, d8;
+            std::vector<uint16_t> d16;
+            pbf::encode(bf.data(), bf.size(), a1, bo);
+            pfp::encode(f8.data(), f8.size(), pfp::Format::E5M2, b1, fo);
+            REQUIRE(pfp::select_pivco_prims_backend("scalar"));
+            pbf::encode(bf.data(), bf.size(), a2, bo);
+            pfp::encode(f8.data(), f8.size(), pfp::Format::E5M2, b2, fo);
+            REQUIRE(pfp::select_pivco_prims_backend(nullptr));
+            REQUIRE(a1 == a2 && b1 == b2);
+            REQUIRE(pbf::decode(a1.data(), a1.size(), d16) && d16 == bf);
+            REQUIRE(pfp::decode(b1.data(), b1.size(), d8) && d8 == f8);
+        }
+    }
+    std::cout << "sym_to_rank dispatch test passed\n";
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--interop-encode") {
         if (argc < 6) return 2;
@@ -534,6 +768,8 @@ int main(int argc, char** argv) {
 
     test_bf16_sanity();
     test_pivco_fp8_enc_init_max_sym();
+    test_split_unroll_tails();
+    test_sym_to_rank_dispatch();
     test_all_byte_values_and_tails();
     test_single_symbol_and_raw_fallback();
     test_selectors_and_reuse_prior();

@@ -1142,7 +1142,10 @@ const char* pivco_prims_backend_name() { return pivco_prims_name(); }
 
 bool select_pivco_prims_backend(const char* name) { return pivco_prims_select(name) == 0; }
 
-void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
+namespace {
+
+// Scalar reference histogram (8-way independent uint32_t counters for large inputs).
+void compute_exponent_histogram_scalar(const uint16_t* data, size_t n, uint32_t hist[256]) {
     std::memset(hist, 0, sizeof(uint32_t) * 256);
     if (!data || n == 0) return;
     if (n < 512u) {
@@ -1200,6 +1203,224 @@ void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[25
     for (; i < n; ++i) ++h0[(data[i] >> 7) & 0xFFu];
     for (size_t b = 0; b < 256; ++b) hist[b] = h0[b] + h1[b] + h2[b] + h3[b];
 #endif
+}
+
+}  // namespace
+
+#if ACT_CODEC_USE_NEON && ACT_CODEC_LITTLE_ENDIAN
+// BF16 exponent histogram: 12-bin narrow window counted with NEON cmeq + sub,
+// out-of-window elements compacted and counted with scalar adds.
+// All tunables below are provisional (prototype values from Apple M5; pending a
+// Kunpeng-920 sweep). Override any of them with -DACT_CODEC_BF16_HIST_<NAME>=<value>.
+#if defined(__APPLE__)
+// Apple arm64 (provisional).
+#define ACT_CODEC_BF16_HIST_DEF_MIN_ELEMS 8192
+#define ACT_CODEC_BF16_HIST_DEF_SAMPLE_ELEMS 1024
+#define ACT_CODEC_BF16_HIST_DEF_MAX_OUTLIER_PCT 5
+#define ACT_CODEC_BF16_HIST_DEF_ABORT_OUTLIER_PCT 25
+#define ACT_CODEC_BF16_HIST_DEF_FLUSH_VECS 192
+#else
+// Kunpeng-920 and other AArch64 (provisional, untested on target).
+#define ACT_CODEC_BF16_HIST_DEF_MIN_ELEMS 8192
+#define ACT_CODEC_BF16_HIST_DEF_SAMPLE_ELEMS 1024
+#define ACT_CODEC_BF16_HIST_DEF_MAX_OUTLIER_PCT 5
+#define ACT_CODEC_BF16_HIST_DEF_ABORT_OUTLIER_PCT 25
+#define ACT_CODEC_BF16_HIST_DEF_FLUSH_VECS 192
+#endif
+// Minimum input elements for the NEON window path.
+#ifndef ACT_CODEC_BF16_HIST_MIN_ELEMS
+#define ACT_CODEC_BF16_HIST_MIN_ELEMS ACT_CODEC_BF16_HIST_DEF_MIN_ELEMS
+#endif
+// Elements sampled (8 slices spread over the input) to pick the window.
+#ifndef ACT_CODEC_BF16_HIST_SAMPLE_ELEMS
+#define ACT_CODEC_BF16_HIST_SAMPLE_ELEMS ACT_CODEC_BF16_HIST_DEF_SAMPLE_ELEMS
+#endif
+// Sampled out-of-window percentage above which the scalar path is used.
+#ifndef ACT_CODEC_BF16_HIST_MAX_OUTLIER_PCT
+#define ACT_CODEC_BF16_HIST_MAX_OUTLIER_PCT ACT_CODEC_BF16_HIST_DEF_MAX_OUTLIER_PCT
+#endif
+// Observed out-of-window percentage of one flush block above which the rest of
+// the input is handed to the scalar path (guards against an unrepresentative sample).
+#ifndef ACT_CODEC_BF16_HIST_ABORT_OUTLIER_PCT
+#define ACT_CODEC_BF16_HIST_ABORT_OUTLIER_PCT ACT_CODEC_BF16_HIST_DEF_ABORT_OUTLIER_PCT
+#endif
+// 16-element vectors per u8 accumulation block. Each lane gains at most 1 per
+// vector, so this must stay <= 255.
+#ifndef ACT_CODEC_BF16_HIST_FLUSH_VECS
+#define ACT_CODEC_BF16_HIST_FLUSH_VECS ACT_CODEC_BF16_HIST_DEF_FLUSH_VECS
+#endif
+
+namespace {
+
+constexpr uint32_t kHistWin = 12;
+constexpr size_t kHistMinElems = static_cast<size_t>(ACT_CODEC_BF16_HIST_MIN_ELEMS);
+constexpr size_t kHistSampleElems = static_cast<size_t>(ACT_CODEC_BF16_HIST_SAMPLE_ELEMS);
+constexpr uint32_t kHistMaxOutlierPct = static_cast<uint32_t>(ACT_CODEC_BF16_HIST_MAX_OUTLIER_PCT);
+constexpr uint32_t kHistAbortOutlierPct = static_cast<uint32_t>(ACT_CODEC_BF16_HIST_ABORT_OUTLIER_PCT);
+constexpr size_t kHistFlushVecs = static_cast<size_t>(ACT_CODEC_BF16_HIST_FLUSH_VECS);
+static_assert(kHistFlushVecs >= 2 && kHistFlushVecs <= 255, "u8 histogram accumulator would overflow");
+static_assert(kHistSampleElems >= 64 && kHistSampleElems % 8 == 0, "sample size must be a multiple of 8");
+static_assert(kHistMaxOutlierPct <= 100 && kHistAbortOutlierPct <= 100, "percentages must be <= 100");
+
+struct HistCompactTables {
+    uint8_t idx[256][8];
+    uint8_t pop[256];
+};
+constexpr HistCompactTables make_hist_compact_tables() {
+    HistCompactTables t{};
+    for (uint32_t m = 0; m < 256; ++m) {
+        uint8_t k = 0;
+        for (uint8_t j = 0; j < 8; ++j) {
+            if ((m >> j) & 1u) t.idx[m][k++] = j;
+        }
+        t.pop[m] = k;
+    }
+    return t;
+}
+alignas(64) constexpr HistCompactTables kHistCompact = make_hist_compact_tables();
+alignas(16) constexpr uint8_t kHistBitWeights[16] = {
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+};
+
+inline uint8x16_t hist_load16(const uint16_t* p) {
+    return vshrn_high_n_u16(vshrn_n_u16(vld1q_u16(p), 7), vld1q_u16(p + 8), 7);
+}
+
+inline uint8_t* hist_compact8(uint8_t* out, uint8x8_t v, uint32_t m) {
+    vst1_u8(out, vtbl1_u8(v, vld1_u8(kHistCompact.idx[m])));
+    return out + kHistCompact.pop[m];
+}
+
+// Counts into the zeroed hist[] and returns how many leading elements were
+// counted: 0 when the window does not fit, n on full success, or a prefix when a
+// block showed too many outliers.
+size_t hist_window12_neon(const uint16_t* data, size_t n, uint32_t hist[256]) {
+    constexpr size_t kSlices = 8;
+    constexpr size_t kSlice = kHistSampleElems / kSlices;
+    uint32_t s0[256] = {}, s1[256] = {};
+    for (size_t s = 0; s < kSlices; ++s) {
+        const uint16_t* p = data + (n - kSlice) / (kSlices - 1) * s;
+        size_t j = 0;
+        for (; j + 2 <= kSlice; j += 2) {
+            ++s0[(p[j] >> 7) & 0xFFu];
+            ++s1[(p[j + 1] >> 7) & 0xFFu];
+        }
+        if (j < kSlice) ++s0[(p[j] >> 7) & 0xFFu];
+    }
+    uint32_t sample[256];
+    for (uint32_t b = 0; b < 256; ++b) sample[b] = s0[b] + s1[b];
+
+    uint32_t cover = 0;
+    for (uint32_t k = 0; k < kHistWin; ++k) cover += sample[k];
+    uint32_t best = cover, lo = 0;
+    for (uint32_t k = kHistWin; k < 256; ++k) {
+        cover += sample[k];
+        cover -= sample[k - kHistWin];
+        if (cover > best) { best = cover; lo = k - kHistWin + 1; }
+    }
+    if (static_cast<uint64_t>(kHistSampleElems - best) * 100u >
+        static_cast<uint64_t>(kHistSampleElems) * kHistMaxOutlierPct) {
+        return 0;
+    }
+
+    const uint8x16_t vlo = vdupq_n_u8(static_cast<uint8_t>(lo));
+    const uint8x16_t vlast = vdupq_n_u8(static_cast<uint8_t>(kHistWin - 1));
+    const uint8x16_t c0 = vdupq_n_u8(0), c1 = vdupq_n_u8(1), c2 = vdupq_n_u8(2), c3 = vdupq_n_u8(3);
+    const uint8x16_t c4 = vdupq_n_u8(4), c5 = vdupq_n_u8(5), c6 = vdupq_n_u8(6), c7 = vdupq_n_u8(7);
+    const uint8x16_t c8 = vdupq_n_u8(8);
+    const uint8x16_t bw = vld1q_u8(kHistBitWeights);
+
+    alignas(16) uint8_t outliers[kHistFlushVecs * 16 + 8];
+    uint32_t total[kHistWin] = {};
+    uint32_t o0[256] = {}, o1[256] = {};
+    const size_t nvec = n / 16;
+    size_t s = 0;
+#define ACT_CODEC_HIST_ACC(a, v, c) a = vsubq_u8(a, vceqq_u8(v, c))
+#define ACT_CODEC_HIST_ACC12(r)                                                     \
+    do {                                                                            \
+        const uint8x16_t hi_ = vsubq_u8((r), c8);                                   \
+        ACT_CODEC_HIST_ACC(a0, (r), c0);  ACT_CODEC_HIST_ACC(a1, (r), c1);          \
+        ACT_CODEC_HIST_ACC(a2, (r), c2);  ACT_CODEC_HIST_ACC(a3, (r), c3);          \
+        ACT_CODEC_HIST_ACC(a4, (r), c4);  ACT_CODEC_HIST_ACC(a5, (r), c5);          \
+        ACT_CODEC_HIST_ACC(a6, (r), c6);  ACT_CODEC_HIST_ACC(a7, (r), c7);          \
+        ACT_CODEC_HIST_ACC(a8, hi_, c0);  ACT_CODEC_HIST_ACC(a9, hi_, c1);          \
+        ACT_CODEC_HIST_ACC(a10, hi_, c2); ACT_CODEC_HIST_ACC(a11, hi_, c3);         \
+    } while (0)
+    while (s < nvec) {
+        const size_t e = std::min(nvec, s + kHistFlushVecs);
+        uint8x16_t a0 = c0, a1 = c0, a2 = c0, a3 = c0, a4 = c0, a5 = c0;
+        uint8x16_t a6 = c0, a7 = c0, a8 = c0, a9 = c0, a10 = c0, a11 = c0;
+        uint8_t* op = outliers;
+        size_t v = s;
+        for (; v + 2 <= e; v += 2) {
+            const uint16_t* p = data + v * 16;
+            const uint8x16_t x0 = hist_load16(p), x1 = hist_load16(p + 16);
+            const uint8x16_t r0 = vsubq_u8(x0, vlo), r1 = vsubq_u8(x1, vlo);
+            ACT_CODEC_HIST_ACC12(r0);
+            ACT_CODEC_HIST_ACC12(r1);
+            if (__builtin_expect(vmaxvq_u8(vmaxq_u8(r0, r1)) >= kHistWin, 0)) {
+                const uint8x16_t m0 = vandq_u8(vcgtq_u8(r0, vlast), bw);
+                const uint8x16_t m1 = vandq_u8(vcgtq_u8(r1, vlast), bw);
+                const uint8x16_t q1 = vpaddq_u8(m0, m1);
+                const uint8x16_t q2 = vpaddq_u8(q1, q1);
+                const uint8x16_t q3 = vpaddq_u8(q2, q2);
+                const uint32_t masks = vgetq_lane_u32(vreinterpretq_u32_u8(q3), 0);
+                op = hist_compact8(op, vget_low_u8(x0), masks & 0xFFu);
+                op = hist_compact8(op, vget_high_u8(x0), (masks >> 8) & 0xFFu);
+                op = hist_compact8(op, vget_low_u8(x1), (masks >> 16) & 0xFFu);
+                op = hist_compact8(op, vget_high_u8(x1), masks >> 24);
+            }
+        }
+        if (v < e) {
+            const uint8x16_t x = hist_load16(data + v * 16);
+            const uint8x16_t r = vsubq_u8(x, vlo);
+            ACT_CODEC_HIST_ACC12(r);
+            const uint8x16_t m = vandq_u8(vcgtq_u8(r, vlast), bw);
+            op = hist_compact8(op, vget_low_u8(x), vaddv_u8(vget_low_u8(m)));
+            op = hist_compact8(op, vget_high_u8(x), vaddv_u8(vget_high_u8(m)));
+        }
+        const uint8x16_t acc[kHistWin] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11};
+        for (uint32_t k = 0; k < kHistWin; ++k) total[k] += vaddlvq_u8(acc[k]);
+        const size_t nout = static_cast<size_t>(op - outliers);
+        size_t x = 0;
+        for (; x + 2 <= nout; x += 2) {
+            ++o0[outliers[x]];
+            ++o1[outliers[x + 1]];
+        }
+        if (x < nout) ++o0[outliers[x]];
+        const size_t block = (e - s) * 16;
+        s = e;
+        if (static_cast<uint64_t>(nout) * 100u > static_cast<uint64_t>(block) * kHistAbortOutlierPct &&
+            s < nvec) {
+            break;
+        }
+    }
+#undef ACT_CODEC_HIST_ACC12
+#undef ACT_CODEC_HIST_ACC
+    for (uint32_t b = 0; b < 256; ++b) hist[b] = o0[b] + o1[b];
+    for (uint32_t k = 0; k < kHistWin; ++k) hist[lo + k] += total[k];
+    if (s < nvec) return s * 16;
+    for (size_t i = nvec * 16; i < n; ++i) ++hist[(data[i] >> 7) & 0xFFu];
+    return n;
+}
+
+}  // namespace
+#endif
+
+void compute_exponent_histogram(const uint16_t* data, size_t n, uint32_t hist[256]) {
+#if ACT_CODEC_USE_NEON && ACT_CODEC_LITTLE_ENDIAN
+    if (data && n >= kHistMinElems && n >= kHistSampleElems) {
+        const size_t done = hist_window12_neon(data, n, hist);
+        if (done == n) return;
+        if (done != 0) {
+            uint32_t rest[256];
+            compute_exponent_histogram_scalar(data + done, n - done, rest);
+            for (uint32_t b = 0; b < 256; ++b) hist[b] += rest[b];
+            return;
+        }
+    }
+#endif
+    compute_exponent_histogram_scalar(data, n, hist);
 }
 
 Prior fit_prior(const uint16_t* data, size_t n, uint8_t codebook_version) {

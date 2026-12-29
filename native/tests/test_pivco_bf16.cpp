@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -391,6 +392,169 @@ void test_enc_init_max_sym_boundaries() {
     std::cout << "enc_init max_sym boundary test passed\n";
 }
 
+std::vector<uint16_t> make_exps(size_t n, uint32_t seed, const std::function<uint8_t(size_t, std::mt19937&)>& f) {
+    std::mt19937 rng(seed);
+    std::vector<uint16_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t e = f(i, rng);
+        const uint32_t r = rng();
+        out[i] = static_cast<uint16_t>((r & 0x8000u) | (static_cast<uint16_t>(e) << 7) | (r & 0x7Fu));
+    }
+    return out;
+}
+
+void check_histogram_exact(const std::vector<uint16_t>& data) {
+    uint32_t ref[256] = {}, got[256];
+    for (uint16_t v : data) ++ref[(v >> 7) & 0xFFu];
+    std::memset(got, 0xFF, sizeof(got));
+    compute_exponent_histogram(data.data(), data.size(), got);
+    REQUIRE(std::memcmp(ref, got, sizeof(ref)) == 0);
+}
+
+// Histogram equals the scalar reference; the codebook fitted from it equals the
+// online codebook; SIMD prims equal scalar prims; decode roundtrips.
+void check_histogram_and_encode(const std::vector<uint16_t>& data, bool threads = false) {
+    check_histogram_exact(data);
+    EncodeOptions opts;
+    opts.fallback_on_expansion = false;
+    const Prior prior = fit_prior(data.data(), data.size());
+    std::vector<uint8_t> a, ar, b, br;
+    encode(data.data(), data.size(), a, opts);
+    encode(data.data(), data.size(), ar, opts, &prior);
+    REQUIRE(a == ar);
+    if (threads) {
+        std::vector<uint8_t> a4;
+        encode_parallel(data.data(), data.size(), a4, 4, opts);
+        REQUIRE(a4 == a);
+    }
+    REQUIRE(select_pivco_prims_backend("scalar"));
+    encode(data.data(), data.size(), b, opts);
+    encode(data.data(), data.size(), br, opts, &prior);
+    REQUIRE(select_pivco_prims_backend(nullptr));
+    REQUIRE(a == b && ar == br);
+    std::vector<uint16_t> dec;
+    REQUIRE(decode(a.data(), a.size(), dec));
+    REQUIRE(dec == data);
+}
+
+void test_histogram_window_boundaries() {
+    auto narrow = [](size_t, std::mt19937& r) -> uint8_t {
+        const uint32_t x = r();
+        if (x % 500 == 0) return static_cast<uint8_t>(x >> 8);
+        return static_cast<uint8_t>(120 + ((x >> 10) % 12));
+    };
+    auto uniform = [](size_t, std::mt19937& r) -> uint8_t { return static_cast<uint8_t>(r()); };
+
+    using Gen = std::function<uint8_t(size_t, std::mt19937&)>;
+    std::vector<Gen> gens = {narrow, uniform};
+    for (uint32_t base : {0u, 1u, 100u, 244u}) {
+        gens.push_back([base](size_t i, std::mt19937& r) -> uint8_t {
+            if (i % 211 == 7) return static_cast<uint8_t>(base == 0 ? 255 : base - 1);
+            if (i % 307 == 11) return static_cast<uint8_t>(base + 12);
+            return static_cast<uint8_t>(base + r() % 12);
+        });
+    }
+    // Window shift / dense outliers part-way through: mid-stream fallback.
+    for (size_t cut : {size_t{2048}, size_t{6000}, size_t{20000}, size_t{60000}}) {
+        gens.push_back([cut](size_t i, std::mt19937& r) -> uint8_t {
+            return i >= cut ? static_cast<uint8_t>(r()) : static_cast<uint8_t>(125 + r() % 6);
+        });
+        gens.push_back([cut](size_t i, std::mt19937& r) -> uint8_t {
+            return static_cast<uint8_t>((i >= cut && i < cut + 5000 ? 60 : 125) + r() % 8);
+        });
+    }
+    // 13-wide and moderate outlier rates around the fallback threshold.
+    for (uint32_t pct : {2u, 4u, 5u, 6u, 10u, 20u, 30u}) {
+        gens.push_back([pct](size_t, std::mt19937& r) -> uint8_t {
+            return r() % 100 < pct ? static_cast<uint8_t>(r()) : static_cast<uint8_t>(110 + r() % 12);
+        });
+    }
+    // Outlier placed in every tail position and lane.
+    gens.push_back([](size_t i, std::mt19937& r) -> uint8_t {
+        return (i % 97) == (i / 97) % 32 ? uint8_t{0} : static_cast<uint8_t>(127 - r() % 3);
+    });
+
+    uint32_t seed = 1;
+    for (const auto& g : gens) {
+        for (size_t n : {size_t{8191}, size_t{8192}, size_t{8193}, size_t{8208}, size_t{8224},
+                         size_t{9216}, size_t{9217}, size_t{12288 + 16}, size_t{40000}, size_t{100003}}) {
+            check_histogram_exact(make_exps(n, seed++, g));
+        }
+        check_histogram_and_encode(make_exps(100003, seed++, g), true);
+    }
+
+    // Unaligned start offsets.
+    {
+        const auto big = make_exps(50000, 99, narrow);
+        for (size_t off = 1; off < 9; ++off) {
+            uint32_t ref[256] = {}, got[256];
+            const size_t len = big.size() - off;
+            for (size_t i = 0; i < len; ++i) ++ref[(big[off + i] >> 7) & 0xFFu];
+            compute_exponent_histogram(big.data() + off, len, got);
+            REQUIRE(std::memcmp(ref, got, sizeof(ref)) == 0);
+        }
+    }
+
+    // All tail lengths, both below and above the NEON threshold.
+    for (size_t t = 0; t <= 129; ++t) {
+        check_histogram_and_encode(make_exps(t, seed++, narrow));
+        for (size_t base : {size_t{8192}, size_t{18432}, size_t{36864}}) {
+            for (uint8_t last : {uint8_t{0}, uint8_t{125}, uint8_t{255}}) {
+                auto d = make_exps(base + t, seed++, narrow);
+                d.back() = static_cast<uint16_t>(last << 7);
+                check_histogram_exact(d);
+            }
+        }
+        check_histogram_and_encode(make_exps(8192 + t, seed++, narrow));
+    }
+    for (size_t n : {size_t{1023}, size_t{1024}, size_t{1025}, size_t{511}, size_t{512}, size_t{513}}) {
+        check_histogram_and_encode(make_exps(n, seed++, narrow));
+        check_histogram_and_encode(make_exps(n, seed++, uniform));
+    }
+
+    // Single-bin saturation: > 255 within one lane, > 65535 overall.
+    for (uint8_t e : {uint8_t{0}, uint8_t{11}, uint8_t{12}, uint8_t{127}, uint8_t{244}, uint8_t{255}}) {
+        for (size_t n : {size_t{4096}, size_t{8192}, size_t{9216}, size_t{12288}, size_t{12289},
+                         size_t{16383}, size_t{65535}, size_t{65536}, size_t{65537}, size_t{70000},
+                         size_t{200001}}) {
+            std::vector<uint16_t> d(n, static_cast<uint16_t>(0x8040u | (e << 7)));
+            check_histogram_exact(d);
+            d[n / 2 + 3] = static_cast<uint16_t>((e ^ 1u) << 7);
+            check_histogram_exact(d);
+        }
+        std::vector<uint16_t> d(70000, static_cast<uint16_t>(0x0011u | (e << 7)));
+        check_histogram_and_encode(d, true);
+        d.back() = static_cast<uint16_t>((e ^ 2u) << 7);
+        check_histogram_and_encode(d, true);
+    }
+
+    // zero_heavy fallback and 1 MiB / 8 MiB gaussian-like, zero_heavy, uniform.
+    for (size_t bytes : {size_t{1} << 20, size_t{8} << 20}) {
+        const size_t n = bytes / 2;
+        std::mt19937 rng(static_cast<uint32_t>(bytes));
+        std::normal_distribution<float> g(0.0f, 0.5f);
+        std::vector<uint16_t> gauss(n);
+        for (auto& v : gauss) {
+            const float f = g(rng);
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            v = static_cast<uint16_t>(bits >> 16);
+        }
+        check_histogram_and_encode(gauss, true);
+        check_histogram_and_encode(make_relu_bf16(n, 500, 7), true);
+        check_histogram_and_encode(make_relu_bf16(n, 970, 8));
+        check_histogram_and_encode(make_exps(n, 9, uniform));
+    }
+    for (uint32_t z : {0u, 30u, 60u, 200u, 500u, 800u, 950u, 990u, 1000u}) {
+        check_histogram_and_encode(make_relu_bf16(70001, z, 100 + z), true);
+    }
+    uint32_t h[256];
+    std::memset(h, 0xFF, sizeof(h));
+    compute_exponent_histogram(nullptr, 100000, h);
+    for (uint32_t v : h) REQUIRE(v == 0);
+    std::cout << "histogram window boundary test passed\n";
+}
+
 void test_compression_rate_formula() {
     REQUIRE(std::fabs(compression_rate_percent(0, 0) - 0.0) < 1e-12);
     REQUIRE(std::fabs(compression_rate_percent(1000, 625) - 37.5) < 1e-12);
@@ -410,6 +574,7 @@ int main() {
     test_prior_and_stale_prior();
     test_noncontiguous_prior_coverage();
     test_enc_init_max_sym_boundaries();
+    test_histogram_window_boundaries();
     test_simd_vs_scalar_consistency();
     test_corrupt_inputs_rejected();
     test_compression_rate_formula();

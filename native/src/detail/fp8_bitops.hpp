@@ -40,21 +40,70 @@ inline size_t fp8_payload_bytes(size_t n, uint8_t payload_bits) {
 // E4M3FN: 1 sign (bit 7) + 4 exp (bits 6..3) + 3 mantissa (bits 2..0)
 //   exp     = (b >> 3) & 0x0F
 //   payload = ((b >> 4) & 0x08) | (b & 0x07)   (4-bit nibble, big-endian pairs)
-inline void split_e4m3_range(const uint8_t* src, size_t n, uint8_t* exp_out, uint8_t* payload_packed_out) {
+// src, exp_out and payload_packed_out must not overlap.
+#if defined(_MSC_VER)
+#define ACT_CODEC_FP8_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define ACT_CODEC_FP8_RESTRICT __restrict__
+#else
+#define ACT_CODEC_FP8_RESTRICT
+#endif
+
+#if ACT_CODEC_FP8_USE_NEON
+// exp = (v >> 3) & 0x0F
+inline uint8x16_t e4m3_exp_neon(uint8x16_t v) {
+    return vandq_u8(vshrq_n_u8(v, 3), vdupq_n_u8(0x0Fu));
+}
+// payload nibble = ((v >> 4) & 0x08) | (v & 0x07)
+inline uint8x16_t e4m3_pay_neon(uint8x16_t v) {
+    return vbslq_u8(vdupq_n_u8(0x08u), vshrq_n_u8(v, 4), vandq_u8(v, vdupq_n_u8(0x07u)));
+}
+// 32 payload nibbles -> 16 bytes: high nibble from the even element, low from the odd.
+inline uint8x16_t e4m3_pack32_neon(uint8x16_t p0, uint8x16_t p1) {
+    return vsliq_n_u8(vuzp2q_u8(p0, p1), vuzp1q_u8(p0, p1), 4);
+}
+#endif
+
+inline void split_e4m3_range(const uint8_t* ACT_CODEC_FP8_RESTRICT src, size_t n,
+                             uint8_t* ACT_CODEC_FP8_RESTRICT exp_out,
+                             uint8_t* ACT_CODEC_FP8_RESTRICT payload_packed_out) {
     size_t i = 0;
 #if ACT_CODEC_FP8_USE_NEON
-    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
-    const uint8x16_t mask08 = vdupq_n_u8(0x08u);
-    const uint8x16_t mask07 = vdupq_n_u8(0x07u);
-    for (; i + 16 <= n; i += 16) {
+    const size_t n64 = n & ~static_cast<size_t>(63u);
+    if (n64 != 0) {
+        const uint8_t* ACT_CODEC_FP8_RESTRICT q = src;
+        uint8_t* ACT_CODEC_FP8_RESTRICT e = exp_out;
+        uint8_t* ACT_CODEC_FP8_RESTRICT p = payload_packed_out;
+        const uint8_t* const end = src + n64;
+        for (; q < end; q += 64, e += 64, p += 32) {
+            const uint8x16_t v0 = vld1q_u8(q);
+            const uint8x16_t v1 = vld1q_u8(q + 16);
+            const uint8x16_t v2 = vld1q_u8(q + 32);
+            const uint8x16_t v3 = vld1q_u8(q + 48);
+            vst1q_u8(e, e4m3_exp_neon(v0));
+            vst1q_u8(e + 16, e4m3_exp_neon(v1));
+            vst1q_u8(e + 32, e4m3_exp_neon(v2));
+            vst1q_u8(e + 48, e4m3_exp_neon(v3));
+            vst1q_u8(p, e4m3_pack32_neon(e4m3_pay_neon(v0), e4m3_pay_neon(v1)));
+            vst1q_u8(p + 16, e4m3_pack32_neon(e4m3_pay_neon(v2), e4m3_pay_neon(v3)));
+        }
+        i = n64;
+    }
+    // Tail: keep vector paths for 32B/16B remainders (AdaCode NEON calls with < 32 B).
+    if (i + 32 <= n) {
+        const uint8x16_t v0 = vld1q_u8(src + i);
+        const uint8x16_t v1 = vld1q_u8(src + i + 16);
+        vst1q_u8(exp_out + i, e4m3_exp_neon(v0));
+        vst1q_u8(exp_out + i + 16, e4m3_exp_neon(v1));
+        vst1q_u8(payload_packed_out + (i >> 1), e4m3_pack32_neon(e4m3_pay_neon(v0), e4m3_pay_neon(v1)));
+        i += 32;
+    }
+    if (i + 16 <= n) {
         const uint8x16_t v = vld1q_u8(src + i);
-        const uint8x16_t e = vandq_u8(vshrq_n_u8(v, 3), mask0f);
-        vst1q_u8(exp_out + i, e);
-        const uint8x16_t p = vorrq_u8(vandq_u8(vshrq_n_u8(v, 4), mask08), vandq_u8(v, mask07));
-        const uint8x16_t even = vuzp1q_u8(p, p);
-        const uint8x16_t odd = vuzp2q_u8(p, p);
-        const uint8x8_t packed = vorr_u8(vshl_n_u8(vget_low_u8(even), 4), vget_low_u8(odd));
-        vst1_u8(payload_packed_out + (i >> 1), packed);
+        vst1q_u8(exp_out + i, e4m3_exp_neon(v));
+        const uint8x16_t p = e4m3_pay_neon(v);
+        vst1_u8(payload_packed_out + (i >> 1), vget_low_u8(e4m3_pack32_neon(p, p)));
+        i += 16;
     }
 #endif
     for (; i + 2 <= n; i += 2) {
@@ -73,6 +122,8 @@ inline void split_e4m3_range(const uint8_t* src, size_t n, uint8_t* exp_out, uin
         payload_packed_out[i >> 1] = static_cast<uint8_t>(p0 << 4);
     }
 }
+
+#undef ACT_CODEC_FP8_RESTRICT
 
 inline void extract_e4m3_payload_range(const uint8_t* src, size_t n, uint8_t* payload_packed_out) {
     size_t i = 0;
