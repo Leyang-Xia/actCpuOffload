@@ -952,10 +952,58 @@ static inline uint8_t nmask8(uint8x8_t ids, uint8x8_t thr)
  * 4 extra symbols/iter are done with GPR gathers interleaved between them
  * (20 sym/iter total).
  */
+/* Max symbol in sym[0, n).  Full 16-byte loads only; the tail is scalar,
+ * so a buffer sized exactly to n is never over-read.  Horizontal max is
+ * checked every 256 symbols so a block whose max is already >= 32 (the
+ * general 0..255 path) can stop early. */
+static inline uint8_t init_neon_max_sym(const uint8_t *sym, int n)
+{
+    uint8_t m = 0;
+    int i = 0;
+    if (n >= 16) {
+        uint8x16_t acc = vdupq_n_u8(0);
+        int since = 0;
+        for (; i + 16 <= n; i += 16) {
+            acc = vmaxq_u8(acc, vld1q_u8(sym + i));
+            if (++since == 16) {
+                m = vmaxvq_u8(acc);
+                if (m >= 32) return m;
+                since = 0;
+            }
+        }
+        m = vmaxvq_u8(acc);
+    }
+    for (; i < n; i++) {
+        if (sym[i] > m) m = sym[i];
+    }
+    return m;
+}
+
 static inline void init_neon(uint8_t *ranks, int n,
                                 const uint8_t *sym, const uint8_t *s2r)
 {
     int i = 0;
+    /* Small-alphabet blocks: one table lookup per 16 symbols.
+     * max_sym < 16 -> vqtbl1 over s2r[0,16); max_sym < 32 -> vqtbl2 over s2r[0,32).
+     * Otherwise fall through to the original 4-round 0..255 gather. */
+    if (n > 0) {
+        const uint8_t max_sym = init_neon_max_sym(sym, n);
+        if (max_sym < 32) {
+            if (max_sym < 16) {
+                const uint8x16_t t = vld1q_u8(s2r);
+                for (; i + 16 <= n; i += 16)
+                    vst1q_u8(ranks + i, vqtbl1q_u8(t, vld1q_u8(sym + i)));
+            } else {
+                uint8x16x2_t t;
+                t.val[0] = vld1q_u8(s2r);
+                t.val[1] = vld1q_u8(s2r + 16);
+                for (; i + 16 <= n; i += 16)
+                    vst1q_u8(ranks + i, vqtbl2q_u8(t, vld1q_u8(sym + i)));
+            }
+            for (; i < n; i++) ranks[i] = s2r[sym[i]];
+            return;
+        }
+    }
     if (n >= 20) {
         uint8x16x4_t t0, t1, t2, t3;
         t0.val[0]=vld1q_u8(s2r     ); t0.val[1]=vld1q_u8(s2r + 16);

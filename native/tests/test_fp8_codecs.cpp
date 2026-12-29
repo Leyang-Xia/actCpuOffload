@@ -418,6 +418,77 @@ void test_corrupted_exception_bounds() {
     std::cout << "corrupted ADF8 exception bounds checks passed\n";
 }
 
+
+void test_pivco_fp8_enc_init_max_sym() {
+    using namespace act_codec::pivco_fp8;
+    const std::string startup = pivco_prims_backend_name();
+    const size_t sizes[] = {0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1024, 16384 + 17};
+    struct Case { Format fmt; uint8_t max_exp; };
+    const Case cases[] = {
+        {Format::E4M3FN, 0}, {Format::E4M3FN, 15},
+        {Format::E5M2, 0}, {Format::E5M2, 15}, {Format::E5M2, 16}, {Format::E5M2, 31},
+    };
+    EncodeOptions opts;
+    opts.fallback_on_expansion = false;
+
+    auto pack = [](Format fmt, uint8_t exp, uint8_t sign, uint8_t mant) -> uint8_t {
+        if (fmt == Format::E4M3FN) {
+            return static_cast<uint8_t>((sign << 7) | ((exp & 0x0Fu) << 3) | (mant & 0x07u));
+        }
+        return static_cast<uint8_t>((sign << 7) | ((exp & 0x1Fu) << 2) | (mant & 0x03u));
+    };
+
+    for (const Case& c : cases) {
+        for (size_t n : sizes) {
+            for (int place = 0; place < 3; ++place) {
+                if (n == 0 && place != 0) continue;
+                std::vector<uint8_t> data(n);
+                for (size_t i = 0; i < n; ++i) {
+                    uint8_t e = 0;
+                    if (c.max_exp != 0) {
+                        e = static_cast<uint8_t>((i * 5u + 1u) % (static_cast<unsigned>(c.max_exp) + 1u));
+                        if (e == c.max_exp) e = static_cast<uint8_t>(c.max_exp - 1u);
+                    }
+                    data[i] = pack(c.fmt, e, static_cast<uint8_t>(i & 1u), static_cast<uint8_t>(i & 3u));
+                }
+                if (n > 0 && c.max_exp != 0) {
+                    size_t pos = place == 0 ? 0 : (place == 1 ? n / 2 : n - 1);
+                    data[pos] = pack(c.fmt, c.max_exp, 1, 1);
+                    if (n > 1) {
+                        const size_t other = pos == 0 ? 1 : 0;
+                        data[other] = pack(c.fmt, 0, 0, 0);
+                    }
+                }
+                REQUIRE(select_pivco_prims_backend(nullptr));
+                std::vector<uint8_t> neon1, neon4, reuse1, reuse4;
+                encode(data.data(), n, c.fmt, neon1, opts);
+                encode_parallel(data.data(), n, c.fmt, neon4, 4, opts);
+                REQUIRE(neon1 == neon4);
+                Prior prior = fit_prior(data.data(), n, c.fmt);
+                encode(data.data(), n, c.fmt, reuse1, opts, &prior);
+                encode_parallel(data.data(), n, c.fmt, reuse4, 4, opts, &prior);
+                REQUIRE(reuse1 == neon1);
+                REQUIRE(reuse4 == neon1);
+
+                REQUIRE(select_pivco_prims_backend("scalar"));
+                std::vector<uint8_t> scalar1;
+                encode(data.data(), n, c.fmt, scalar1, opts);
+                REQUIRE(scalar1 == neon1);
+                REQUIRE(select_pivco_prims_backend(nullptr));
+
+                std::vector<uint8_t> dec;
+                REQUIRE(decode(neon1.data(), neon1.size(), dec));
+                REQUIRE(dec == data);
+                std::vector<uint8_t> dec4;
+                REQUIRE(decode_parallel(neon4.data(), neon4.size(), dec4, 4));
+                REQUIRE(dec4 == data);
+            }
+        }
+    }
+    REQUIRE(std::string(pivco_prims_backend_name()) == startup);
+    std::cout << "pivco fp8 enc_init max_sym boundary test passed\n";
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--interop-encode") {
         if (argc < 6) return 2;
@@ -462,6 +533,7 @@ int main(int argc, char** argv) {
               << " (histogram=scalar)\n";
 
     test_bf16_sanity();
+    test_pivco_fp8_enc_init_max_sym();
     test_all_byte_values_and_tails();
     test_single_symbol_and_raw_fallback();
     test_selectors_and_reuse_prior();

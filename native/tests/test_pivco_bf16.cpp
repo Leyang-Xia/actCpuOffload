@@ -319,6 +319,78 @@ void test_noncontiguous_prior_coverage() {
     std::cout << "noncontiguous prior coverage test passed\n";
 }
 
+
+void test_enc_init_max_sym_boundaries() {
+    const std::string startup = pivco_prims_backend_name();
+    const size_t sizes[] = {0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1024, 16384 + 17, 32768 + 33};
+    const uint8_t maxes[] = {0, 15, 16, 31, 32, 255};
+    EncodeOptions opts;
+    opts.fallback_on_expansion = false;
+
+    auto make = [](size_t n, uint8_t max_sym, int place) {
+        std::vector<uint16_t> data(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t e = 0;
+            if (max_sym != 0) {
+                e = static_cast<uint8_t>((i * 3u + 1u) % (static_cast<unsigned>(max_sym) + 1u));
+                if (e == max_sym) e = static_cast<uint8_t>(max_sym - 1u);
+            }
+            data[i] = static_cast<uint16_t>((static_cast<uint16_t>(e) << 7) | static_cast<uint16_t>(i & 0x7Fu));
+        }
+        if (n > 0 && max_sym != 0) {
+            size_t pos = 0;
+            if (place == 1) pos = n / 2;
+            else if (place == 2) pos = n - 1;
+            data[pos] = static_cast<uint16_t>((static_cast<uint16_t>(max_sym) << 7) | 0x15u);
+            // Keep a second exponent so the single-symbol fast path is not taken,
+            // except when max_sym == 0.
+            if (n > 1) {
+                const size_t other = (pos == 0) ? 1 : 0;
+                data[other] = static_cast<uint16_t>(static_cast<uint16_t>(max_sym > 0 ? 0 : 1) << 7);
+            }
+        }
+        return data;
+    };
+
+    for (uint8_t mx : maxes) {
+        for (size_t n : sizes) {
+            for (int place = 0; place < 3; ++place) {
+                if (n == 0 && place != 0) continue;
+                auto data = make(n, mx, place);
+                REQUIRE(select_pivco_prims_backend(nullptr));
+                std::vector<uint8_t> neon1, neon4, reuse1, reuse4;
+                encode(data.data(), n, neon1, opts);
+                encode_parallel(data.data(), n, neon4, 4, opts);
+                REQUIRE(neon1 == neon4);
+                Prior prior = fit_prior(data.data(), n);
+                encode(data.data(), n, reuse1, opts, &prior);
+                encode_parallel(data.data(), n, reuse4, 4, opts, &prior);
+                REQUIRE(reuse1 == neon1);
+                REQUIRE(reuse4 == neon1);
+
+                REQUIRE(select_pivco_prims_backend("scalar"));
+                std::vector<uint8_t> scalar1, scalar_reuse;
+                encode(data.data(), n, scalar1, opts);
+                encode(data.data(), n, scalar_reuse, opts, &prior);
+                REQUIRE(scalar1 == neon1);
+                REQUIRE(scalar_reuse == neon1);
+                REQUIRE(select_pivco_prims_backend(nullptr));
+
+                if (n == 0) {
+                    std::vector<uint16_t> dec;
+                    REQUIRE(decode(neon1.data(), neon1.size(), dec));
+                    REQUIRE(dec.empty());
+                } else {
+                    check_roundtrip(data, opts, nullptr, 1);
+                    check_roundtrip(data, opts, &prior, 4);
+                }
+            }
+        }
+    }
+    REQUIRE(std::string(pivco_prims_backend_name()) == startup);
+    std::cout << "enc_init max_sym boundary test passed\n";
+}
+
 void test_compression_rate_formula() {
     REQUIRE(std::fabs(compression_rate_percent(0, 0) - 0.0) < 1e-12);
     REQUIRE(std::fabs(compression_rate_percent(1000, 625) - 37.5) < 1e-12);
@@ -337,6 +409,7 @@ int main() {
     test_parallel_and_block_sizes();
     test_prior_and_stale_prior();
     test_noncontiguous_prior_coverage();
+    test_enc_init_max_sym_boundaries();
     test_simd_vs_scalar_consistency();
     test_corrupt_inputs_rejected();
     test_compression_rate_formula();
