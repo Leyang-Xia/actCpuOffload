@@ -1,0 +1,40 @@
+#pragma once
+#define FSE_NCountWriteBound act_FSE_NCountWriteBound
+#define FSE_buildCTable act_FSE_buildCTable
+#define FSE_buildCTable_raw act_FSE_buildCTable_raw
+#define FSE_buildCTable_rle act_FSE_buildCTable_rle
+#define FSE_buildCTable_wksp act_FSE_buildCTable_wksp
+#define FSE_buildDTable act_FSE_buildDTable
+#define FSE_buildDTable_raw act_FSE_buildDTable_raw
+#define FSE_buildDTable_rle act_FSE_buildDTable_rle
+#define FSE_compress act_FSE_compress
+#define FSE_compress2 act_FSE_compress2
+#define FSE_compressBound act_FSE_compressBound
+#define FSE_compress_usingCTable act_FSE_compress_usingCTable
+#define FSE_compress_wksp act_FSE_compress_wksp
+#define FSE_createCTable act_FSE_createCTable
+#define FSE_createDTable act_FSE_createDTable
+#define FSE_decompress act_FSE_decompress
+#define FSE_decompress_usingDTable act_FSE_decompress_usingDTable
+#define FSE_decompress_wksp act_FSE_decompress_wksp
+#define FSE_freeCTable act_FSE_freeCTable
+#define FSE_freeDTable act_FSE_freeDTable
+#define FSE_getErrorName act_FSE_getErrorName
+#define FSE_normalizeCount act_FSE_normalizeCount
+#define FSE_optimalTableLog act_FSE_optimalTableLog
+#define FSE_optimalTableLog_internal act_FSE_optimalTableLog_internal
+#define FSE_readNCount act_FSE_readNCount
+#define FSE_versionNumber act_FSE_versionNumber
+#define FSE_writeNCount act_FSE_writeNCount
+#define HIST_count act_HIST_count
+#define HIST_countFast act_HIST_countFast
+#define HIST_countFast_wksp act_HIST_countFast_wksp
+#define HIST_count_simple act_HIST_count_simple
+#define HIST_count_wksp act_HIST_count_wksp
+#define HIST_isError act_HIST_isError
+#define HUF_getErrorName act_HUF_getErrorName
+#define HUF_isError act_HUF_isError
+#define HUF_readStats act_HUF_readStats
+#if defined(ACT_FSE_RENAME_ERROR)
+#define FSE_isError act_FSE_isError
+#endif

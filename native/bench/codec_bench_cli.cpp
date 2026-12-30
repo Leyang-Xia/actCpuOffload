@@ -1,6 +1,7 @@
 #include "act_codec/adacode.hpp"
 #include "act_codec/adacode_fp8.hpp"
 #include "act_codec/pivco_bf16.hpp"
+#include "act_codec/fse_codec.hpp"
 #include "act_codec/pivco_fp8.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -134,8 +136,29 @@ void fill_isa(BenchRow& r) {
     r.isa_pivco_prims = std::string(act_codec::pivco_fp8::pivco_prims_backend_name()) + " (histogram=scalar)";
 }
 
+#include "fse_bench.hpp"
+
+std::vector<std::string> parse_algos(const std::string& s) {
+    if (s == "all") return {"adacode", "pivco"};
+    std::vector<std::string> res;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) res.push_back(item);
+    }
+    return res;
+}
+
 BenchRow run_bf16(const std::vector<uint16_t>& data, const std::string& algo, const std::string& mode,
-                  size_t threads, int warmup, int repeats, const std::string& phase, bool verify) {
+                  size_t threads, int warmup, int repeats, const std::string& phase, bool verify,
+                  const FseBenchConfig& fse_cfg) {
+    if (algo == "fse") {
+        return run_fse_bf16(data, mode, threads, warmup, repeats, phase, verify, fse_cfg);
+    }
+    if (algo != "adacode" && algo != "pivco") {
+        std::cerr << "Unknown algo: " << algo << "\n";
+        std::exit(2);
+    }
     BenchRow r;
     r.dtype = "bf16";
     r.algo = algo;
@@ -257,7 +280,14 @@ BenchRow run_bf16(const std::vector<uint16_t>& data, const std::string& algo, co
 
 BenchRow run_fp8(const std::vector<uint8_t>& data, const std::string& dtype, const std::string& algo,
                  const std::string& mode, size_t threads, int warmup, int repeats,
-                 const std::string& phase, bool verify) {
+                 const std::string& phase, bool verify, const FseBenchConfig& fse_cfg) {
+    if (algo == "fse") {
+        return run_fse_fp8(data, dtype, mode, threads, warmup, repeats, phase, verify, fse_cfg);
+    }
+    if (algo != "adacode" && algo != "pivco") {
+        std::cerr << "Unknown algo: " << algo << "\n";
+        std::exit(2);
+    }
     BenchRow r;
     r.dtype = dtype;
     r.algo = algo;
@@ -382,7 +412,7 @@ BenchRow run_fp8(const std::vector<uint8_t>& data, const std::string& dtype, con
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog << " [options]\n"
               << "  --dtype <bf16|e4m3|e5m2|all>     (default: all)\n"
-              << "  --algo <adacode|pivco|all>       (default: all)\n"
+              << "  --algo <adacode|pivco|fse|all|a,b> (default: all = adacode,pivco; 3-way: adacode,pivco,fse)\n"
               << "  --mode <online|reuse|all>        (default: all)\n"
               << "  --threads <list>                 (default: 1,4)\n"
               << "  --size <bytes>                   (default: 1048576)\n"
@@ -392,7 +422,9 @@ void print_usage(const char* prog) {
               << "  --repeats <N>                    (default: 30)\n"
               << "  --format <table|csv|json>        (default: table)\n"
               << "  --phase <both|encode|decode>     (default: both; encode/decode time only that phase)\n"
-              << "  --no-verify                      (skip the roundtrip comparison; decode status is still checked)\n";
+              << "  --no-verify                      (skip the roundtrip comparison; decode status is still checked)\n"
+              << "  --fse-table-log <5..12>          (FSE-only: override tableLog; default E4M3/E5M2=9, BF16=10)\n"
+              << "  --fse-external-prior             (FSE-only with --mode reuse: omit inline NCount descriptor)\n";
 }
 
 }  // namespace
@@ -411,6 +443,8 @@ int main(int argc, char** argv) {
     std::string phase = "both";
     bool verify = true;
     bool size_specified = false;
+    FseBenchConfig fse_cfg;
+    bool fse_table_log_specified = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -430,18 +464,63 @@ int main(int argc, char** argv) {
         else if (a == "--format") out_fmt = need_val("--format");
         else if (a == "--phase") phase = need_val("--phase");
         else if (a == "--no-verify") verify = false;
+        else if (a == "--fse-table-log") {
+            const std::string value = need_val("--fse-table-log");
+            int v = 0;
+            try {
+                size_t consumed = 0;
+                v = std::stoi(value, &consumed);
+                if (consumed != value.size() || value.find_first_not_of("0123456789") != std::string::npos) {
+                    throw std::invalid_argument("invalid integer");
+                }
+            } catch (const std::invalid_argument&) {
+                std::cerr << "Invalid --fse-table-log value: '" << value
+                          << "'; expected an integer in [5, 12]\n";
+                return 2;
+            } catch (const std::out_of_range&) {
+                std::cerr << "--fse-table-log value out of range: '" << value
+                          << "'; expected an integer in [5, 12]\n";
+                return 2;
+            }
+            if (v < 5 || v > 12) {
+                std::cerr << "--fse-table-log must be in [5, 12]\n";
+                return 2;
+            }
+            fse_cfg.table_log = static_cast<uint8_t>(v);
+            fse_table_log_specified = true;
+        }
+        else if (a == "--fse-external-prior") fse_cfg.external_prior = true;
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
         else { std::cerr << "Unknown arg: " << a << "\n"; print_usage(argv[0]); return 2; }
     }
 
     std::vector<std::string> dtypes = (dtype_arg == "all") ? std::vector<std::string>{"bf16", "e4m3", "e5m2"}
                                                            : std::vector<std::string>{dtype_arg};
-    std::vector<std::string> algos = (algo_arg == "all") ? std::vector<std::string>{"adacode", "pivco"}
-                                                         : std::vector<std::string>{algo_arg};
+    std::vector<std::string> algos = parse_algos(algo_arg);
+    if (algos.empty()) {
+        std::cerr << "--algo list is empty\n";
+        return 2;
+    }
+    for (const auto& al : algos) {
+        if (al != "adacode" && al != "pivco" && al != "fse") {
+            std::cerr << "Unknown --algo: " << al << "\n";
+            return 2;
+        }
+    }
     std::vector<std::string> modes = (mode_arg == "all") ? std::vector<std::string>{"online", "reuse"}
                                                          : std::vector<std::string>{mode_arg};
     std::vector<size_t> thread_list = parse_threads(threads_arg);
 
+    if (fse_table_log_specified || fse_cfg.external_prior) {
+        if (algos.size() != 1 || algos[0] != "fse") {
+            std::cerr << "--fse-table-log / --fse-external-prior require --algo fse only\n";
+            return 2;
+        }
+    }
+    if (fse_cfg.external_prior && (modes.size() != 1 || modes[0] != "reuse")) {
+        std::cerr << "--fse-external-prior requires --mode reuse\n";
+        return 2;
+    }
     if (phase != "both" && phase != "encode" && phase != "decode") {
         std::cerr << "--phase must be both|encode|decode\n";
         return 2;
@@ -476,7 +555,7 @@ int main(int argc, char** argv) {
             for (const auto& algo : algos) {
                 for (const auto& mode : modes) {
                     for (size_t th : thread_list) {
-                        rows.push_back(run_bf16(bf16, algo, mode, th, warmup, repeats, phase, verify));
+                        rows.push_back(run_bf16(bf16, algo, mode, th, warmup, repeats, phase, verify, fse_cfg));
                     }
                 }
             }
@@ -495,7 +574,7 @@ int main(int argc, char** argv) {
             for (const auto& algo : algos) {
                 for (const auto& mode : modes) {
                     for (size_t th : thread_list) {
-                        rows.push_back(run_fp8(fp8, dt, algo, mode, th, warmup, repeats, phase, verify));
+                        rows.push_back(run_fp8(fp8, dt, algo, mode, th, warmup, repeats, phase, verify, fse_cfg));
                     }
                 }
             }

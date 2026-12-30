@@ -222,3 +222,5 @@ add_test(NAME test_fp8_codecs COMMAND test_fp8_codecs)
 add_executable(codec_bench_cli bench/codec_bench_cli.cpp)
 target_link_libraries(codec_bench_cli PRIVATE act_codec)
 target_compile_options(codec_bench_cli PRIVATE -Wall -Wextra -Wpedantic)
+
+include(cmake/fse.cmake)

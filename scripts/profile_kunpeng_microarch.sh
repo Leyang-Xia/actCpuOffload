@@ -22,6 +22,7 @@
 #   --include-e5m2       also profile E5M2 (offline-generated E5M2 input)
 #   --include-4t         also profile 4 threads
 #   --include-numa       also run Part B NUMA / pinning comparison (4T, 8 MiB)
+#   --include-fse        also profile standalone FSE baseline (INCLUDE_FSE=1)
 #   --parse-perf F       parse one perf stat -x, file and print JSON (self test)
 #   -h | --help
 #
@@ -51,8 +52,9 @@ FP8_INPUT="${FP8_INPUT:-}"
 INCLUDE_E5M2=0
 INCLUDE_4T=0
 INCLUDE_NUMA=0
+INCLUDE_FSE="${INCLUDE_FSE:-0}"
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -74,6 +76,7 @@ while [ $# -gt 0 ]; do
     --include-e5m2) INCLUDE_E5M2=1; shift ;;
     --include-4t) INCLUDE_4T=1; shift ;;
     --include-numa) INCLUDE_NUMA=1; shift ;;
+    --include-fse) INCLUDE_FSE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -230,7 +233,7 @@ def part_a(manifest, out_dir, meta):
         dec = num(c.get("dec_mb_s"))
         ok = c.get("roundtrip_ok", "N/A")
         grp = "%s %s %s %s %sT %s" % ("BF16" if dtype == "bf16" else dtype.upper(),
-                                   "AdaCode" if algo == "adacode" else "PivCo",
+                                   {"adacode": "AdaCode", "pivco": "PivCo", "fse": "FSE"}.get(algo, algo),
                                    size_label(size), mode, threads, phase)
         cfg = "offline input, warmup=%d repeats=%d, bytes=%dx%d" % (meta["warmup"], meta["repeats"], passes, raw)
         enc_s = "-" if phase == "decode" else fmt(enc, 1)
@@ -274,7 +277,7 @@ def part_b(manifest, out_dir):
         d = data[key]
         base = d.get("default", (None, None))
         grp = "%s %s 8 MiB %s 4T" % ("BF16" if dtype == "bf16" else dtype.upper(),
-                                     "AdaCode" if algo == "adacode" else "PivCo", mode)
+                                     {"adacode": "AdaCode", "pivco": "PivCo", "fse": "FSE"}.get(algo, algo), mode)
         row = [grp, "gaussian, 8 MiB, 4T", fmt(base[0], 1), fmt(base[1], 1)]
         for b in pinned:
             v = d.get(b, (None, None))
@@ -501,7 +504,7 @@ def scan_file(path, label):
                 ls["insns"], ls["neon"], ls["scalar"], ls["mem"], ls["stack_refs"], ls["stack_pair_refs"], ls["branches"]))
     return "\n".join(lines)
 
-CODEC_RE = re.compile(r"(act_codec::|slot_enc_|part_full_|merge_vec_|pivco|huff)", re.I)
+CODEC_RE = re.compile(r"(act_codec::|act_FSE_|slot_enc_|part_full_|merge_vec_|pivco|huff)", re.I)
 NON_CODEC_RE = re.compile(
     r"(^main$|mersenne|mt19937|normal_distribution|generate_canonical|\blibm\b|libc\.|libc-|libstdc\+\+|"
     r"\[kernel|__kernel|__libc|memcpy|memmove|memset|malloc|\bfree\b|operator new|operator delete|"
@@ -581,6 +584,10 @@ if ! "$BIN" --help >/dev/null 2>&1; then
 fi
 if ! "$BIN" --help 2>&1 | grep -q -- '--phase'; then
   echo "ERROR: $BIN does not support --phase/--input offline profiling. Rebuild codec_bench_cli from this tree." >&2
+  exit 1
+fi
+if [ "$INCLUDE_FSE" = 1 ] && ! "$BIN" --help 2>&1 | grep -q -- 'fse'; then
+  echo "ERROR: $BIN does not support --algo fse. Rebuild codec_bench_cli with FSE enabled." >&2
   exit 1
 fi
 if [ -z "$PY" ]; then
@@ -852,13 +859,15 @@ MAN_A="$OUT_DIR/part_a/manifest.tsv"
 if [ "$QUICK" = 1 ]; then SIZES="1048576"; else SIZES="1048576 8388608"; fi
 DTYPES="bf16 e4m3"
 [ "$INCLUDE_E5M2" = 1 ] && DTYPES="$DTYPES e5m2"
+ALGOS="adacode pivco"
+[ "$INCLUDE_FSE" = 1 ] && ALGOS="$ALGOS fse"
 THREADS="1"
 [ "$INCLUDE_4T" = 1 ] && THREADS="1 4"
 A_FAIL=0
 for size in $SIZES; do
   for dtype in $DTYPES; do
     inp="$(input_for "$dtype")"
-    for algo in adacode pivco; do
+    for algo in $ALGOS; do
       for mode in online reuse; do
         for th in $THREADS; do
           for phase in encode decode; do
@@ -904,7 +913,7 @@ if [ -z "$BIND_NAME" ]; then
 else
   note "pinning: $BIND_CMD"
   for dtype in bf16 e4m3; do
-    for algo in adacode pivco; do
+    for algo in $ALGOS; do
       for mode in online reuse; do
         for bind in default "$BIND_NAME"; do
           tag="${dtype}_${algo}_${mode}_4T_8388608_${bind}"
@@ -977,12 +986,23 @@ extract_symbol() {
 
 # spec: dtype algo mode base_label phases(comma-separated). reuse targets run encode only,
 # so online vs reuse isolates the PivCo encode hotspots without the histogram.
-for spec in "bf16 adacode online BF16_AdaCode_online encode,decode" \
-            "e4m3 adacode online E4M3FN_AdaCode_online encode,decode" \
-            "e4m3 pivco online E4M3FN_PivCo_online encode,decode" \
-            "bf16 pivco online BF16_PivCo_online encode,decode" \
-            "bf16 pivco reuse BF16_PivCo_reuse encode" \
-            "e4m3 pivco reuse E4M3FN_PivCo_reuse encode"; do
+PART_C_SPECS=(
+  "bf16 adacode online BF16_AdaCode_online encode,decode"
+  "e4m3 adacode online E4M3FN_AdaCode_online encode,decode"
+  "e4m3 pivco online E4M3FN_PivCo_online encode,decode"
+  "bf16 pivco online BF16_PivCo_online encode,decode"
+  "bf16 pivco reuse BF16_PivCo_reuse encode"
+  "e4m3 pivco reuse E4M3FN_PivCo_reuse encode"
+)
+if [ "$INCLUDE_FSE" = 1 ]; then
+  PART_C_SPECS+=(
+    "bf16 fse online BF16_FSE_online encode,decode"
+    "bf16 fse reuse BF16_FSE_reuse encode,decode"
+    "e4m3 fse online E4M3FN_FSE_online encode,decode"
+    "e4m3 fse reuse E4M3FN_FSE_reuse encode,decode"
+  )
+fi
+for spec in "${PART_C_SPECS[@]}"; do
   # shellcheck disable=SC2086
   set -- $spec
   dtype="$1"; algo="$2"; mode="$3"; base_label="$4"
@@ -1028,7 +1048,9 @@ $(grep -v '^#' "$rep" | grep -v '^[[:space:]]*$' | head -14)
     PART_C_TXT="$PART_C_TXT
 --- $label: perf record unavailable or skipped; static disassembly fallback ---"
     if [ "$HAVE_FULL_DISASM" = 1 ] && [ -n "$PY" ]; then
-      if [ "$algo" = adacode ] && [ "$dtype" = bf16 ]; then
+      if [ "$algo" = fse ]; then
+        if [ "$phase" = decode ]; then pats="fse_codec::.*decode_impl act_FSE_decompress_usingDTable"; else pats="fse_codec::.*encode_impl act_FSE_compress_usingCTable"; fi
+      elif [ "$algo" = adacode ] && [ "$dtype" = bf16 ]; then
         if [ "$phase" = decode ]; then pats="act_codec::decode_parallel[(] dispatch_decode_block_range"; else pats="act_codec::compute_exponent_histogram act_codec::encode[(]"; fi
       elif [ "$algo" = adacode ]; then
         if [ "$phase" = decode ]; then pats="adacode_fp8::.*decode_impl"; else pats="encode_block_fused"; fi
