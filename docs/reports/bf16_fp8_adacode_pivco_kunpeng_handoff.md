@@ -52,10 +52,10 @@
 ### 二、代码版本
 
 - 分支：`feat/codec-bf16-fp8-pivco`。
-- 需要的版本：包含 1T 纯编解码分相采集（`codec_bench_cli` 支持 `--phase`、`--no-verify`、`--input`，`scripts/profile_kunpeng_microarch.sh` 支持 `--fp8-input` / `--bf16-input`）以及 BF16 AdaCode 1T 路径不误建线程池修复，并包含 `0dc1efe` 之后下述 P0-1、P0-2 改动的最新提交。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。
+- 需要的版本：`00fd45e`，以及其后仍包含下述 P0-1、P0-2 的提交。该版本包含 1T 纯编解码分相采集（`codec_bench_cli` 支持 `--phase`、`--no-verify`、`--input`，`scripts/profile_kunpeng_microarch.sh` 支持 `--fp8-input` / `--bf16-input`）以及 BF16 AdaCode 1T 路径不误建线程池修复。拉取后以 `git rev-parse HEAD` 的实际值为准，并原样回传。下一次鲲鹏复测的对照基线为 `00fd45e` 的 1T、8 MiB 回传。
 - 不要改用 `feat/ascend-mindspeed-mm-swapcore` 或其他分支。
 
-**本轮相对 `0dc1efe` 的改动：**
+**`00fd45e` 相对 `0dc1efe` 已包含的改动：**
 
 - **P0-1（E4M3 拆分 64B 展开 + `init_neon` 按 `sym_to_rank` 元数据免扫块）**：
   - `native/src/detail/fp8_bitops.hpp`：`split_e4m3_range` 在 NEON 路径下改为每轮处理 64B，payload 用 `bsl` 提取，再用 `uzp1` / `uzp2` 与 `sli` 打包；输入和输出指针带 `__restrict` 约束（GCC / Clang 下为 `__restrict__`），要求互不重叠。剩余数据依次处理 32B、16B 的 NEON 尾部和标量尾部。`native/src/pivco_fp8.cpp` 与 `native/src/adacode_fp8.cpp` 共用此拆分（PivCo 由 `encode_impl` 中的 `encode_range` lambda 调用；AdaCode 的 NEON 主路径只在块尾剩余数据上调用）。
@@ -218,7 +218,7 @@ bash scripts/profile_kunpeng_microarch.sh \
   --bf16-input "$BF16_FILE"
 ```
 
-如需一并观察本轮 P1 对 E5M2 的影响，在上述完整采集命令末尾加 `--include-e5m2`，Part A 会追加 E5M2 的 online / reuse 吞吐。
+如需一并观察 E5M2，在上述完整采集命令末尾加 `--include-e5m2`，Part A 会追加 E5M2 的 online / reuse 吞吐。
 
 不传 `--fp8-input` 时脚本会离线生成 E4M3 合成输入，只适合冒烟，不作为真实激活结论。脚本结束时在终端打印 `SUMMARY.txt`。
 
@@ -362,7 +362,7 @@ bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/a
 
 | 实验组 | 配置说明 | 主要依据 | 观察内容 | 优化方向 |
 |---|---|---|---|---|
-| PivCo 直方图统计与建表 | Part A，PivCo encode 行，online 与 reuse 对照，BF16 与 E4M3 分别看 | online 与 reuse 的 encode `cycles/byte`、`instr/byte` 差值 | `isa_pivco_prims` 为 `neon (histogram=scalar)`，直方图为标量实现；差值越大，直方图统计与建表占比越高 | 直方图向量化、减少直方图的多次遍历与合并 |
+| PivCo 直方图统计与建表 | Part A，PivCo encode 行，online 与 reuse 对照，BF16 与 E4M3 分别看 | online 与 reuse 的 encode `cycles/byte`、`instr/byte` 差值 | `isa_pivco_prims` 固定显示 `neon (histogram=scalar)`。BF16 已改用 12 桶窄窗 NEON 快路径，越界或小尺寸回退到 8 路标量；E4M3/E5M2 仍为标量直方图。该固定字符串不能用来判断 BF16 是否走了 NEON 快路径。差值越大，直方图统计与建表占比越高 | 直方图向量化、减少直方图的多次遍历与合并 |
 | PivCo 字节拆分与外围适配层 | Part C，`BF16_PivCo_online_encode`、`E4M3FN_PivCo_online_encode` 及对应的 reuse encode 标签 | `pivco_fp8` `encode_impl` 及其调用的拆分函数的采样占比与热点指令 | `native/src/pivco_fp8.cpp` / `native/src/pivco_bf16.cpp` 中 `encode_impl`、`split_e4m3_range` / `split_e5m2_range` / `split_bf16_range` 的开销 | 合并拆分与后续编码的遍历、减少中间缓冲读写 |
 | PivCo 核心 NEON 编码 | Part C，BF16 与 E4M3 的 PivCo online encode 与 reuse encode 标签；静态反汇编回退时看 reuse encode 标签 | `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon` 的 self 采样占比与 `hot insn` / `hot loop` | 核心 PH 编码原语的热点指令、NEON 利用情况、访存与栈相对访存 | 针对热点指令减少访存、分支或依赖 |
 
@@ -372,16 +372,25 @@ bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/a
 - **online 与 reuse 对照**：reuse encode 跳过直方图统计与建表，因此对比同一 dtype 的 PivCo online encode 与 reuse encode 标签，可以看出直方图统计与建表相关符号在 online 编码中的占比；reuse encode 标签中的热点更集中在字节拆分、外围适配层和核心 NEON 编码函数。
 - **静态反汇编回退**：`perf record` 不可用或被跳过时，`BF16_PivCo_reuse_encode` 与 `E4M3FN_PivCo_reuse_encode` 会单独列出 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon` 的指令统计，可据此查看这三个函数的 NEON、访存与栈相对访存条数；online encode 标签的静态回退不单独列出这三个函数。
 
-**本轮鲲鹏复测相对 `0dc1efe` 的重点观察项：**
+**下一次鲲鹏复测相对 `00fd45e` 的重点观察项：**
 
 | 实验组 | 配置说明 | 对照基线 | 本轮重点观察 |
 |---|---|---|---|
-| E4M3 PivCo online / reuse encode（P0-1） | 鲲鹏-920 ARM64-NEON，1T，真实 E4M3 激活输入；Part A encode 行与 Part C `E4M3FN_PivCo_online_encode`、`E4M3FN_PivCo_reuse_encode` | `0dc1efe` 鲲鹏同配置结果 | online 与 reuse 的 `enc MB/s` 相对基线的变化，以及拆分 lambda（`pivco_fp8` `encode_impl` 的 `encode_range`，调用 `split_e4m3_range`）和 `slot_enc_init_neon` 热点占比的变化；对照共用拆分的 E4M3 AdaCode（Part A online / reuse encode）是否有提升或出现回退 |
-| E5M2 PivCo online / reuse encode（P0-1，可选） | 鲲鹏-920 ARM64-NEON，1T，离线合成 E5M2 输入；`scripts/profile_kunpeng_microarch.sh` 加 `--include-e5m2`，看 Part A encode 行 | `0dc1efe` 鲲鹏同配置结果（如有） | online 与 reuse 的 `enc MB/s` 相对基线的变化；Part C 不采集 E5M2，不比较 E5M2 的采样热点占比 |
-| BF16 PivCo online encode（P0-2） | 鲲鹏-920 ARM64-NEON，1T，离线 BF16 输入；Part A encode 行与 Part C `BF16_PivCo_online_encode` | `0dc1efe` 鲲鹏同配置结果 | `enc MB/s`、`instr/byte`、`cycles/byte` 及 `compute_exponent_histogram` 热点占比相对基线的变化；若回退的标量路径单列为 `compute_exponent_histogram_scalar`，一并记录其占比 |
-| BF16 PivCo reuse encode（保留验证） | 鲲鹏-920 ARM64-NEON，1T，离线 BF16 输入；Part A encode 行与 Part C `BF16_PivCo_reuse_encode` | `0dc1efe` 鲲鹏同配置结果 | 确认 `prior_covers_slice` NEON 256-bit 位图的收益继续保持：`enc MB/s` 与 `prior_covers_slice` 热点占比是否与基线接近 |
+| E4M3 PivCo online / reuse encode（P0-1） | 鲲鹏-920 ARM64-NEON，1T，真实 E4M3 激活输入；Part A encode 行与 Part C `E4M3FN_PivCo_online_encode`、`E4M3FN_PivCo_reuse_encode` | `00fd45e` 鲲鹏同配置结果 | online 与 reuse 的 `enc MB/s` 相对基线的变化，以及拆分 lambda（`pivco_fp8` `encode_impl` 的 `encode_range`，调用 `split_e4m3_range`）和 `slot_enc_init_neon` 热点占比的变化；对照共用拆分的 E4M3 AdaCode（Part A online / reuse encode）是否有提升或出现回退 |
+| E5M2 PivCo online / reuse encode（P0-1，可选） | 鲲鹏-920 ARM64-NEON，1T，离线合成 E5M2 输入；`scripts/profile_kunpeng_microarch.sh` 加 `--include-e5m2`，看 Part A encode 行 | `00fd45e` 鲲鹏同配置结果 | online 与 reuse 的 `enc MB/s` 相对基线的变化；Part C 不采集 E5M2，不比较 E5M2 的采样热点占比 |
+| BF16 PivCo online encode（P0-2） | 鲲鹏-920 ARM64-NEON，1T，离线 BF16 输入；Part A encode 行与 Part C `BF16_PivCo_online_encode` | `00fd45e` 鲲鹏同配置结果 | `enc MB/s`、`instr/byte`、`cycles/byte` 及 `compute_exponent_histogram` 热点占比相对基线的变化；若回退的标量路径单列为 `compute_exponent_histogram_scalar`，一并记录其占比 |
+| BF16 PivCo reuse encode（保留验证） | 鲲鹏-920 ARM64-NEON，1T，离线 BF16 输入；Part A encode 行与 Part C `BF16_PivCo_reuse_encode` | `00fd45e` 鲲鹏同配置结果 | 确认 `prior_covers_slice` NEON 256-bit 位图的收益继续保持：`enc MB/s` 与 `prior_covers_slice` 热点占比是否与基线接近 |
 
-- 与 `0dc1efe` 对照时使用鲲鹏上保留的该版本同配置采集结果，没有对应结果则填 `N/A`。比较时使用相同输入、尺寸和构建类型，本轮结果以本次 `SUMMARY.txt` 为准。热点占比以 Part C 的 `perf report` self 采样占比为准；若拆分函数或 `encode_range` lambda 已内联，按 `perf report` 中实际承载它的符号（如 `pivco_fp8` 的 `encode_impl`）记录并注明符号名，不要把整个外层函数的占比当作拆分本身的占比。未列出或低于输出阈值的符号填 `N/A` 或原样记录；静态反汇编回退没有采样占比，此时只比较吞吐与 Part A 计数。
+`00fd45e` 基线数值（鲲鹏-920，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算；回传标明 100% 逐字节一致）：
+
+| 实验组 | 配置说明 | online 编码 (MB/s) | reuse 编码 (MB/s) | 对照热点 |
+|---|---|---|---|---|
+| E4M3 PivCo | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，8 MiB，1T；tensor / token | 802.3 / 817.9 | 1,219.6 / 1,241.7 | `slot_enc_init_neon` online 4.21% / 4.41%，reuse 5.84% / 6.11% |
+| E4M3 AdaCode | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，8 MiB，1T；tensor / token | 1,002.1 / 1,019.8 | 1,736.2 / 1,776.7 | — |
+| E5M2 PivCo | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T；tensor 轮 / token 轮 | 697.1 / 713.9 | 894.1 / 942.8 | Part C 不采集 E5M2 |
+| BF16 PivCo | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T；tensor 轮 / token 轮 | 1,142.5 / 1,145.2 | 1,222.4 / 1,368.3 | online `compute_exponent_histogram` 29.54%，`instr/byte` 4.016，`cycles/byte` 2.375；reuse `prior_covers_slice` 14.48% |
+
+- 与 `00fd45e` 对照时使用鲲鹏上保留的该版本同配置采集结果，没有对应结果则填 `N/A`。比较时使用相同输入、尺寸和构建类型，本轮结果以本次 `SUMMARY.txt` 为准。热点占比以 Part C 的 `perf report` self 采样占比为准；若拆分函数或 `encode_range` lambda 已内联，按 `perf report` 中实际承载它的符号（如 `pivco_fp8` 的 `encode_impl`）记录并注明符号名，不要把整个外层函数的占比当作拆分本身的占比。未列出或低于输出阈值的符号填 `N/A` 或原样记录；静态反汇编回退没有采样占比，此时只比较吞吐与 Part A 计数。
 
 ### 七、热点汇编中的向量化与寄存器溢出（Part C）
 
@@ -529,10 +538,10 @@ if [ -f "$K" ]; then top5 "$K" e4m3; else echo "N/A（未采集）"; fi
 - E4M3FN_PivCo_reuse_encode（token）：<占比 符号>；<...>；<...>；<...>；<...>
 
 7. 本轮重点观察项（对照第 3 部分「六」，只填数值）
-- E4M3 PivCo online / reuse encode（P0-1）：online enc MB/s <tensor ... / token ...>，reuse enc MB/s <tensor ... / token ...>；拆分 lambda 占比及符号名 <online ... / reuse ...>，slot_enc_init_neon 占比 <online ... / reuse ...>；E4M3 AdaCode online / reuse enc MB/s <...>；`0dc1efe` 基线 <... | N/A>
-- E5M2 PivCo online / reuse encode（P0-1，可选）：online / reuse enc MB/s <... | N/A>；`0dc1efe` 基线 <... | N/A>
-- BF16 PivCo online encode（P0-2）：enc MB/s <...>，instr/byte <...>，cycles/byte <...>，compute_exponent_histogram 占比 <...>（如有 compute_exponent_histogram_scalar 单列：<...>）；`0dc1efe` 基线 <... | N/A>
-- BF16 PivCo reuse encode（保留验证）：enc MB/s <...>，prior_covers_slice 占比 <...>；NEON 位图收益是否保持 <是 | 否>；`0dc1efe` 基线 <... | N/A>
+- E4M3 PivCo online / reuse encode（P0-1）：online enc MB/s <tensor ... / token ...>，reuse enc MB/s <tensor ... / token ...>；拆分 lambda 占比及符号名 <online ... / reuse ...>，slot_enc_init_neon 占比 <online ... / reuse ...>；E4M3 AdaCode online / reuse enc MB/s <...>；`00fd45e` 基线 <... | N/A>
+- E5M2 PivCo online / reuse encode（P0-1，可选）：online / reuse enc MB/s <... | N/A>；`00fd45e` 基线 <... | N/A>
+- BF16 PivCo online encode（P0-2）：enc MB/s <...>，instr/byte <...>，cycles/byte <...>，compute_exponent_histogram 占比 <...>（如有 compute_exponent_histogram_scalar 单列：<...>）；`00fd45e` 基线 <... | N/A>
+- BF16 PivCo reuse encode（保留验证）：enc MB/s <...>，prior_covers_slice 占比 <...>；NEON 位图收益是否保持 <是 | 否>；`00fd45e` 基线 <... | N/A>
 
 8. 异常：<无 | 简短报错文字>
 ````

@@ -1,38 +1,116 @@
 # BF16 与 FP8 激活压缩评测报告（AdaCode vs PivCo-Huffman）
 
-> 口径：压缩率 = (1 - 压后大小 / 压前大小) × 100%，压后大小含完整线格式开销（header、码表、块表、payload、padding、raw fallback 头）；吞吐为 原始字节 / 中位数耗时（MB/s，按 10^6 B/s），× 只用于吞吐加速比。各平台与真实/合成数据域分节隔离。
-> 版本：分支 feat/codec-bf16-fp8-pivco，含 FP8 AdaCode 深度 ARM64-NEON 优化、BF16 AdaCode WorkerPool 多线程退化修复、PivCo BF16/FP8 多线程优化，以及最新 BF16 AdaCode 编码优化。鲲鹏数字为 1c9d25e（PivCo 多线程优化与最新 BF16 AdaCode 编码优化之前）；M5 数字为 2026-12-26 15:13（UTC+8）同批次实测。
+> 口径：压缩率 = (1 - 压后大小 / 压前大小) × 100%，压后大小含完整线格式开销（header、码表、块表、payload、padding、raw fallback 头）；吞吐为 原始字节 / 中位数耗时（MB/s，按 10^6 B/s），× 只用于吞吐加速比。各平台与真实/合成数据域分节隔离。鲲鹏-920 与 Apple M5 分表展示。
+> 版本：分支 feat/codec-bf16-fp8-pivco，HEAD `00fd45e`。鲲鹏-920 最新数字为 `00fd45e` 的 1T、8 MiB 回传；Apple M5 数字为 2026-12-30 09:40（UTC+8）`00fd45e` 同批次 432 组实测。
 
 ## 核心结论与选型建议
 
-1. **核心权衡：PivCo 压缩率更高，AdaCode 吞吐更高。** 鲲鹏真实 FP8 E4M3 上，PivCo 压缩率 tensor 16.20% vs AdaCode 10.31%（+5.89 个百分点），token 14.80% vs 9.73%（+5.07 个百分点）；M5 合成 gaussian 上 PivCo 领先 BF16 +3.85～+3.91、E4M3FN +5.43～+5.45、E5M2 +6.94～+6.96 个百分点。在 1 MiB / 8 MiB 代表档（gaussian 与 zero_heavy）上，AdaCode 的编码吞吐均高于 PivCo；解码吞吐除 gaussian 8 MiB BF16 online 1T（AdaCode 17,053.6 vs PivCo 17,167.0 MB/s）外均高于 PivCo。
-2. **鲲鹏-920（1c9d25e，PivCo 多线程优化前）**：真实 E4M3 上 AdaCode 编码全面快于 PivCo，例如 tensor online 4T 编码 3,364.3 vs 740.4 MB/s、解码 4,948.5 vs 3,952.6 MB/s。BF16 AdaCode 4T 退化已修复并闭环：1 MiB gaussian online 4T 编码由 4d341bf 的 379.4 MB/s 恢复到 2,353 MB/s（约 6.2×）。
-3. **Apple M5（2026-12-26 15:13 UTC+8 同批次 432 组，含 PivCo 多线程优化与最新 BF16 AdaCode 编码优化）**：BF16 AdaCode 相对 7bcbb8c 归档，gaussian online 编码提升：1 MiB 1T 4,840.5 → 6,534.9 MB/s（1.35×），1 MiB 4T 12,836.4 → 15,256.6 MB/s（1.19×）；8 MiB 1T 4,690.7 → 6,264.1 MB/s（1.34×），8 MiB 4T 17,072.4 → 22,936.7 MB/s（1.34×）。PivCo 4T 编码仍明显高于 0f13c10 归档，gaussian 4T 编码为优化前的 2.37×～4.13×（online）与 3.39×～5.46×（reuse）。同批次 online 4T 编码上，AdaCode 相对 PivCo：BF16 gaussian 1.44×～1.67×，FP8 gaussian 1.50×～1.68×；1 MiB / 8 MiB 代表档 reuse 4T 编码上 AdaCode 领先约 1.93×～2.74×。432/432 comp_bytes 与 7bcbb8c 一致。PivCo 多线程优化与最新 BF16 AdaCode 编码优化尚未在鲲鹏复测。
+1. **核心权衡：PivCo 压缩率更高，AdaCode 在多数代表档吞吐更高。** M5 合成 gaussian 上，PivCo 压缩率领先 BF16 +3.85～+3.91、E4M3FN +5.43～+5.45、E5M2 +6.94～+6.96 个百分点。M5 的 1 MiB / 8 MiB 代表档（gaussian 与 zero_heavy）上，AdaCode 编码均高于 PivCo；解码仅 gaussian 1 MiB E5M2 reuse 4T 例外（AdaCode 15,882.5 vs PivCo 16,267.5 MB/s）。
+2. **鲲鹏-920（`00fd45e`，1T，8 MiB）**：离线 BF16 上，PivCo online 编码 1,142.5 / 1,145.2 MB/s，高于 AdaCode 的 1,030.2 MB/s；PivCo 解码 2,814.7 MB/s，高于 AdaCode 的 2,156.8 MB/s。真实 E4M3 上，AdaCode online 编码 1,002.1 / 1,019.8 MB/s，高于 PivCo 的 802.3 / 817.9 MB/s。相对同会话 `0dc1efe`，PivCo 编码变化为：E4M3 +12.5%（online）/ +20.9%（reuse），BF16 +11.2% / +0.0%，E5M2 +3.5% / +4.8%。上述鲲鹏数字均转录自内网回传正文，原始 CSV 未带回本地复算，回传标明 100% 逐字节一致。
+3. **Apple M5（2026-12-30 09:40 UTC+8，`00fd45e` 同批次 432 组）**：432/432 `roundtrip_ok=true`，`failed=0`；432/432 `comp_bytes` 与更新前归档（2026-12-26 15:13）一致。相对该归档，1 MiB / 8 MiB 非 uniform 代表档的 1T 编码中位变化：AdaCode 0.988×，PivCo 1.174×；同范围 4T 编码中位变化：AdaCode 0.778×，PivCo 0.873×。4T 下降在随后一次完整复跑中仍然存在。8 KiB 4T 上，BF16 AdaCode gaussian online 解码由 929.6 升至 12,281.9 MB/s，与同档 1T 的 11,570.6 MB/s 接近。
 4. **选型建议**：
-   - 编码/解码耗时敏感、频繁重编码、以 reuse 复用先验为主，或 FP8 激活：选 **AdaCode**。
-   - 存储或传输容量优先、编码只做一次且可离线、能接受更低编码吞吐：选 **PivCo**，尤其是 BF16 高零值分布（zero_heavy 上 PivCo 压缩率高约 20.3 个百分点）。
-   - 8 KiB 级小输入 4T（M5 合成）：BF16 编码已是 AdaCode 更快（gaussian online 4T 4,054.4 vs 1,985.9 MB/s），但 BF16 解码仍是 PivCo 更快（同档 929.6 vs 7,019.7 MB/s）；gaussian 与 zero_heavy 上，FP8 E4M3FN/E5M2 的编码与解码仍是 PivCo 更快。小张量场景需单独评估。
+   - 编码/解码耗时敏感、频繁重编码、以 reuse 复用先验为主，或真实 FP8 激活：选 **AdaCode**。鲲鹏 `00fd45e` 真实 E4M3 的 online 编码仍是 AdaCode 更高。
+   - 存储或传输容量优先、编码只做一次且可离线、能接受更低编码吞吐：选 **PivCo**，尤其是 BF16 高零值分布（M5 zero_heavy 上 PivCo 压缩率高约 20.3 个百分点）。鲲鹏离线 BF16 的 `00fd45e` 1T 编码与解码则是 PivCo 更高，选型需按平台和数据域分开看。
+   - 8 KiB 级小输入 4T（M5 合成 gaussian）：BF16、E4M3FN、E5M2 的 AdaCode 编码与解码均高于同档 PivCo。BF16 gaussian online 4T 编码 4,273.3 vs 2,069.2 MB/s，解码 12,281.9 vs 7,281.8 MB/s。
 
-**核心结论总览表**（仅作决策总览；每行在「配置说明」中标明平台与数据域，不跨平台、不跨数据域混算）
+**鲲鹏-920 核心结论表**（`00fd45e`，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算）
+
+| 实验组 | 配置说明 | online 编码 (MB/s) | online 解码 (MB/s) | reuse 编码 (MB/s) | reuse 解码 (MB/s) |
+|---|---|---|---|---|---|
+| BF16 AdaCode | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T | 1,030.2 | 2,156.8 | 2,045.4 | 2,159.7 |
+| BF16 PivCo（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T，tensor 轮 | 1,142.5 | 2,814.7 | 1,222.4 | 2,659.2 |
+| BF16 PivCo（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T，token 轮 | 1,145.2 | 2,814.7 | 1,368.3 | 2,659.2 |
+| E4M3 AdaCode（tensor） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-tensor scale，8 MiB，1T | 1,002.1 | 1,234.3 | 1,736.2 | 1,077.3 |
+| E4M3 AdaCode（token） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-token scale，8 MiB，1T | 1,019.8 | 1,290.7 | 1,776.7 | 1,230.9 |
+| E4M3 PivCo（tensor） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-tensor scale，8 MiB，1T | 802.3 | 1,194.1 | 1,219.6 | 1,188.9 |
+| E4M3 PivCo（token） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-token scale，8 MiB，1T | 817.9 | 1,071.7 | 1,241.7 | 1,164.8 |
+| E5M2 PivCo（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，tensor 轮 | 697.1 | — | 894.1 | — |
+| E5M2 PivCo（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，token 轮 | 713.9 | — | 942.8 | — |
+
+**Apple M5 核心结论表**（`00fd45e`，合成 gaussian，8 MiB，online，1T）
 
 | 实验组 | 配置说明 | AdaCode 压缩率 | PivCo 压缩率 | AdaCode 编码 (MB/s) | PivCo 编码 (MB/s) | AdaCode 解码 (MB/s) | PivCo 解码 (MB/s) |
 |---|---|---|---|---|---|---|---|
-| 鲲鹏真实 E4M3 tensor online 4T | 鲲鹏-920 ARM64-NEON，1c9d25e，真实 FP8 E4M3，per-tensor scale，online，4T；按字节加权 | 10.31% | 16.20% | 3,364.3 | 740.4 | 4,948.5 | 3,952.6 |
-| 鲲鹏真实 E4M3 token online 4T | 鲲鹏-920 ARM64-NEON，1c9d25e，真实 FP8 E4M3，per-token scale，online，4T；按字节加权 | 9.73% | 14.80% | 3,556.4 | 741.8 | 5,007.6 | 3,954.9 |
-| 鲲鹏 BF16 合成 4T 修复后 | 鲲鹏-920 ARM64-NEON，1c9d25e，合成 gaussian，1 MiB，online，4T；BF16 AdaCode 编码，修复前 379.4 MB/s | — | — | 2,353 | — | — | — |
-| M5 BF16 合成 online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T；PivCo 多线程优化与最新 BF16 AdaCode 编码优化后同批次 | 29.81% | 33.72% | 15,256.6 | 10,578.3 | 38,716.4 | 34,711.9 |
-| M5 E4M3FN 合成 online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T；PivCo 多线程优化与最新 BF16 AdaCode 编码优化后同批次 | 12.44% | 17.88% | 12,885.8 | 7,712.5 | 26,644.4 | 21,601.6 |
-| M5 E5M2 合成 online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T；PivCo 多线程优化与最新 BF16 AdaCode 编码优化后同批次 | 23.03% | 29.99% | 11,826.0 | 7,485.4 | 23,045.6 | 20,303.1 |
-| x86 真实 BF16 online（历史） | Ryzen 7 9800X3D x86-AVX2，真实 BF16 7,824 张量，online；吞吐为字节加权 | 29.4331% | 33.1085% | 6,002.3 | 3,093.8 | 17,062.8 | 13,618.0 |
+| BF16 gaussian online 1T | Apple M5 ARM64-NEON，`00fd45e`，合成 gaussian，8 MiB，online，1T | 29.81% | 33.66% | 6,529.1 | 4,767.2 | 17,737.3 | 16,359.4 |
+| E4M3FN gaussian online 1T | Apple M5 ARM64-NEON，`00fd45e`，合成 gaussian，8 MiB，online，1T | 12.45% | 17.90% | 5,176.9 | 3,539.5 | 10,359.0 | 8,099.2 |
+| E5M2 gaussian online 1T | Apple M5 ARM64-NEON，`00fd45e`，合成 gaussian，8 MiB，online，1T | 23.05% | 29.99% | 4,213.4 | 3,096.2 | 8,193.0 | 7,503.1 |
+
+**x86-AVX2 历史核心结论表**（真实 BF16，历史档案）
+
+| 实验组 | 配置说明 | AdaCode 压缩率 | PivCo 压缩率 | AdaCode 编码 (MB/s) | PivCo 编码 (MB/s) | AdaCode 解码 (MB/s) | PivCo 解码 (MB/s) |
+|---|---|---|---|---|---|---|---|
+| x86 真实 BF16 online（历史） | Ryzen 7 9800X3D x86-AVX2，真实 BF16 7,824 张量，online；吞吐为字节加权；AdaCode 为更好的 AdaCode | 29.4331% | 33.1085% | 6,002.3 | 3,093.8 | 17,062.8 | 13,618.0 |
 
 ---
 
-## 1. 鲲鹏-920 ARM64-NEON 实测（1c9d25e）
+## 1. 鲲鹏-920 ARM64-NEON 实测（`00fd45e`，1T，8 MiB）
 
-> 节点 61.47.17.66（Kunpeng-920，aarch64，4 socket × 48 = 192 核，最高 2600 MHz，1005 GiB，8 NUMA，未绑核）；cmake 3.22.1，g++ 11.4.0，Release 构建于 native/build-kunpeng。ctest 3/3 PASS；TEST_FP8_CODECS_BIN=$PWD/native/build-kunpeng/test_fp8_codecs python3 tests/test_fp8_adacode_interop.py 120/120 PASS。ISA：ARM64-NEON，e5m2 pack3 为 vqtbl2q_u8/vqtbl1q_u8，pivco_prims 为 neon (histogram=scalar)。
-> 本节鲲鹏 1c9d25e 数字均转录自 2026-12-25 15:17–15:21 CST 内网对 1c9d25e 的回传正文，原始 CSV 未带回本地复算。该版本不含本轮 PivCo 多线程优化。
+> 本节 `00fd45e` 数字均转录自内网回传正文，原始 CSV 未带回本地复算。回传标明各组 100% 逐字节一致。本轮只采集 1T、8 MiB。BF16 为离线 BF16，E4M3 为真实激活，E5M2 为离线 gaussian；三者数据域分开，不跨数据域比较。回传未给出本轮压缩率，本节不补写压缩率。
 
-### 1.1 真实 FP8 E4M3 激活
+### 1.1 离线 BF16（8 MiB，1T）
+
+| 实验组 | 配置说明 | 编码 (MB/s) | 解码 (MB/s) | 编码 cycles/byte | 编码 instr/byte | 编码 IPC | 解码 cycles/byte |
+|---|---|---|---|---|---|---|---|
+| BF16 AdaCode online | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T | 1,030.2 | 2,156.8 | 2.566 | 4.546 | 1.77 | 1.351 |
+| BF16 AdaCode reuse | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T | 2,045.4 | 2,159.7 | 1.375 | — | — | 1.344 |
+| BF16 PivCo online（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T，tensor 轮 | 1,142.5 | 2,814.7 | 2.375 | 4.016 | 1.69 | 1.078 |
+| BF16 PivCo online（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T，token 轮 | 1,145.2 | 2,814.7 | 2.375 | 4.016 | 1.69 | 1.078 |
+| BF16 PivCo reuse（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T，tensor 轮 | 1,222.4 | 2,659.2 | 2.220 | 3.318 | — | 1.146 |
+| BF16 PivCo reuse（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T，token 轮 | 1,368.3 | 2,659.2 | 2.220 | 3.318 | — | 1.146 |
+
+PivCo 编码热点（Part C self 采样占比）：
+
+| 实验组 | 配置说明 | 热点 1 | 热点 2 | 热点 3 | 热点 4 | 热点 5 |
+|---|---|---|---|---|---|---|
+| BF16 PivCo online encode | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T | `compute_exponent_histogram` 29.54% | `slot_enc_init_neon` 21.50% | `part_full_neon` 11.65% | `lambda#2` 11.23% | `partition_right` 10.39% |
+| BF16 PivCo reuse encode | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T | `slot_enc_init_neon` 25.32% | `lambda#2` 21.39% | `prior_covers_slice` 14.48% | — | — |
+
+### 1.2 真实 FP8 E4M3 激活（8 MiB，1T）
+
+> 真实激活数据。tensor / token 为两种 scale 导出。
+
+| 实验组 | 配置说明 | 编码 (MB/s) | 解码 (MB/s) | 编码 cycles/byte | 编码 instr/byte | 编码 IPC |
+|---|---|---|---|---|---|---|
+| E4M3 AdaCode online tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，online，1T，8 MiB | 1,002.1 | 1,234.3 | 2.671 | 5.929 | — |
+| E4M3 AdaCode online token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，online，1T，8 MiB | 1,019.8 | 1,290.7 | 2.633 | 5.899 | — |
+| E4M3 AdaCode reuse tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，reuse，1T，8 MiB | 1,736.2 | 1,077.3 | 1.598 | — | — |
+| E4M3 AdaCode reuse token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，reuse，1T，8 MiB | 1,776.7 | 1,230.9 | 1.570 | — | — |
+| E4M3 PivCo online tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，online，1T，8 MiB | 802.3 | 1,194.1 | 3.328 | 7.288 | 2.19 |
+| E4M3 PivCo online token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，online，1T，8 MiB | 817.9 | 1,071.7 | 3.265 | 7.524 | 2.30 |
+| E4M3 PivCo reuse tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，reuse，1T，8 MiB | 1,219.6 | 1,188.9 | 2.241 | 4.586 | — |
+| E4M3 PivCo reuse token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，reuse，1T，8 MiB | 1,241.7 | 1,164.8 | 2.201 | 4.822 | — |
+
+| 实验组 | 配置说明 | 热点 1 | 热点 2 | 热点 3 | 热点 4 | 热点 5 |
+|---|---|---|---|---|---|---|
+| E4M3 PivCo online encode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，online encode，1T，8 MiB | `compute_exponent_histogram` 33.58% | `part_full_neon` 19.79% | `partition_right` 13.45% | `lambda#2` 9.78% | `slot_enc_init_neon` 4.21% |
+| E4M3 PivCo online encode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，online encode，1T，8 MiB | `compute_exponent_histogram` 33.58% | `part_full_neon` 22.45% | `lambda#2` 11.65% | `partition_right` 8.73% | `slot_enc_init_neon` 4.41% |
+| E4M3 PivCo reuse encode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，reuse encode，1T，8 MiB | `part_full_neon` 27.97% | `lambda#2` 19.14% | `partition_right` 19.07% | `slot_enc_init_neon` 5.84% | — |
+| E4M3 PivCo reuse encode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，reuse encode，1T，8 MiB | `part_full_neon` 36.93% | `lambda#2` 16.15% | `partition_right` 13.01% | `slot_enc_init_neon` 6.11% | — |
+
+### 1.3 离线 gaussian E5M2（8 MiB，1T）
+
+> 离线合成 gaussian，不是真实激活。tensor 轮 / token 轮是两次采集。回传只给出 PivCo 编码。
+
+| 实验组 | 配置说明 | online 编码 (MB/s) | reuse 编码 (MB/s) |
+|---|---|---|---|
+| E5M2 PivCo tensor 轮 | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，tensor 轮 | 697.1 | 894.1 |
+| E5M2 PivCo token 轮 | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，token 轮 | 713.9 | 942.8 |
+
+### 1.4 同会话 A/B（`00fd45e` vs `0dc1efe`，8 MiB，1T）
+
+| 实验组 | 配置说明 | online 编码变化 | reuse 编码变化 |
+|---|---|---|---|
+| E4M3 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，8 MiB，1T，`00fd45e` 相对 `0dc1efe` | +12.5% | +20.9% |
+| BF16 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，8 MiB，1T，`00fd45e` 相对 `0dc1efe` | +11.2% | +0.0% |
+| E5M2 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，离线 gaussian，8 MiB，1T，`00fd45e` 相对 `0dc1efe` | +3.5% | +4.8% |
+
+> 以下 `1c9d25e` 表格仅作历史 4T 参考。`00fd45e` 本轮鲲鹏只采集 1T 8 MiB，不与下表混在同一张表。
+> 节点 61.47.17.66（Kunpeng-920，aarch64，4 socket × 48 = 192 核，最高 2600 MHz，1005 GiB，8 NUMA，未绑核）；cmake 3.22.1，g++ 11.4.0，Release 构建于 native/build-kunpeng。
+> 历史数字均转录自 2026-12-25 15:17–15:21 CST 内网对 `1c9d25e` 的回传正文，原始 CSV 未带回本地复算。
+
+### 1.5 历史 `1c9d25e` 4T 参考（`00fd45e` 本轮仅采集 1T 8 MiB）
+
+#### 历史真实 FP8 E4M3 激活（`1c9d25e`）
 
 > act_dump_fp8/{tensor,token}，128+128 个文件，(274,1,2048)，561,152 元素/文件；2048/2048 roundtrip PASS；压缩率与吞吐均按字节加权；256/256 个文件的 C++ AdaCode comp_bytes 与 Python 参考实现逐字节一致。
 
@@ -47,7 +125,7 @@
 | token reuse 1T | 鲲鹏 ARM64-NEON，1c9d25e，真实 E4M3，per-token scale，reuse，1T | 128 | 9.73% | 14.80% | 1,811.9 | 748.1 | 1,361.6 | 1,242.1 |
 | token reuse 4T | 鲲鹏 ARM64-NEON，1c9d25e，真实 E4M3，per-token scale，reuse，4T | 128 | 9.73% | 14.80% | 6,370.8 | 1,957.9 | 5,097.1 | 3,738.8 |
 
-### 1.2 合成代表档（1 MiB / 8 MiB，gaussian 与 zero_heavy，online 1T）
+#### 历史合成代表档（`1c9d25e`，1 MiB / 8 MiB，gaussian 与 zero_heavy，online 1T）
 
 > 合成分布，不是真实激活；合成矩阵 432/432 roundtrip PASS。只收录回传正文给出的 online 1T 行；完整 4T 合成全表保留在内网报告 §4.1–4.4。压缩率列为回传标明的 AdaCode 压缩率；PivCo 压缩率仅 BF16 1 MiB gaussian 在回传中给出（33.77%）。
 
@@ -69,7 +147,7 @@
 - uniform 在 1 MiB / 8 MiB、三种 dtype 上两侧压缩率均为 -0.00%（raw fallback）。
 - 跨平台合成输入差异：gaussian / zero_heavy 因 std::normal_distribution 在 libstdc++ 与 libc++ 实现不同，输入非逐字节相同；PivCo 1 MiB gaussian BF16 为 33.77% vs M5 33.72%（-534 B，0.05 个百分点），全 dtype 最大差 8600 B / 0.17 个百分点；uniform 全部一致。
 
-### 1.3 BF16 AdaCode 4T 退化修复闭环
+#### 历史 BF16 AdaCode 4T 退化修复闭环（`1c9d25e`）
 
 > 根因：旧 WorkerPool 每次 run() 调用 notify_all，唤醒全部常驻线程（鲲鹏上 191 个）；修复为每 slot 独立条件变量、只对参与 slot notify_one。
 
@@ -83,87 +161,87 @@
 
 ---
 
-## 2. Apple M5 ARM64-NEON 最新同批次合成实测（最新 AdaCode vs 多线程优化后 PivCo）
+## 2. Apple M5 ARM64-NEON 最新同批次合成实测（`00fd45e`）
 
-> 来源：benchmarks/neon_bf16_fp8_compare/，2026-12-26 15:13（UTC+8）同批次运行，二进制含 FP8 AdaCode NEON 优化、BF16 WorkerPool 修复、PivCo 多线程优化与最新 BF16 AdaCode 编码优化。Apple M5，Apple clang 21.0.0 Release，warmup=5 / repeats=30。
-> 数据域：全部为合成分布，不是真实激活。核验：432/432 roundtrip_ok=true，failed=0；公式复算最大偏差 4.912e-05 个百分点；432/432 comp_bytes 与 7bcbb8c 一致；ISA 全部为 ARM64-NEON。
+> 来源：benchmarks/neon_bf16_fp8_compare/，2026-12-30 09:40:40–09:40:49（UTC+8）同批次运行，HEAD `00fd45e`。Apple M5，Apple clang 21.0.0 Release，warmup=5 / repeats=30。二进制 `native/build-arm64/codec_bench_cli` 的 mtime 为 2026-12-29 15:49:09，晚于最新相关源码 `neon.h` 的 2026-12-29 15:48:52；`cmake --build native/build-arm64 -- -n` 显示目标已是最新，未重编。`ctest` 3/3 通过。
+> 数据域：全部为合成分布，不是真实激活。核验：432/432 roundtrip_ok=true，failed=0；公式复算最大偏差 4.912e-05 个百分点；432/432 comp_bytes 与更新前归档一致；ISA 全部为 ARM64-NEON。
 
 ### 2.1 代表档对照（1 MiB / 8 MiB，gaussian 与 zero_heavy）
 
 | 实验组 | 配置说明 | AdaCode 压缩率 | PivCo 压缩率 | PivCo 领先 (百分点) | AdaCode 编码 (MB/s) | PivCo 编码 (MB/s) | 编码 AdaCode/PivCo | AdaCode 解码 (MB/s) | PivCo 解码 (MB/s) |
 |---|---|---|---|---|---|---|---|---|---|
-| BF16 1MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，1T | 29.81% | 33.72% | +3.91 | 6,534.9 | 3,882.4 | 1.68× | 17,829.1 | 16,754.7 |
-| BF16 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，4T | 29.81% | 33.72% | +3.91 | 15,256.6 | 10,578.3 | 1.44× | 38,716.4 | 34,711.9 |
-| BF16 1MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，1T | 29.81% | 33.72% | +3.91 | 14,372.2 | 7,110.0 | 2.02× | 17,937.2 | 16,822.0 |
-| BF16 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，4T | 29.81% | 33.72% | +3.91 | 32,534.7 | 15,429.8 | 2.11× | 39,321.1 | 34,663.7 |
-| E4M3FN 1MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，1T | 12.44% | 17.88% | +5.43 | 5,246.7 | 2,972.8 | 1.76× | 10,722.6 | 8,487.6 |
-| E4M3FN 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，4T | 12.44% | 17.88% | +5.43 | 12,885.8 | 7,712.5 | 1.67× | 26,644.4 | 21,601.6 |
-| E4M3FN 1MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，1T | 12.44% | 17.88% | +5.43 | 11,330.9 | 3,984.1 | 2.84× | 10,720.3 | 8,186.6 |
-| E4M3FN 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，4T | 12.44% | 17.88% | +5.43 | 24,855.1 | 9,776.9 | 2.54× | 26,462.5 | 21,564.5 |
-| E5M2 1MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，1T | 23.03% | 29.99% | +6.96 | 4,226.0 | 2,850.2 | 1.48× | 8,377.4 | 7,735.0 |
-| E5M2 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，4T | 23.03% | 29.99% | +6.96 | 11,826.0 | 7,485.4 | 1.58× | 23,045.6 | 20,303.1 |
-| E5M2 1MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，1T | 23.03% | 29.99% | +6.96 | 8,177.4 | 3,781.5 | 2.16× | 8,309.7 | 7,474.3 |
-| E5M2 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，4T | 23.03% | 29.99% | +6.96 | 22,590.6 | 9,625.5 | 2.35× | 23,377.5 | 20,501.8 |
-| BF16 8MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，1T | 29.81% | 33.66% | +3.85 | 6,264.1 | 3,793.7 | 1.65× | 17,053.6 | 17,167.0 |
-| BF16 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，4T | 29.81% | 33.66% | +3.85 | 22,936.7 | 13,703.6 | 1.67× | 61,054.5 | 53,395.2 |
-| BF16 8MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，1T | 29.81% | 33.66% | +3.85 | 14,218.5 | 6,641.8 | 2.14× | 17,668.8 | 16,420.1 |
-| BF16 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，4T | 29.81% | 33.66% | +3.85 | 49,326.6 | 22,361.0 | 2.21× | 61,567.8 | 53,895.4 |
-| E4M3FN 8MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，1T | 12.45% | 17.90% | +5.45 | 5,240.5 | 3,033.9 | 1.73× | 10,990.0 | 8,312.2 |
-| E4M3FN 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，4T | 12.45% | 17.90% | +5.45 | 17,130.5 | 10,219.9 | 1.68× | 36,638.1 | 26,363.7 |
-| E4M3FN 8MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，1T | 12.45% | 17.90% | +5.45 | 10,911.4 | 3,966.1 | 2.75× | 10,363.5 | 8,057.7 |
-| E4M3FN 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，4T | 12.45% | 17.90% | +5.45 | 36,634.8 | 13,508.2 | 2.71× | 36,565.0 | 26,422.6 |
-| E5M2 8MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，1T | 23.05% | 29.99% | +6.94 | 4,374.3 | 2,812.8 | 1.56× | 8,205.4 | 7,532.6 |
-| E5M2 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，4T | 23.05% | 29.99% | +6.94 | 14,853.1 | 9,904.4 | 1.50× | 29,939.3 | 24,313.3 |
-| E5M2 8MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，1T | 23.05% | 29.99% | +6.94 | 8,328.2 | 3,692.3 | 2.26× | 8,209.9 | 7,298.0 |
-| E5M2 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，4T | 23.05% | 29.99% | +6.94 | 29,694.2 | 12,838.5 | 2.31× | 29,881.5 | 24,303.1 |
-| BF16 1MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，online，1T | 13.55% | 33.91% | +20.36 | 7,367.0 | 3,383.2 | 2.18× | 21,237.0 | 17,073.1 |
-| BF16 1MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，online，4T | 13.55% | 33.91% | +20.36 | 14,230.0 | 9,718.4 | 1.46× | 44,112.5 | 36,366.0 |
-| BF16 1MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，reuse，1T | 13.55% | 33.91% | +20.36 | 18,579.4 | 6,405.2 | 2.90× | 21,156.6 | 17,143.1 |
-| BF16 1MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，reuse，4T | 13.55% | 33.91% | +20.36 | 28,777.4 | 14,877.9 | 1.93× | 43,881.7 | 36,157.8 |
-| E4M3FN 1MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，online，1T | 12.50% | 19.47% | +6.97 | 5,232.5 | 2,973.6 | 1.76× | 10,828.6 | 8,773.2 |
-| E4M3FN 1MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，online，4T | 12.50% | 19.47% | +6.97 | 12,694.0 | 7,660.8 | 1.66× | 26,011.2 | 21,931.0 |
-| E4M3FN 1MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，reuse，1T | 12.50% | 19.47% | +6.97 | 10,932.1 | 3,875.8 | 2.82× | 10,589.4 | 8,452.0 |
-| E4M3FN 1MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，reuse，4T | 12.50% | 19.47% | +6.97 | 25,394.2 | 9,621.8 | 2.64× | 28,149.7 | 21,050.2 |
-| E5M2 1MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，online，1T | 22.74% | 30.42% | +7.68 | 4,310.3 | 2,663.6 | 1.62× | 8,333.0 | 7,813.1 |
-| E5M2 1MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，online，4T | 22.74% | 30.42% | +7.68 | 11,528.1 | 7,311.4 | 1.58× | 23,258.3 | 20,401.9 |
-| E5M2 1MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，reuse，1T | 22.74% | 30.42% | +7.68 | 8,094.5 | 3,630.4 | 2.23× | 8,182.7 | 7,546.0 |
-| E5M2 1MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1MiB，reuse，4T | 22.74% | 30.42% | +7.68 | 22,702.8 | 9,383.2 | 2.42× | 23,585.5 | 20,435.1 |
-| BF16 8MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，online，1T | 13.56% | 33.89% | +20.33 | 7,524.4 | 3,390.4 | 2.22× | 21,596.9 | 17,171.4 |
-| BF16 8MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，online，4T | 13.56% | 33.89% | +20.33 | 23,101.2 | 12,368.0 | 1.87× | 68,304.2 | 55,195.7 |
-| BF16 8MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，reuse，1T | 13.56% | 33.89% | +20.33 | 18,477.1 | 6,485.8 | 2.85× | 20,848.8 | 17,837.8 |
-| BF16 8MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，reuse，4T | 13.56% | 33.89% | +20.33 | 48,285.6 | 21,610.8 | 2.23× | 68,641.5 | 48,776.9 |
-| E4M3FN 8MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，online，1T | 12.51% | 19.49% | +6.98 | 5,161.4 | 2,971.0 | 1.74× | 10,387.8 | 8,605.4 |
-| E4M3FN 8MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，online，4T | 12.51% | 19.49% | +6.98 | 16,650.3 | 10,207.2 | 1.63× | 36,327.4 | 27,116.5 |
-| E4M3FN 8MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，reuse，1T | 12.51% | 19.49% | +6.98 | 10,572.2 | 3,840.4 | 2.75× | 9,997.9 | 8,641.0 |
-| E4M3FN 8MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，reuse，4T | 12.51% | 19.49% | +6.98 | 36,416.1 | 13,304.2 | 2.74× | 36,505.3 | 27,241.3 |
-| E5M2 8MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，online，1T | 22.75% | 30.43% | +7.68 | 4,294.4 | 2,687.5 | 1.60× | 8,196.3 | 7,622.3 |
-| E5M2 8MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，online，4T | 22.75% | 30.43% | +7.68 | 14,470.4 | 9,479.5 | 1.53× | 29,628.6 | 24,529.6 |
-| E5M2 8MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，reuse，1T | 22.75% | 30.43% | +7.68 | 8,329.3 | 3,539.1 | 2.35× | 8,186.5 | 7,423.1 |
-| E5M2 8MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8MiB，reuse，4T | 22.75% | 30.43% | +7.68 | 29,222.2 | 12,458.3 | 2.35× | 29,657.0 | 24,589.5 |
+| BF16 1MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，1T | 29.81% | 33.72% | +3.91 | 6,365.5 | 5,200.6 | 1.22× | 17,797.7 | 17,561.4 |
+| BF16 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T | 29.81% | 33.72% | +3.91 | 11,978.0 | 10,092.6 | 1.19× | 35,369.9 | 32,284.2 |
+| BF16 1MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，1T | 29.81% | 33.72% | +3.91 | 14,372.2 | 7,169.8 | 2.00× | 17,722.5 | 17,543.4 |
+| BF16 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，4T | 29.81% | 33.72% | +3.91 | 21,426.8 | 13,414.6 | 1.60× | 33,531.9 | 28,959.8 |
+| E4M3FN 1MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，1T | 12.44% | 17.88% | +5.43 | 5,166.5 | 3,707.4 | 1.39× | 10,870.8 | 8,474.8 |
+| E4M3FN 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T | 12.44% | 17.88% | +5.43 | 10,271.8 | 7,081.0 | 1.45× | 22,682.0 | 14,492.3 |
+| E4M3FN 1MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，1T | 12.44% | 17.88% | +5.43 | 10,686.1 | 5,230.4 | 2.04× | 10,362.8 | 8,181.4 |
+| E4M3FN 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，4T | 12.44% | 17.88% | +5.43 | 26,800.7 | 8,487.6 | 3.16× | 22,290.5 | 12,833.2 |
+| E5M2 1MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，1T | 23.03% | 29.99% | +6.96 | 4,238.1 | 3,165.9 | 1.34× | 8,075.0 | 7,737.4 |
+| E5M2 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T | 23.03% | 29.99% | +6.96 | 9,348.4 | 6,435.4 | 1.45× | 13,869.2 | 12,345.3 |
+| E5M2 1MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，1T | 23.03% | 29.99% | +6.96 | 8,084.1 | 4,592.3 | 1.76× | 8,077.6 | 7,460.9 |
+| E5M2 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，4T | 23.03% | 29.99% | +6.96 | 17,494.6 | 7,694.8 | 2.27× | 15,882.5 | 16,267.5 |
+| BF16 8MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，1T | 29.81% | 33.66% | +3.85 | 6,529.1 | 4,767.2 | 1.37× | 17,737.3 | 16,359.4 |
+| BF16 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，4T | 29.81% | 33.66% | +3.85 | 15,514.1 | 12,794.4 | 1.21× | 37,610.0 | 36,469.0 |
+| BF16 8MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，1T | 29.81% | 33.66% | +3.85 | 13,736.3 | 6,520.8 | 2.11× | 17,105.1 | 16,474.5 |
+| BF16 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，4T | 29.81% | 33.66% | +3.85 | 33,990.7 | 16,631.0 | 2.04× | 40,269.2 | 37,515.4 |
+| E4M3FN 8MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，1T | 12.45% | 17.90% | +5.45 | 5,176.9 | 3,539.5 | 1.46× | 10,359.0 | 8,099.2 |
+| E4M3FN 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，4T | 12.45% | 17.90% | +5.45 | 13,271.4 | 9,107.1 | 1.46× | 26,579.5 | 20,042.5 |
+| E4M3FN 8MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，1T | 12.45% | 17.90% | +5.45 | 10,530.5 | 5,115.0 | 2.06× | 10,041.5 | 7,963.7 |
+| E4M3FN 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，4T | 12.45% | 17.90% | +5.45 | 27,989.2 | 12,782.6 | 2.19× | 26,343.1 | 20,060.5 |
+| E5M2 8MiB gaussian online 1T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，1T | 23.05% | 29.99% | +6.94 | 4,213.4 | 3,096.2 | 1.36× | 8,193.0 | 7,503.1 |
+| E5M2 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，4T | 23.05% | 29.99% | +6.94 | 11,870.0 | 8,369.2 | 1.42× | 21,653.9 | 18,131.0 |
+| E5M2 8MiB gaussian reuse 1T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，1T | 23.05% | 29.99% | +6.94 | 8,019.5 | 4,377.0 | 1.83× | 7,907.6 | 7,239.4 |
+| E5M2 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，4T | 23.05% | 29.99% | +6.94 | 22,211.7 | 11,247.0 | 1.97× | 21,683.0 | 18,146.5 |
+| BF16 1MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，online，1T | 13.55% | 33.91% | +20.36 | 7,389.7 | 3,395.1 | 2.18× | 21,183.3 | 17,050.0 |
+| BF16 1MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，online，4T | 13.55% | 33.91% | +20.36 | 12,826.6 | 7,262.9 | 1.77× | 44,581.4 | 31,011.5 |
+| BF16 1MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，reuse，1T | 13.55% | 33.91% | +20.36 | 18,759.6 | 6,428.9 | 2.92× | 21,174.6 | 17,119.6 |
+| BF16 1MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，reuse，4T | 13.55% | 33.91% | +20.36 | 27,235.7 | 11,870.6 | 2.29× | 41,665.6 | 34,450.1 |
+| E4M3FN 1MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，online，1T | 12.50% | 19.47% | +6.97 | 4,909.9 | 3,482.7 | 1.41× | 10,455.3 | 8,412.4 |
+| E4M3FN 1MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，online，4T | 12.50% | 19.47% | +6.97 | 10,263.4 | 7,553.9 | 1.36× | 25,653.2 | 18,137.5 |
+| E4M3FN 1MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，reuse，1T | 12.50% | 19.47% | +6.97 | 10,692.9 | 5,047.3 | 2.12× | 10,384.0 | 8,446.4 |
+| E4M3FN 1MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，reuse，4T | 12.50% | 19.47% | +6.97 | 17,302.1 | 9,710.9 | 1.78× | 23,194.2 | 16,545.6 |
+| E5M2 1MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，online，1T | 22.74% | 30.42% | +7.68 | 4,337.8 | 3,050.6 | 1.42× | 8,390.0 | 7,532.4 |
+| E5M2 1MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，online，4T | 22.74% | 30.42% | +7.68 | 9,312.0 | 6,423.1 | 1.45× | 17,697.5 | 17,055.8 |
+| E5M2 1MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，reuse，1T | 22.74% | 30.42% | +7.68 | 8,152.2 | 4,376.7 | 1.86× | 8,356.6 | 7,538.1 |
+| E5M2 1MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，1 MiB，reuse，4T | 22.74% | 30.42% | +7.68 | 15,359.0 | 9,065.5 | 1.69× | 18,059.4 | 14,351.8 |
+| BF16 8MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，online，1T | 13.56% | 33.89% | +20.33 | 7,385.8 | 3,366.1 | 2.19× | 21,594.6 | 17,257.5 |
+| BF16 8MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，online，4T | 13.56% | 33.89% | +20.33 | 17,135.6 | 9,653.6 | 1.78× | 51,982.2 | 41,061.9 |
+| BF16 8MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，reuse，1T | 13.56% | 33.89% | +20.33 | 18,347.5 | 6,343.1 | 2.89× | 20,648.9 | 16,932.4 |
+| BF16 8MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，reuse，4T | 13.56% | 33.89% | +20.33 | 38,854.9 | 16,470.4 | 2.36× | 52,531.4 | 41,982.4 |
+| E4M3FN 8MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，online，1T | 12.51% | 19.49% | +6.98 | 5,161.4 | 3,529.2 | 1.46× | 10,411.2 | 8,620.3 |
+| E4M3FN 8MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，online，4T | 12.51% | 19.49% | +6.98 | 11,736.4 | 9,058.2 | 1.30× | 22,841.7 | 20,647.8 |
+| E4M3FN 8MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，reuse，1T | 12.51% | 19.49% | +6.98 | 10,522.8 | 4,942.9 | 2.13× | 10,069.1 | 8,332.0 |
+| E4M3FN 8MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，reuse，4T | 12.51% | 19.49% | +6.98 | 24,367.8 | 12,342.6 | 1.97× | 23,754.0 | 20,708.3 |
+| E5M2 8MiB zero_heavy online 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，online，1T | 22.75% | 30.43% | +7.68 | 4,307.5 | 2,937.7 | 1.47× | 8,255.1 | 7,633.1 |
+| E5M2 8MiB zero_heavy online 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，online，4T | 22.75% | 30.43% | +7.68 | 11,301.3 | 7,831.4 | 1.44× | 21,594.6 | 18,499.2 |
+| E5M2 8MiB zero_heavy reuse 1T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，reuse，1T | 22.75% | 30.43% | +7.68 | 8,017.6 | 4,168.0 | 1.92× | 7,926.6 | 7,363.4 |
+| E5M2 8MiB zero_heavy reuse 4T | Apple M5 ARM64-NEON，合成 zero_heavy，8 MiB，reuse，4T | 22.75% | 30.43% | +7.68 | 23,960.3 | 10,605.9 | 2.26× | 21,608.5 | 18,202.3 |
 
 - uniform：三种 dtype、全部尺寸与模式下两侧均触发 raw fallback，压缩率为很小的负值（1 MiB 为 -0.0019%，8 MiB 为 -0.0002%），解码为 memcpy 路径。
 - 完整 432 组明细见 benchmarks/neon_bf16_fp8_compare/raw_results.csv。
 
-### 2.2 PivCo 多线程优化前后（0f13c10 归档 → 本次，gaussian 4T）
+### 2.2 PivCo 多线程优化前后（0f13c10 归档 → `00fd45e`，gaussian 4T）
 
 | 实验组 | 配置说明 | 优化前编码 (MB/s) | 优化后编码 (MB/s) | 编码加速比 | 优化前解码 (MB/s) | 优化后解码 (MB/s) | 解码变化 |
 |---|---|---|---|---|---|---|---|
-| BF16 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，4T；PivCo `0f13c10` 归档 → 本次同批次 | 4,465.2 | 10,578.3 | 2.37× | 37,815.1 | 34,711.9 | 0.92× |
-| BF16 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，4T；PivCo `0f13c10` 归档 → 本次同批次 | 4,552.4 | 15,429.8 | 3.39× | 37,986.4 | 34,663.7 | 0.91× |
-| E4M3FN 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,428.7 | 7,712.5 | 3.18× | 20,936.8 | 21,601.6 | 1.03× |
-| E4M3FN 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,434.4 | 9,776.9 | 4.02× | 21,769.6 | 21,564.5 | 0.99× |
-| E5M2 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，online，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,444.7 | 7,485.4 | 3.06× | 19,007.5 | 20,303.1 | 1.07× |
-| E5M2 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1MiB，reuse，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,447.4 | 9,625.5 | 3.93× | 19,079.2 | 20,501.8 | 1.07× |
-| BF16 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，4T；PivCo `0f13c10` 归档 → 本次同批次 | 4,691.7 | 13,703.6 | 2.92× | 47,673.8 | 53,395.2 | 1.12× |
-| BF16 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，4T；PivCo `0f13c10` 归档 → 本次同批次 | 4,733.9 | 22,361.0 | 4.72× | 47,493.8 | 53,895.4 | 1.13× |
-| E4M3FN 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,474.8 | 10,219.9 | 4.13× | 26,605.9 | 26,363.7 | 0.99× |
-| E4M3FN 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,476.3 | 13,508.2 | 5.46× | 26,527.0 | 26,422.6 | 1.00× |
-| E5M2 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，online，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,484.1 | 9,904.4 | 3.99× | 23,577.3 | 24,313.3 | 1.03× |
-| E5M2 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8MiB，reuse，4T；PivCo `0f13c10` 归档 → 本次同批次 | 2,456.4 | 12,838.5 | 5.23× | 24,655.8 | 24,303.1 | 0.99× |
+| BF16 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 4,465.2 | 10,092.6 | 2.26× | 37,815.1 | 32,284.2 | 0.85× |
+| BF16 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 4,552.4 | 13,414.6 | 2.95× | 37,986.4 | 28,959.8 | 0.76× |
+| E4M3FN 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,428.7 | 7,081.0 | 2.92× | 20,936.8 | 14,492.3 | 0.69× |
+| E4M3FN 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,434.4 | 8,487.6 | 3.49× | 21,769.6 | 12,833.2 | 0.59× |
+| E5M2 1MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，online，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,444.7 | 6,435.4 | 2.63× | 19,007.5 | 12,345.3 | 0.65× |
+| E5M2 1MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，1 MiB，reuse，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,447.4 | 7,694.8 | 3.14× | 19,079.2 | 16,267.5 | 0.85× |
+| BF16 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 4,691.7 | 12,794.4 | 2.73× | 47,673.8 | 36,469.0 | 0.76× |
+| BF16 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 4,733.9 | 16,631.0 | 3.51× | 47,493.8 | 37,515.4 | 0.79× |
+| E4M3FN 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,474.8 | 9,107.1 | 3.68× | 26,605.9 | 20,042.5 | 0.75× |
+| E4M3FN 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,476.3 | 12,782.6 | 5.16× | 26,527.0 | 20,060.5 | 0.76× |
+| E5M2 8MiB gaussian online 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，online，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,484.1 | 8,369.2 | 3.37× | 23,577.3 | 18,131.0 | 0.77× |
+| E5M2 8MiB gaussian reuse 4T | Apple M5 ARM64-NEON，合成 gaussian，8 MiB，reuse，4T；PivCo `0f13c10` 归档 → `00fd45e` 同批次 | 2,456.4 | 11,247.0 | 4.58× | 24,655.8 | 18,146.5 | 0.74× |
 
-- 0f13c10 的 M5 归档早于 1c9d25e 的 BF16 WorkerPool 修复，因此该归档中的 BF16 AdaCode 4T 低于本次；本次 AdaCode 与优化后 PivCo 为同一批次测量，2.1 节的对比不受影响。
-- 相对 7bcbb8c 归档，BF16 AdaCode gaussian online 编码：1 MiB 1T 4,840.5 → 6,534.9 MB/s，4T 12,836.4 → 15,256.6 MB/s；8 MiB 1T 4,690.7 → 6,264.1 MB/s，4T 17,072.4 → 22,936.7 MB/s。BF16 reuse 1T 基本不变；BF16 reuse 4T 多数档接近不变，但 zero_heavy 256 KiB 与 1 MiB 编码分别约为 7bcbb8c 的 1.52× 与 1.48×。FP8 AdaCode 与 PivCo 各组相对 7bcbb8c 的中位变化约 1.00×，无系统性回归。
-- 8 KiB 合成输入 4T：BF16 编码已是 AdaCode 快于 PivCo（gaussian online 4T 编码 4,054.4 vs 1,985.9 MB/s，AdaCode/PivCo 为 2.04×；7bcbb8c 归档中该档 AdaCode 为 411.3 MB/s），但 BF16 解码仍是 PivCo 更快（同档 929.6 vs 7,019.7 MB/s）。FP8 E4M3FN/E5M2 的 8 KiB 4T 编码仍是 PivCo 更快（gaussian online 4T 编码 AdaCode/PivCo 分别为 0.41× 与 0.48×）。
+- `0f13c10` 的 M5 归档早于 `1c9d25e` 的 BF16 WorkerPool 修复。`pivco_mt_opt_before_after.csv` 仍保存 PivCo `0f13c10` → `7bcbb8c` 的历史前后对比，本表的「优化后」列改用本次 `00fd45e` 同批次 `raw_results.csv`。
+- 相对更新前归档（2026-12-26 15:13），1 MiB / 8 MiB、gaussian 与 zero_heavy 的 1T 编码中位变化为 AdaCode 0.988×、PivCo 1.174×；同范围 4T 编码中位变化为 AdaCode 0.778×、PivCo 0.873×，4T 解码中位变化为 AdaCode 0.745×、PivCo 0.760×。
+- 8 KiB 合成 gaussian 输入 4T：BF16 AdaCode online 编码 4,273.3 vs PivCo 2,069.2 MB/s，解码 12,281.9 vs 7,281.8 MB/s；E4M3FN online 4T 编码 3,855.1 vs 2,069.2 MB/s，解码 7,861.8 vs 5,618.7 MB/s；E5M2 online 4T 编码 2,137.2 vs 1,495.0 MB/s，解码 8,933.5 vs 5,171.7 MB/s。更新前归档中，BF16 gaussian online 4T 解码为 AdaCode 929.6 vs PivCo 7,019.7 MB/s。
 
 ---
 
@@ -194,12 +272,25 @@
 
 ## 4. 产物与复现索引
 
+**Apple M5 产物**
+
 | 实验组 | 配置说明 | 路径 |
 |---|---|---|
-| M5 最新同批次 | Apple M5 ARM64-NEON，合成 432 组，PivCo 多线程优化与最新 BF16 AdaCode 编码优化后；含前后对比 pivco_mt_opt_before_after.csv 与 RECORD_NOTE.md | benchmarks/neon_bf16_fp8_compare/ |
-| 鲲鹏 1c9d25e 回传 | 鲲鹏-920 ARM64-NEON，真实 E4M3 与合成代表档；转录自 2026-12-25 15:17–15:21 CST 内网对 1c9d25e 的回传正文，原始 CSV 未带回本地复算 | 本文第 1 节 |
-| x86-AVX2 历史档案 | Ryzen 7 9800X3D，真实 BF16 7,824 张量 | benchmarks/pivco_mt_opt_full_avx2/ |
+| M5 最新同批次 | Apple M5 ARM64-NEON，合成 432 组，`00fd45e`，2026-12-30 09:40（UTC+8）；含 RECORD_NOTE.md。`pivco_mt_opt_before_after.csv` 仍是 PivCo `0f13c10` → `7bcbb8c` 的历史前后对比，未改 | benchmarks/neon_bf16_fp8_compare/ |
+
+**鲲鹏-920 产物**
+
+| 实验组 | 配置说明 | 路径 |
+|---|---|---|
+| 鲲鹏 `00fd45e` 回传 | 鲲鹏-920 ARM64-NEON，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算 | 本文第 1.1–1.4 节 |
+| 鲲鹏 `1c9d25e` 历史回传 | 鲲鹏-920 ARM64-NEON，真实 E4M3 与合成代表档；转录自 2026-12-25 15:17–15:21 CST 内网对 `1c9d25e` 的回传正文，原始 CSV 未带回本地复算。历史 `1c9d25e` 4T 参考（`00fd45e` 本轮仅采集 1T 8 MiB） | 本文第 1.5 节 |
 | 鲲鹏 Python FP8 历史档案 | 真实 E4M3FN，Python 参考实现 | docs/reports/fp8_adacode_intranet_results.md |
-| 鲲鹏复测交接 | 含本轮 PivCo 多线程优化的鲲鹏复测步骤 | docs/reports/bf16_fp8_adacode_pivco_kunpeng_handoff.md |
+| 鲲鹏复测交接 | 鲲鹏-920 单核纯编解码微架构采集与精简纯文本回传步骤，对照基线为 `00fd45e` | docs/reports/bf16_fp8_adacode_pivco_kunpeng_handoff.md |
+
+**x86-AVX2 产物**
+
+| 实验组 | 配置说明 | 路径 |
+|---|---|---|
+| x86-AVX2 历史档案 | Ryzen 7 9800X3D，真实 BF16 7,824 张量 | benchmarks/pivco_mt_opt_full_avx2/ |
 
 M5 复现：python3 benchmarks/neon_bf16_fp8_compare/run_and_verify.py（使用 native/build-arm64/codec_bench_cli）。
