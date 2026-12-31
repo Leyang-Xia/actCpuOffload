@@ -23,6 +23,19 @@
 #   --include-4t         also profile 4 threads
 #   --include-numa       also run Part B NUMA / pinning comparison (4T, 8 MiB)
 #   --include-fse        also profile standalone FSE baseline (INCLUDE_FSE=1)
+#   --bin FILE           explicit codec_bench_cli path (BIN); overrides --build-dir lookup
+#   --include-decode     keep the default run and append Part D: decode-only perf record
+#                        Top-5 codec hotspots + perf annotate hot loops (static disassembly
+#                        fallback of the decode symbols when perf record is unavailable)
+#   --decode-only        run ONLY Part D (skips Part A / B / C); compact decode collection
+#                        Decode Part D scope: 8 MiB, 1T, online, phase=decode, AdaCode/PivCo x
+#                        BF16, E4M3 per-tensor, E4M3 per-token. Per-tensor / per-token inputs:
+#                        pass --fp8-input twice (file or dir each), or once with a directory
+#                        that holds tensor/ and token/ subdirectories (or *.fp8 names containing
+#                        tensor or token); a single unlabelled input is profiled once as E4M3.
+#                        Examples (outer node0 binding is preserved):
+#   numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --decode-only --fp8-input TENSOR_DIR --fp8-input TOKEN_DIR
+#   numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --include-decode --fp8-input PARENT_DIR_WITH_tensor_AND_token
 #   --parse-perf F       parse one perf stat -x, file and print JSON (self test)
 #   -h | --help
 #
@@ -53,8 +66,13 @@ INCLUDE_E5M2=0
 INCLUDE_4T=0
 INCLUDE_NUMA=0
 INCLUDE_FSE="${INCLUDE_FSE:-0}"
+INCLUDE_DECODE=0
+DECODE_ONLY=0
+BIN_OVERRIDE=""
+FP8_INPUTS=()
+FP8_INPUT_COUNT=0
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -71,8 +89,13 @@ while [ $# -gt 0 ]; do
     --parse-perf) PARSE_ONLY="$2"; shift 2 ;;
     --bf16-input) BF16_INPUT="$2"; shift 2 ;;
     --bf16-input=*) BF16_INPUT="${1#*=}"; shift ;;
-    --fp8-input) FP8_INPUT="$2"; shift 2 ;;
-    --fp8-input=*) FP8_INPUT="${1#*=}"; shift ;;
+    --fp8-input) [ $# -ge 2 ] || { echo "--fp8-input needs a value" >&2; exit 2; }
+                 FP8_INPUT="$2"; FP8_INPUTS+=("$2"); FP8_INPUT_COUNT=$((FP8_INPUT_COUNT + 1)); shift 2 ;;
+    --fp8-input=*) FP8_INPUT="${1#*=}"; FP8_INPUTS+=("$FP8_INPUT"); FP8_INPUT_COUNT=$((FP8_INPUT_COUNT + 1)); shift ;;
+    --bin) [ $# -ge 2 ] || { echo "--bin needs a value" >&2; exit 2; }; BIN_OVERRIDE="$2"; shift 2 ;;
+    --bin=*) BIN_OVERRIDE="${1#*=}"; shift ;;
+    --include-decode) INCLUDE_DECODE=1; shift ;;
+    --decode-only) DECODE_ONLY=1; shift ;;
     --include-e5m2) INCLUDE_E5M2=1; shift ;;
     --include-4t) INCLUDE_4T=1; shift ;;
     --include-numa) INCLUDE_NUMA=1; shift ;;
@@ -536,6 +559,38 @@ def top_syms(path, n):
     found.sort(key=lambda x: -x[0])
     return ["%.2f\t%s" % (pct, sym) for pct, sym in found[:n]]
 
+
+# ---------------- Part D: decode-only hotspots (opt-in) ----------------
+DECODE_CODEC_RE = re.compile(
+    r"(act_codec::|act_FSE_|pivco|huff|codec_decode_subtree|slot_enc_|part_full_|"
+    r"merge_[a-z0-9_]*neon|merge_[a-z0-9_]*scalar|vert[0-9]*_merge_|lane_unpack|unpack_bits_msb|"
+    r"join_e[45]m[23]|dispatch_decode)",
+    re.I,
+)
+
+def top_syms_decode(path, n):
+    found = []
+    for line in open(path, errors="replace"):
+        if line.startswith("#") or not line.strip():
+            continue
+        m = re.match(r"\s*([\d.]+)%\s+(.*)$", line)
+        if not m:
+            continue
+        pct = float(m.group(1))
+        cols = re.split(r"\s{2,}", m.group(2).strip())
+        dso = cols[-2] if len(cols) >= 2 else ""
+        sym = re.sub(r"^\[[.kguH]\]\s*", "", cols[-1]).strip()
+        if not sym or NON_CODEC_RE.search(sym) or NON_CODEC_RE.search(dso):
+            continue
+        if not DECODE_CODEC_RE.search(sym):
+            continue
+        if any(sym == s for _, s in found):
+            continue
+        found.append((pct, sym))
+    found.sort(key=lambda x: -x[0])
+    return ["%.2f	%s" % (pct, sym) for pct, sym in found[:n]]
+
+
 def main():
     cmd = sys.argv[1]
     if cmd == "parse-perf":
@@ -549,6 +604,8 @@ def main():
         print(scan_file(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else os.path.basename(sys.argv[2])))
     elif cmd == "scan-annotate":
         print(scan_annotate(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else os.path.basename(sys.argv[2])))
+    elif cmd == "top-syms-decode":
+        print("\n".join(top_syms_decode(sys.argv[2], int(sys.argv[3]))))
     elif cmd == "top-syms":
         print("\n".join(top_syms(sys.argv[2], int(sys.argv[3]))))
     else:
@@ -564,10 +621,19 @@ if [ -n "$PARSE_ONLY" ]; then
 fi
 
 BIN=""
+if [ -n "$BIN_OVERRIDE" ]; then
+  [ -x "$BIN_OVERRIDE" ] || { echo "ERROR: --bin is not an executable file: $BIN_OVERRIDE" >&2; exit 1; }
+  BIN="$BIN_OVERRIDE"
+  BUILD_DIR="$(dirname "$BIN_OVERRIDE")"
+fi
+if [ -z "$BIN" ]; then
 for cand in "$BUILD_DIR/codec_bench_cli" "$BUILD_DIR/tools/codec_bench_cli" "$BUILD_DIR/bench/codec_bench_cli" "$BUILD_DIR/Release/codec_bench_cli"; do
   if [ -x "$cand" ]; then BIN="$cand"; break; fi
 done
-if [ -z "$BIN" ]; then
+fi
+if [ -n "$BIN" ]; then
+  :
+elif [ -z "$BIN" ]; then
   {
     echo "ERROR: no executable codec_bench_cli under build dir '$BUILD_DIR'."
     echo "Tried: $BUILD_DIR/codec_bench_cli, $BUILD_DIR/tools/codec_bench_cli, $BUILD_DIR/bench/codec_bench_cli"
@@ -796,6 +862,10 @@ else
   BF16_PROV="offline_gen:$BF16_FILE ($(file_size "$BF16_FILE") bytes, fixed seed)"
 fi
 
+if [ "$FP8_INPUT_COUNT" -gt 1 ] && [ "$DECODE_ONLY" != 1 ] && [ "$INCLUDE_DECODE" != 1 ]; then
+  echo "ERROR: multiple --fp8-input values are only supported with --include-decode or --decode-only" >&2
+  exit 2
+fi
 if [ -n "$FP8_INPUT" ]; then
   if [ -d "$FP8_INPUT" ]; then
     FP8_FILE="$OUT_DIR/inputs/e4m3_from_dir.bin"
@@ -852,8 +922,33 @@ run_cli() {
   return $rc
 }
 
+extract_symbol() {
+  awk -v pat="$2" '
+    /^[[:space:]]*[0-9a-fA-F]+[[:space:]]+<.*>:[[:space:]]*$/ {
+      hdr = $0
+      sub(/^[^<]*</, "", hdr); sub(/>:[[:space:]]*$/, "", hdr)
+      inside = (hdr ~ pat && hdr !~ /^std::/ && hdr !~ /WorkerPool::/ && hdr !~ /__function/) ? 1 : 0
+      if (inside) print
+      next
+    }
+    /^[^[:space:]].*:[[:space:]]*$/ {
+      hdr = $0
+      inside = (hdr ~ pat && hdr !~ /^std::/ && hdr !~ /WorkerPool::/ && hdr !~ /__function/) ? 1 : 0
+      if (inside) print
+      next
+    }
+    inside { print }
+  ' "$1" > "$3"
+}
+
 note ""
 note "== Part A: perf stat / timing =="
+THREADS="1"
+[ "$INCLUDE_4T" = 1 ] && THREADS="1 4"
+DTYPES="${DTYPES:-bf16 e4m3}"
+PART_A_MD="(skipped)"
+PART_B_MD="(skipped)"
+if [ "$DECODE_ONLY" != 1 ]; then
 MAN_A="$OUT_DIR/part_a/manifest.tsv"
 : > "$MAN_A"
 if [ "$QUICK" = 1 ]; then SIZES="1048576"; else SIZES="1048576 8388608"; fi
@@ -861,8 +956,6 @@ DTYPES="bf16 e4m3"
 [ "$INCLUDE_E5M2" = 1 ] && DTYPES="$DTYPES e5m2"
 ALGOS="adacode pivco"
 [ "$INCLUDE_FSE" = 1 ] && ALGOS="$ALGOS fse"
-THREADS="1"
-[ "$INCLUDE_4T" = 1 ] && THREADS="1 4"
 A_FAIL=0
 for size in $SIZES; do
   for dtype in $DTYPES; do
@@ -893,9 +986,14 @@ if [ -n "$PY" ]; then
   PART_A_MD="$("$PY" "$PYHELPER" part-a "$MAN_A" "$OUT_DIR" "$WARMUP" "$REPEATS" 2>"$OUT_DIR/part_a/parser.stderr")" || PART_A_MD="(Part A parse failed, see $OUT_DIR/part_a/parser.stderr)"
 fi
 note "Part A done, failures=$A_FAIL"
+else
+  PART_A_MD="skipped: --decode-only runs only Part D (decode hotspots)."
+  note "$PART_A_MD"
+fi
 
 note ""
 note "== Part B: NUMA / pinning =="
+if [ "$DECODE_ONLY" != 1 ]; then
 MAN_B="$OUT_DIR/part_b/manifest.tsv"
 : > "$MAN_B"
 PART_B_MD="skipped: pass --include-numa to run the 4T NUMA / pinning comparison."
@@ -940,9 +1038,14 @@ else
   note "$PART_B_MD"
 fi
 
+else
+  PART_B_MD="skipped: --decode-only."
+fi
+
 note ""
 note "== Part C: hotspots and disassembly =="
 PART_C_TXT=""
+if [ "$DECODE_ONLY" != 1 ]; then
 rm -f "$OUT_DIR/part_c/spill_scan.txt"
 FULL_DISASM="$OUT_DIR/part_c/binary_disasm.txt"
 HAVE_FULL_DISASM=0
@@ -965,24 +1068,6 @@ if [ "$HAVE_FULL_DISASM" = 1 ] && [ ! -s "$FULL_DISASM" ]; then HAVE_FULL_DISASM
 # Extract every symbol whose header matches the awk regex $2. Only symbol header lines
 # switch the match on/off, so branch targets that mention a symbol name cannot split it.
 # std::__function / WorkerPool lambda wrappers that merely mention the name are skipped.
-extract_symbol() {
-  awk -v pat="$2" '
-    /^[[:space:]]*[0-9a-fA-F]+[[:space:]]+<.*>:[[:space:]]*$/ {
-      hdr = $0
-      sub(/^[^<]*</, "", hdr); sub(/>:[[:space:]]*$/, "", hdr)
-      inside = (hdr ~ pat && hdr !~ /^std::/ && hdr !~ /WorkerPool::/ && hdr !~ /__function/) ? 1 : 0
-      if (inside) print
-      next
-    }
-    /^[^[:space:]].*:[[:space:]]*$/ {
-      hdr = $0
-      inside = (hdr ~ pat && hdr !~ /^std::/ && hdr !~ /WorkerPool::/ && hdr !~ /__function/) ? 1 : 0
-      if (inside) print
-      next
-    }
-    inside { print }
-  ' "$1" > "$3"
-}
 
 # spec: dtype algo mode base_label phases(comma-separated). reuse targets run encode only,
 # so online vs reuse isolates the PivCo encode hotspots without the histogram.
@@ -1084,6 +1169,239 @@ $(cat "$OUT_DIR/part_c/spill_scan.txt")
 "
 fi
 
+else
+  PART_C_TXT="skipped: --decode-only runs only Part D (decode hotspots)."
+  note "$PART_C_TXT"
+fi
+PART_D_TXT=""
+
+if [ "$DECODE_ONLY" = 1 ] || [ "$INCLUDE_DECODE" = 1 ]; then
+note ""
+note "== Part D: decode hotspots (8 MiB, 1T, online, phase=decode) =="
+mkdir -p "$OUT_DIR/part_d" || { echo "cannot create $OUT_DIR/part_d" >&2; exit 1; }
+rm -f "$OUT_DIR/part_d/decode_scan.txt"
+if [ "$DECODE_ONLY" = 1 ]; then
+  FULL_DISASM="$OUT_DIR/part_d/binary_disasm.txt"
+  HAVE_FULL_DISASM=0
+  LIB=""
+  for cand in "$BUILD_DIR/libact_codec.a" "$BUILD_DIR/lib/libact_codec.a"; do
+    [ -f "$cand" ] && LIB="$cand" && break
+  done
+  if [ "$DISASM" = "otool" ]; then
+    otool -tV "$BIN" > "$FULL_DISASM" 2>/dev/null && HAVE_FULL_DISASM=1
+    if [ -n "$LIB" ] && ! grep -q '<act_codec::' "$FULL_DISASM" 2>/dev/null; then otool -tV "$LIB" >> "$FULL_DISASM" 2>/dev/null && HAVE_FULL_DISASM=1; fi
+  elif [ -n "$DISASM" ]; then
+    "$DISASM" -d -C "$BIN" > "$FULL_DISASM" 2>/dev/null && HAVE_FULL_DISASM=1
+    if [ -n "$LIB" ] && ! grep -q '<act_codec::' "$FULL_DISASM" 2>/dev/null; then "$DISASM" -d -C "$LIB" >> "$FULL_DISASM" 2>/dev/null && HAVE_FULL_DISASM=1; fi
+  fi
+  if [ "$HAVE_FULL_DISASM" = 1 ] && [ ! -s "$FULL_DISASM" ]; then HAVE_FULL_DISASM=0; fi
+fi
+
+DEC_FP8_LABELS=()
+DEC_FP8_FILES=()
+fp8_domain_of() {
+  local low
+  low="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  case "$low" in
+    *tensor*) echo tensor ;;
+    *token*) echo token ;;
+    *) echo "" ;;
+  esac
+}
+cache_dir_fp8_subset() {
+  # cache_dir_fp8_subset <root> <dst> <tensor|token> : concatenate *.fp8 whose path relative to root names that domain
+  "$PY" - "$1" "$2" "$3" "$INPUT_TARGET" <<'PYIN'
+import os, sys
+root, dst, want, limit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+def dom(path):
+    low = path.lower()
+    if "tensor" in low:
+        return "tensor"
+    if "token" in low:
+        return "token"
+    return "other"
+files = []
+for dp, dn, fn in os.walk(root):
+    dn.sort()
+    for name in sorted(fn):
+        if name.endswith(".fp8"):
+            f = os.path.join(dp, name)
+            if dom(os.path.relpath(f, root)) == want:
+                files.append(f)
+files.sort()
+out = bytearray()
+for f in files:
+    if len(out) >= limit:
+        break
+    with open(f, "rb") as fh:
+        out += fh.read(limit - len(out))
+if not out:
+    sys.exit("no %s .fp8 files under %s" % (want, root))
+open(dst, "wb").write(bytes(out))
+PYIN
+}
+dir_domains() {
+  "$PY" - "$1" <<'PYIN'
+import os, sys
+root = sys.argv[1]
+doms = set()
+for dp, dn, fn in os.walk(root):
+    for name in fn:
+        if name.endswith(".fp8"):
+            low = os.path.relpath(os.path.join(dp, name), root).lower()
+            if "tensor" in low:
+                doms.add("tensor")
+            elif "token" in low:
+                doms.add("token")
+            else:
+                doms.add("other")
+print(" ".join(sorted(doms)))
+PYIN
+}
+add_fp8_domain() {
+  DEC_FP8_LABELS+=("$1")
+  DEC_FP8_FILES+=("$2")
+}
+if [ "$FP8_INPUT_COUNT" -eq 0 ]; then
+  add_fp8_domain "E4M3" "$FP8_FILE"
+elif [ "$FP8_INPUT_COUNT" -eq 1 ] && [ -d "${FP8_INPUTS[0]}" ]; then
+  doms="$(dir_domains "${FP8_INPUTS[0]}")"
+  has_tensor=0; has_token=0
+  case " $doms " in *" tensor "*) has_tensor=1 ;; esac
+  case " $doms " in *" token "*) has_token=1 ;; esac
+  if [ "$has_tensor" = 1 ] && [ "$has_token" = 1 ]; then
+      for dm in tensor token; do
+        dst="$OUT_DIR/inputs/e4m3_decode_${dm}.bin"
+        cache_dir_fp8_subset "${FP8_INPUTS[0]}" "$dst" "$dm" || exit 2
+        add_fp8_domain "E4M3_per_${dm}" "$dst"
+      done
+      case " $doms " in
+        *" other "*) note "  [note] ${FP8_INPUTS[0]} also has *.fp8 files without tensor/token in the path; they are not in the per-tensor/per-token decode inputs" ;;
+      esac
+  else
+      dm="$(fp8_domain_of "${FP8_INPUTS[0]}")"
+      if [ -z "$dm" ]; then dm="$(printf '%s' "$doms" | tr -d ' ')"; fi
+      case "$dm" in
+        tensor|token) add_fp8_domain "E4M3_per_${dm}" "$FP8_FILE" ;;
+        *) add_fp8_domain "E4M3" "$FP8_FILE" ;;
+      esac
+  fi
+else
+  di=0
+  for src in "${FP8_INPUTS[@]}"; do
+    di=$((di + 1))
+    dm="$(fp8_domain_of "$src")"
+    if [ -n "$dm" ]; then lbl="E4M3_per_${dm}"; else lbl="E4M3_input${di}"; fi
+    if [ "$FP8_INPUT_COUNT" -eq 1 ]; then
+      add_fp8_domain "$lbl" "$FP8_FILE"
+    else
+      dst="$OUT_DIR/inputs/e4m3_decode_input${di}.bin"
+      if [ -d "$src" ]; then
+        cache_dir_fp8 "$src" "$dst" >/dev/null || exit 2
+      elif [ -f "$src" ]; then
+        cache_copy "$src" "$dst" any || exit 2
+      else
+        echo "ERROR: --fp8-input is neither a file nor a directory: $src" >&2
+        exit 2
+      fi
+      add_fp8_domain "$lbl" "$dst"
+    fi
+  done
+fi
+PART_D_SPECS=("bf16 adacode BF16_AdaCode|$BF16_FILE")
+di=0
+while [ "$di" -lt "${#DEC_FP8_LABELS[@]}" ]; do
+  PART_D_SPECS+=("e4m3 adacode ${DEC_FP8_LABELS[$di]}_AdaCode|${DEC_FP8_FILES[$di]}")
+  di=$((di + 1))
+done
+PART_D_SPECS+=("bf16 pivco BF16_PivCo|$BF16_FILE")
+di=0
+while [ "$di" -lt "${#DEC_FP8_LABELS[@]}" ]; do
+  PART_D_SPECS+=("e4m3 pivco ${DEC_FP8_LABELS[$di]}_PivCo|${DEC_FP8_FILES[$di]}")
+  di=$((di + 1))
+done
+
+D_SIZE=8388608
+[ "$QUICK" = 1 ] && D_SIZE=1048576
+for spec in "${PART_D_SPECS[@]}"; do
+  dtype="${spec%% *}"; rest="${spec#* }"
+  algo="${rest%% *}"; rest="${rest#* }"
+  base_label="${rest%%|*}"; inp="${rest#*|}"
+  label="${base_label}_online_decode"
+  CLI_ARGV=(--dtype "$dtype" --algo "$algo" --mode online --threads 1 --size "$D_SIZE" --input "$inp" --phase decode --no-verify --warmup "$WARMUP" --repeats "$REPEATS" --format csv)
+  cli_out="$OUT_DIR/part_d/${label}.cli.csv"
+  rec="$OUT_DIR/part_d/${label}.perf.data"
+  done_record=0
+  if [ "$PERF_MODE" != "none" ] && [ "$QUICK" != 1 ] && [ "$SKIP_RECORD" != 1 ]; then
+    ev_arg=""
+    [ "$PERF_MODE" = "user" ] && ev_arg="-e cycles:u"
+    # shellcheck disable=SC2086
+    if perf record -q $ev_arg -o "$rec" -- "$BIN" "${CLI_ARGV[@]}" > "$cli_out" 2> "$OUT_DIR/part_d/${label}.record.stderr"; then
+      rep="$OUT_DIR/part_d/${label}.report.txt"
+      if perf report --stdio --no-children --percent-limit 0.3 -i "$rec" > "$rep" 2>/dev/null; then
+        done_record=1
+        PART_D_TXT="$PART_D_TXT
+--- $label: perf report (self %, >=0.3%) ---
+$(grep -v '^#' "$rep" | grep -v '^[[:space:]]*$' | head -12)
+"
+        if [ -n "$PY" ]; then
+          "$PY" "$PYHELPER" top-syms-decode "$rep" 5 > "$OUT_DIR/part_d/${label}.topsyms.txt" 2>/dev/null || true
+          if [ ! -s "$OUT_DIR/part_d/${label}.topsyms.txt" ]; then
+            echo "$label: no codec symbol above the report threshold" >> "$OUT_DIR/part_d/decode_scan.txt"
+          fi
+          idx=0
+          while IFS="$(printf '\t')" read -r pct sym; do
+            [ -n "$sym" ] || continue
+            idx=$((idx + 1))
+            ann="$OUT_DIR/part_d/${label}.annotate_${idx}.txt"
+            perf annotate --stdio -i "$rec" -s "$sym" > "$ann" 2>/dev/null || true
+            "$PY" "$PYHELPER" scan-annotate "$ann" "$label annotate#$idx ${pct}% $sym" >> "$OUT_DIR/part_d/decode_scan.txt" 2>/dev/null || true
+          done < "$OUT_DIR/part_d/${label}.topsyms.txt"
+        fi
+      fi
+    fi
+  fi
+  if [ "$done_record" = 0 ]; then
+    "$BIN" "${CLI_ARGV[@]}" > "$cli_out" 2> "$cli_out.stderr" || note "  [warn] $label failed"
+    PART_D_TXT="$PART_D_TXT
+--- $label: perf record unavailable or skipped; static disassembly fallback ---"
+    if [ "$HAVE_FULL_DISASM" = 1 ] && [ -n "$PY" ]; then
+      if [ "$algo" = adacode ] && [ "$dtype" = bf16 ]; then
+        pats="act_codec::decode_parallel[(] dispatch_decode_block_range"
+      elif [ "$algo" = adacode ]; then
+        pats='adacode_fp8::.*decode_impl[(] adacode_fp8::.*decode_impl.*operator lane_unpack_range unpack_bits_msb_range'
+      elif [ "$dtype" = bf16 ]; then
+        pats='pivco_bf16::.*decode_impl[(] pivco_bf16::.*decode_impl.*operator'
+      else
+        pats='pivco_fp8::.*decode_impl[(] pivco_fp8::.*decode_impl.*operator'
+      fi
+      if [ "$algo" = pivco ]; then
+        pats="$pats (^|_)pivco_decode$ pivco_codec_decode codec_decode_subtree merge_vec_vec_neon merge_cst_vec_neon merge_cst_cst_neon merge_flat_neon vert_merge_neon"
+        if [ "$dtype" = bf16 ]; then pats="$pats merge_bf16_const_exp"; else pats="$pats join_e4m3_const_exp"; fi
+      fi
+      for pp in $pats; do
+        symf="$OUT_DIR/part_d/${label}.static.disasm.txt"
+        extract_symbol "$FULL_DISASM" "$pp" "$symf"
+        if [ -s "$symf" ]; then
+          "$PY" "$PYHELPER" scan "$symf" "$label $pp" >> "$OUT_DIR/part_d/decode_scan.txt" 2>/dev/null || true
+        else
+          echo "$label $pp: no matching symbol in disassembly" >> "$OUT_DIR/part_d/decode_scan.txt"
+        fi
+      done
+    else
+      echo "$label: no disassembler (objdump/otool) or python3" >> "$OUT_DIR/part_d/decode_scan.txt"
+    fi
+  fi
+done
+if [ -f "$OUT_DIR/part_d/decode_scan.txt" ]; then
+  PART_D_TXT="$PART_D_TXT
+--- decode hot loops / hot instructions (annotate ranked by sample %; static fallback has no sample %) ---
+$(cat "$OUT_DIR/part_d/decode_scan.txt")
+"
+fi
+note "Part D done: ${#PART_D_SPECS[@]} decode labels"
+fi
+
 END_TS=$(date +%s)
 SUMMARY="$OUT_DIR/SUMMARY.txt"
 {
@@ -1107,6 +1425,12 @@ SUMMARY="$OUT_DIR/SUMMARY.txt"
   echo ""
   echo "[Part C] 8 MiB 1T: AdaCode/PivCo online encode+decode, plus BF16/E4M3 PivCo reuse encode; annotate ranked by sample %"
   echo "$PART_C_TXT"
+  if [ "$DECODE_ONLY" = 1 ] || [ "$INCLUDE_DECODE" = 1 ]; then
+    echo ""
+    echo "[Part D] decode hotspots: 1T online phase=decode; AdaCode/PivCo x BF16 / E4M3 per-tensor / E4M3 per-token; perf record Top-5 + annotate (static disassembly fallback)"
+    echo "decode_fp8_domains: ${DEC_FP8_LABELS[*]:-none}  decode_only=$DECODE_ONLY include_decode=$INCLUDE_DECODE"
+    echo "$PART_D_TXT"
+  fi
   echo "==================== END SUMMARY ===================="
 } > "$SUMMARY" 2>&1
 cat "$SUMMARY"

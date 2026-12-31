@@ -2,7 +2,7 @@
 
 > **目标环境硬约束自检（每次使用前先确认）**
 > - 目标机器：内网鲲鹏-920（aarch64，ARM64-NEON，4 socket × 48 = 192 核，8 NUMA 节点）。
-> - **内网鲲鹏仅支持纯文本回传，严禁回传文件、附件或压缩包。** 回传内容只能是复制粘贴的文字：按第 4 部分回传模板整理的精简结果（状态、正确性自检、一张 8 MiB 1T 核心结果表（含 AdaCode / PivCo / FSE 三方与压缩率）、PivCo 与 FSE 编码 Top-5 热点占比、本轮重点观察项数值与异常），不粘贴 `SUMMARY.txt` 全文。
+> - **内网鲲鹏仅支持纯文本回传，严禁回传文件、附件或压缩包。** 回传内容只能是复制粘贴的文字：按第 4 部分回传模板整理的精简结果（状态、正确性自检、一张 8 MiB 1T 核心结果表（含 AdaCode / PivCo / FSE 三方与压缩率）、PivCo 与 FSE 编码 Top-5 热点占比、Part D 的 6 组 online decode Top-5 self% 及第 1 热点要点、本轮重点观察项数值与异常），不粘贴 `SUMMARY.txt` 全文。
 > - 采集产物目录 `benchmarks/kunpeng_microarch_out/` 只在鲲鹏本地生成和查看，不要求带回。
 
 > **使用说明**：本文件用于在鲲鹏-920 上，用一键采集脚本 `scripts/profile_kunpeng_microarch.sh` 分析 C++ 实现的 AdaCode、PivCo-Huffman 与独立标准 FSE（BF16、FP8 E4M3FN，可选 FP8 E5M2）在**单核（1T）**下的**纯编码 / 纯解码**吞吐、压缩率与微架构瓶颈，完成 AdaCode / PivCo / FSE 三方选型对照，并据此确定后续优化方向。
@@ -250,6 +250,40 @@ numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --
 numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-numa
 ```
 
+**Decoder 热点补采（Part D）**
+
+只补采 decode 热点时，在仓库根目录执行下面这一条命令（先把 `FP8_ROOT` 换成服务器上的实际路径）。它只运行 Part D，跳过 Part A / B / C，不需要重跑完整采集：
+
+```bash
+FP8_ROOT="<内网数据根目录>"; numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --decode-only --build-dir native/build-kunpeng --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/token --out-dir benchmarks/kunpeng_microarch_out_decode
+```
+
+需要全量联跑时，在原有 tensor、token 两次完整采集命令中各加 `--include-decode`。下面保留 `--include-fse` 的三方对比，并在每次采集末尾追加 Part D：
+
+```bash
+FP8_ROOT="<内网数据根目录>"
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh \
+  --build-dir native/build-kunpeng \
+  --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor \
+  --include-fse \
+  --include-decode \
+  --out-dir benchmarks/kunpeng_microarch_out_tensor
+
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh \
+  --build-dir native/build-kunpeng \
+  --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/token \
+  --include-fse \
+  --include-decode \
+  --out-dir benchmarks/kunpeng_microarch_out_token
+```
+
+- 上面的单独补采命令一次覆盖 AdaCode / PivCo × BF16 / E4M3 per-tensor / E4M3 per-token 共 6 组 online decode。分开联跑时，每次只包含 BF16 和该次传入的一个 FP8 数据域，共 4 组；合并两次的结果得到 6 组，BF16 取 tensor 次采集。
+- 只有 `--decode-only` 或 `--include-decode` 支持重复传入 `--fp8-input`；不带这两个选项时传入多个会报错退出。传入多个时，脚本按每个路径判断名称：路径含 `tensor` 记为 `E4M3_per_tensor`，否则含 `token` 记为 `E4M3_per_token`（不区分大小写），两者都不含则记为 `E4M3_input<序号>`。
+- 也可以只传一个同时含 `tensor/` 与 `token/` 子目录的父目录，配合 `--decode-only` 使用，例如 `--decode-only --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8`，Part D 会按相对路径拆成两个数据域。**全量联跑不要传父目录**：父目录在 Part A / C 中会把 tensor 与 token 拼成同一个输入。全量联跑若重复传入多个 `--fp8-input`，Part A / C 只使用最后一个；因此全量联跑推荐上面分开的两条命令。
+- `--bin FILE` 可直接指定可执行的 `codec_bench_cli`，优先于 `--build-dir`；例如把 `--build-dir native/build-kunpeng` 换成 `--bin native/build-kunpeng/codec_bench_cli`。
+- 上一轮使用了离线 BF16 文件时，补采命令末尾加 `--bf16-input "$BF16_FILE"`，保持输入一致。正式补采不加 `--quick` 或 `--skip-record`：`--quick` 会把 Part D 改为 1 MiB，且两者都会让 Part D 跳过 `perf record`，降级为没有采样占比的静态反汇编。
+- Part D 只采集 AdaCode / PivCo 的 1T online decode；`--include-fse`、`--include-e5m2`、`--include-4t` 不会扩展 Part D。单独补采只需 `--decode-only`，不必同时加 `--include-decode`。
+
 参数一览：
 
 | 实验组 | 配置说明 | 默认值 | 作用 |
@@ -266,6 +300,9 @@ numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --
 | `--include-4t` | 可选 | 关闭 | Part A 同时跑 4T |
 | `--include-numa` | 可选 | 关闭 | 运行 Part B NUMA / 绑核对照（4T，8 MiB） |
 | `--include-fse` | 可选，也可用环境变量 `INCLUDE_FSE=1` | 关闭 | Part A 追加 FSE（BF16 / E4M3 × online / reuse × encode / decode）；Part C 追加 8 个 FSE 标签；`--include-numa` 时 Part B 也包含 FSE |
+| `--bin FILE` | 直接指定 `codec_bench_cli` 的可执行路径 | 空 | 优先于 `--build-dir` 查找 |
+| `--include-decode` | 可选，全量联跑 | 关闭 | 保留默认采集，末尾追加 Part D decode 热点 |
+| `--decode-only` | 可选，单独补采 | 关闭 | 只运行 Part D，跳过 Part A / B / C |
 | `--parse-perf FILE` | 自检 | 无 | 解析单个 `perf stat -x,` 输出并打印 JSON |
 | `-h` / `--help` | 用法 | 无 | 打印用法 |
 
@@ -277,7 +314,7 @@ numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --
 
 - **`--bf16-input FILE`**：必须是文件，否则报错退出。复制文件前最多 8 MiB 到 `inputs/bf16_from_file.bin`，长度为奇数时去掉最后一个字节。未传时生成 `inputs/bf16_offline_gaussian_8mib.bin`（固定种子 `gaussian`，8 MiB）。
 - **`--fp8-input FILE`**：复制文件前最多 8 MiB 到 `inputs/e4m3_from_file.bin`。
-- **`--fp8-input DIR`**：递归收集目录下所有 `*.fp8` 文件，按完整路径排序后依次拼接，最多 8 MiB，写入 `inputs/e4m3_from_dir.bin`。如果传入的目录同时包含 `tensor/` 与 `token/`，两者会被拼进同一个输入，因此建议分别传入 `tensor` 与 `token` 子目录。
+- **`--fp8-input DIR`**：递归收集目录下所有 `*.fp8` 文件，按完整路径排序后依次拼接，最多 8 MiB，写入 `inputs/e4m3_from_dir.bin`。如果传入的目录同时包含 `tensor/` 与 `token/`，两者会被拼进同一个输入，因此 Part A / C 建议分别传入 `tensor` 与 `token` 子目录；Part D 会把这一父目录拆成 tensor 与 token 两个数据域分别采样。
 - **未传 `--fp8-input`**：生成 `inputs/e4m3_offline_gaussian_8mib.bin`，标记为 `smoke/fallback, not real activations`。
 - 缓存文件小于 8 MiB 时不会补齐。`codec_bench_cli` 在文件小于 `--size` 时使用整个文件，因此 1 MiB 与 8 MiB 两档的实际 `raw_bytes` 可能相同或都小于标称尺寸；以 Part A「配置说明」列中 `bytes=<次数>x<raw_bytes>` 的 `raw_bytes` 为准。回传模板第 4 项抄录 `bf16_input=` 与 `fp8_input=` 两行，用于确认输入来源和实际字节数。
 
@@ -290,6 +327,7 @@ numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --
 | Part A 其他可选扩展 | `--include-e5m2` 追加 E5M2；`--include-4t` 追加 4T | 同上 | 同上 |
 | Part B NUMA 绑核（默认跳过） | 仅 `--include-numa` 时运行；8 MiB；4T；`--phase both`；BF16 / E4M3 × AdaCode / PivCo（`--include-fse` 时加 FSE）× online / reuse；默认调度与一种绑核方式对照 | `codec_bench_cli` 吞吐及绑核相对默认的吞吐比 | `SUMMARY.txt` 的 Part B 段、`part_b_summary.md`、`part_b/` |
 | Part C 热点与反汇编 | 离线输入；8 MiB；1T；BF16 AdaCode、E4M3 AdaCode、E4M3 PivCo、BF16 PivCo 的 online encode 与 online decode，加上 BF16 PivCo、E4M3 PivCo 的 reuse encode，共 10 个标签；`--include-fse` 时追加 BF16 FSE、E4M3 FSE 的 online / reuse × encode / decode，共 18 个标签 | `perf record` / `perf report` 热点、按采样占比排序的 `perf annotate` 逐行热点，或静态反汇编的指令统计 | `SUMMARY.txt` 的 Part C 段、`part_c/` |
+| Part D decode 热点（默认跳过） | node0 绑定；`--decode-only` 或 `--include-decode`；8 MiB、1T、online、`--phase decode`；AdaCode / PivCo × BF16 / E4M3 per-tensor / E4M3 per-token，共 6 组 | `perf report` 的 codec Top-5 self%，以及这些符号的 `perf annotate` 热点指令和循环；或静态反汇编 | `SUMMARY.txt` 的 Part D 段、`part_d/` |
 
 说明：
 
@@ -301,6 +339,8 @@ numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --
   3. 对这 3 个符号做 `perf annotate`，输出该符号的指令数、采样占比合计、NEON / 访存 / 栈相对访存条数，再按采样占比从高到低列出最多 8 条热点指令（`hot insn`），以及按循环内采样占比合计排序的最多 3 个内层循环（`hot loop`，含 `insns`、`neon`、`scalar`、`mem`、`stack([sp]/[x29])`）。
 - `perf record` 不可用或被跳过时，Part C 对预设符号做静态反汇编：BF16 AdaCode encode 为 `compute_exponent_histogram` 与 `encode`，BF16 AdaCode decode 为 `decode_parallel` 与 `dispatch_decode_block_range`，E4M3 AdaCode encode 为 `encode_block_fused`，E4M3 AdaCode decode 为 `adacode_fp8` 的 `decode_impl`，BF16 PivCo online encode 为 `pivco_bf16` 的 `compute_exponent_histogram` 与 `encode_impl`，BF16 PivCo decode 为 `pivco_bf16` 的 `decode_impl`，BF16 PivCo reuse encode 为 `pivco_bf16` 的 `encode_impl` 加 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon`，E4M3 PivCo online encode 为 `pivco_fp8` 的 `encode_impl`，E4M3 PivCo decode 为 `pivco_fp8` 的 `decode_impl`，E4M3 PivCo reuse encode 为 `pivco_fp8` 的 `encode_impl` 加 `slot_enc_init_neon`、`part_full_neon`、`merge_vec_vec_neon`。FSE 标签的静态反汇编：encode 为 `fse_codec::.*encode_impl` 与 `act_FSE_compress_usingCTable`，decode 为 `fse_codec::.*decode_impl` 与 `act_FSE_decompress_usingDTable`；`fse_codec::.*encode_impl` / `decode_impl` 会匹配到 BF16 与 FP8 的多个 `*_encode_impl` / `*_decode_impl` 符号，按实际符号名区分。静态反汇编按符号整体和最多 3 个最大内层循环统计，没有采样占比；三个 PivCo NEON 编码函数只在两个 PivCo reuse encode 标签中单独列出。
 - Part C 的热点与汇编统计全部写入 `SUMMARY.txt`，只在鲲鹏本地查看；回传只按第 4 部分模板给出 PivCo 与 FSE encode 标签的 Top-5 热点占比，不粘贴逐行汇编。
+- Part D 的 6 个标签按采集顺序为：`BF16_AdaCode_online_decode`、`E4M3_per_tensor_AdaCode_online_decode`、`E4M3_per_token_AdaCode_online_decode`、`BF16_PivCo_online_decode`、`E4M3_per_tensor_PivCo_online_decode`、`E4M3_per_token_PivCo_online_decode`。命名与 Part C 不同（Part C 的 FP8 标签以 `E4M3FN_` 开头）。未传 `--fp8-input` 或只传一个无法识别数据域的输入时，每类算法只生成一个 `E4M3_<算法>_online_decode` 标签。
+- Part D 每组运行 `--mode online --threads 1 --size 8388608 --phase decode --no-verify`，并用 `perf report --stdio --no-children --percent-limit 0.3` 统计 self%。`SUMMARY.txt` 中每组的 `perf report (self %, >=0.3%)` 段是原始前 12 行；过滤后的 codec Top-5 写在 `<out-dir>/part_d/<标签>.topsyms.txt`，每行为 `<self 百分比><制表符><符号>`。每组第 1 热点函数的指令与循环看 `<out-dir>/part_d/decode_scan.txt` 中该组 `annotate#1` 的 `hot insn` 与 `hot loop`。降级为静态反汇编时没有采样占比，Top-5 填 `N/A`。
 
 ### 四、权限与降级
 
@@ -442,13 +482,14 @@ numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --
 
 ## 第 4 部分：回传模板
 
-**内网仅支持纯文本粘贴，禁止回传文件、附件、日志或压缩包。** 采集仍按第 1、2 部分完整执行（tensor 与 token 分别采集）；回传只按下方模板整理文字，不粘贴 `SUMMARY.txt` 全文、1 MiB 全量行、逐行汇编或 `git status` 列表。
+**内网仅支持纯文本粘贴，禁止回传文件、附件、日志或压缩包。** 全量采集仍按第 1、2 部分完整执行（tensor 与 token 分别采集），只补采 decode 时执行第 2 部分的 `--decode-only` 命令；回传只按下方模板整理文字，不粘贴 `SUMMARY.txt` 全文、1 MiB 全量行、逐行汇编或 `git status` 列表。
 
 **篇幅与内容要求：**
 
 - 整份回传控制在约 150–180 行以内，一屏到几屏可读。
 - 只给结论和数据，不做长篇分析；瓶颈判断与优化方向由我们这边按第 3 部分完成。
 - 未执行或无法获取的项填 `N/A`。请使用完整采集的结果，不要使用 `--quick` 的结果。
+- 只做 Part D 补采时，只回传模板第 1 项状态、`NUMA 绑定` 一行、第 7 项 Part D 6 组 online decode 的 Top-5 self% 与每组第 1 热点函数的关键指令 / 循环要点，以及异常。每组只写一行，不粘贴逐行汇编。
 
 **提取命令（可选）：** 在仓库根目录执行，终端打印的文字可直接填入模板第 4、5、6 项。命令只读取鲲鹏本地的 `SUMMARY.txt`，不生成需要回传的文件。
 
@@ -515,6 +556,54 @@ if [ -f "$K/SUMMARY.txt" ]; then top5 "$K" e4m3; else echo "N/A（未采集）";
 - Top-5 取 `SUMMARY.txt` 中 Part C 各 PivCo 与 FSE encode 标签 `perf report (self %, >=0.5%)` 段按 self 采样占比排列的前 5 行，原样保留占比与符号名。该段是 `perf report` 原始输出的前 14 行，可能含 `memcpy` 等非 codec 符号，照抄即可。静态反汇编回退没有采样占比，对应标签填 `N/A`。
 - 若只采集了一次，只对存在的那份 `SUMMARY.txt` 执行，缺失的数据域填 `N/A`。
 
+**Part D 提取命令（可选）：** 终端只打印 6 组的 codec Top-5 self%，以及每组第 1 热点函数的第 1 条 `hot insn` 和第 1 个 `hot loop`，据此填写模板第 7 项。默认先读单独补采的 `benchmarks/kunpeng_microarch_out_decode`，再读用 `--include-decode` 分开联跑的 tensor、token 结果；每组取第一个含有该组数据的结果。若先后采集过多次，可修改命令中的目录参数，使其只读取要用的结果。
+
+```bash
+python3 - benchmarks/kunpeng_microarch_out_decode benchmarks/kunpeng_microarch_out_tensor benchmarks/kunpeng_microarch_out_token <<'PY'
+import re, sys
+from pathlib import Path
+
+labels = [
+    "BF16_AdaCode_online_decode",
+    "E4M3_per_tensor_AdaCode_online_decode",
+    "E4M3_per_token_AdaCode_online_decode",
+    "BF16_PivCo_online_decode",
+    "E4M3_per_tensor_PivCo_online_decode",
+    "E4M3_per_token_PivCo_online_decode"
+]
+
+def read(p):
+    return p.read_text(errors="replace") if p.is_file() else ""
+
+for lab in labels:
+    result = None
+    for d in map(Path, sys.argv[1:]):
+        s = read(d / "SUMMARY.txt")
+        if "[Part D]" not in s:
+            continue
+        s = s.split("[Part D]", 1)[1]
+        if ("--- " + lab + ": perf record unavailable or skipped; static disassembly fallback") in s:
+            result = "- " + lab + "：N/A（静态反汇编，无采样占比）"
+            break
+        if ("--- " + lab + ": perf report (self %, >=0.3%) ---") in s:
+            top = []
+            for line in read(d / "part_d" / (lab + ".topsyms.txt")).splitlines():
+                if "\t" in line:
+                    pct, sym = line.split("\t", 1)
+                    top.append(pct + "% " + sym)
+            scan = read(d / "part_d" / "decode_scan.txt").splitlines()
+            notes = []
+            for kind in ("hot insn", "hot loop"):
+                for line in scan:
+                    if line.startswith(lab + " annotate#1 ") and (" | " + kind) in line:
+                        notes.append(re.sub(r"\s+", " ", line.split(" | ", 1)[1]))
+                        break
+            result = "- " + lab + "：" + ("；".join(top[:5]) or "N/A") + " | 第 1 热点：" + ("；".join(notes) or "N/A")
+            break
+    print(result or ("- " + lab + "：N/A（未采集）"))
+PY
+```
+
 ````markdown
 # 鲲鹏-920 AdaCode / PivCo / FSE 单核纯编解码选型与微架构回传（精简）
 
@@ -579,7 +668,15 @@ NUMA 绑定：<numactl --cpunodebind=0 --membind=0 | 未绑定 | 其他>
 - E4M3FN_FSE_online_encode（token）：<占比 符号>；<...>；<...>；<...>；<...>
 - E4M3FN_FSE_reuse_encode（token）：<占比 符号>；<...>；<...>；<...>；<...>
 
-7. 本轮重点观察项（对照第 3 部分「六」三方选型表，只填数值；压缩率差单位为百分点）
+7. Part D decode 精简回传（8 MiB，1T，node0 绑定；codec Top-5 self% 与第 1 热点函数要点）
+- BF16_AdaCode_online_decode：<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号> | 第 1 热点：<关键指令 / 循环要点>
+- E4M3_per_tensor_AdaCode_online_decode：<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号> | 第 1 热点：<关键指令 / 循环要点>
+- E4M3_per_token_AdaCode_online_decode：<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号> | 第 1 热点：<关键指令 / 循环要点>
+- BF16_PivCo_online_decode：<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号> | 第 1 热点：<关键指令 / 循环要点>
+- E4M3_per_tensor_PivCo_online_decode：<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号> | 第 1 热点：<关键指令 / 循环要点>
+- E4M3_per_token_PivCo_online_decode：<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号>；<self% 符号> | 第 1 热点：<关键指令 / 循环要点>
+
+8. 本轮重点观察项（对照第 3 部分「六」三方选型表，只填数值；压缩率差单位为百分点）
 - E4M3 tensor：压缩率 (%) AdaCode / PivCo / FSE <...> / <...> / <...>；FSE−PivCo <...>，FSE−AdaCode <...>
 - E4M3 tensor：online enc MB/s AdaCode / PivCo / FSE <...> / <...> / <...>，FSE/PivCo <...> ×；reuse enc MB/s <...> / <...> / <...>，FSE/PivCo <...> ×；decode MB/s（online 行）<...> / <...> / <...>，FSE/PivCo <...> ×
 - E4M3 token：压缩率 (%) AdaCode / PivCo / FSE <...> / <...> / <...>；FSE−PivCo <...>，FSE−AdaCode <...>
@@ -588,5 +685,5 @@ NUMA 绑定：<numactl --cpunodebind=0 --membind=0 | 未绑定 | 其他>
 - BF16（离线）：online enc MB/s AdaCode / PivCo / FSE <...> / <...> / <...>，FSE/PivCo <...> ×；reuse enc MB/s <...> / <...> / <...>，FSE/PivCo <...> ×；decode MB/s（online 行）<...> / <...> / <...>，FSE/PivCo <...> ×
 - FSE encode cycles/byte 与 instr/byte（online encode）：BF16 <... / ...>；E4M3 tensor <... / ...>；E4M3 token <... / ...>；同组 PivCo <...>
 
-8. 异常：<无 | 简短报错文字>
+9. 异常：<无 | 简短报错文字>
 ````
