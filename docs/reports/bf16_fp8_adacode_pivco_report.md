@@ -114,6 +114,79 @@ PivCo 编码热点（Part C self 采样占比）：
 - 绑定 node0 后：L1d miss 1.27–4.11%，LLC miss 2.82–8.72%（未绑定轮次的 LLC 18–21% 离群值消失），branch miss 0.18–2.56%；cpu-migrations 为 0；context-switch 大多为 0–14，最大 109。
 - BF16 12 桶阈值仍是原型默认值。BF16 token 轮：PivCo online 编码 1,115.4 MB/s（instr/byte 4.026，cycles/byte 2.406，`compute_exponent_histogram` 30.48%）；PivCo reuse 编码 1,371.3 MB/s（`prior_covers_slice` 15.81%）。
 
+### 解码侧微架构分析（Part D）
+
+> 来源：鲲鹏-920 `105bc09`，1T，online，`--phase decode`，8 MiB，node0 绑定（`numactl --cpunodebind=0 --membind=0`），只跑 `--decode-only`。perf 5.15.224，paranoid=4。数字转录自内网纯文本回传，原始 perf 数据未带回本地复算。热点占比来自本轮同一次 perf record。
+> 数据域：BF16 为离线 gaussian 8 MiB；E4M3 为真实 `act_dump_fp8`，tensor / token 分开采集。BF16 与 E4M3 的差异不归因于 dtype。
+> Top-5 中标注「预编码」的条目是计时循环外的一次性预编码，占比均 <2%，不属于解码路径。
+> 下表 Part A 计数（cycles/byte、instr/byte、IPC、L1d / LLC / branch miss）以及对照用的 online 解码 MB/s，均来自同机 `00fd45e` node0 绑定轮次。本轮 Part D 的 decode MB/s 相对该轮有会话漂移，不跨会话比较本轮漂移后的 decode MB/s，也不据此比较 AdaCode 与 PivCo 的解码吞吐。
+
+六组 online decode Top-5 self%：
+
+| 实验组 | 配置说明 | 热点 1 | 热点 2 | 热点 3 | 热点 4 | 热点 5 |
+|---|---|---|---|---|---|---|
+| BF16 AdaCode online decode | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，离线 gaussian BF16，8 MiB，online，1T，Part D | `dispatch_decode_block_range` 90.68% | `dispatch_encode_block_range` 1.70%（预编码） | `compute_exponent_histogram` 1.40%（预编码） | — | — |
+| E4M3 AdaCode online decode tensor | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-tensor scale，8 MiB，online，1T，Part D | `decode_block_fused_neon<E4M3FN,3>` 92.92% | `encode_block_fused` 1.45%（预编码） | `compute_exponent_histogram` 0.94%（预编码） | `decode_impl` 0.69% | — |
+| E4M3 AdaCode online decode token | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-token scale，8 MiB，online，1T，Part D | `decode_block_fused_neon<E4M3FN,3>` 93.91% | `encode_block_fused` 1.22%（预编码） | `compute_exponent_histogram` 0.95%（预编码） | `decode_impl` 0.37% | — |
+| BF16 PivCo online decode | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，离线 gaussian BF16，8 MiB，online，1T，Part D | `pivco_bf16::decode_impl` 32.82% | `merge_vec_vec_neon` 21.57% | `merge_cst_vec_neon` 18.85% | `merge_cst_cst_neon` 8.14% | `compute_exponent_histogram` 1.47%（预编码） |
+| E4M3 PivCo online decode tensor | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-tensor scale，8 MiB，online，1T，Part D | `pivco_fp8::decode_impl::<lambda>` 45.14% | `merge_vec_vec_neon` 22.24% | `merge_cst_vec_neon` 13.15% | `vert512_merge_neon` 5.10% | `merge_cst_cst_neon` 2.88% |
+| E4M3 PivCo online decode token | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-token scale，8 MiB，online，1T，Part D | `pivco_fp8::decode_impl::<lambda>` 41.52% | `merge_vec_vec_neon` 26.09% | `merge_cst_cst_neon` 12.64% | `merge_cst_vec_neon` 8.37% | `compute_exponent_histogram` 0.92%（预编码） |
+
+回传未列出的 Top-5 位置记为 —。BF16 PivCo 的 merge 三项合计 48.56%；E4M3 PivCo tensor 的 merge 四项合计 43.37%，token 的 merge 三项合计 47.10%。tensor 有 `vert512_merge_neon` 5.10%，token 的 `merge_cst_cst_neon` 为 12.64%、tensor 为 2.88%，这是同一真实 E4M3 数据域内 tensor / token 的 PH 树节点构成差异。
+
+热点函数与内层循环指令构成（循环列为 指令 / NEON / 标量 / 访存 / 栈）：
+
+| 实验组 | 配置说明 | 第 1 热点指令 | 热点指令 self% | 内层循环 指令/NEON/标量/访存/栈 | 循环采样占比 | 热点函数整体 指令/NEON/访存/栈 |
+|---|---|---|---|---|---|---|
+| BF16 AdaCode online decode | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，离线 gaussian BF16，8 MiB，online，1T，Part D | `ldr d1,[x21,x24,lsl #3]` | 45.71% | 55/33/22/13/0 | 99.80% | `dispatch_decode_block_range` 1294/197/286/41 |
+| E4M3 AdaCode online decode tensor | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-tensor scale，8 MiB，online，1T，Part D | `ldrb w0,[x5,w0,uxtw]` | 46.34% | 93/63/30/23/0 | 94.95% | `decode_block_fused_neon` 494/151/115/23 |
+| E4M3 AdaCode online decode token | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-token scale，8 MiB，online，1T，Part D | `ldrb w0,[x5,w0,uxtw]` | 37.03% | 93/63/30/23/0 | 95.78% | `decode_block_fused_neon` 494/151/115/23 |
+| BF16 PivCo online decode | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，离线 gaussian BF16，8 MiB，online，1T，Part D | `ldr q3,[x6,x0]` | 74.38% | 13/8/5/2/0 | 99.17% | `pivco_bf16::decode_impl` 1437/68/438/244 |
+| E4M3 PivCo online decode tensor | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-tensor scale，8 MiB，online，1T，Part D | `ldr d1,[x4,x1]` | 50.87% | 23/17/6/3/0 | 99.29% | `pivco_fp8::decode_impl::<lambda>` 777/154/159/20 |
+| E4M3 PivCo online decode token | 鲲鹏-920 ARM64-NEON，`105bc09`，node0 绑定，真实 E4M3，per-token scale，8 MiB，online，1T，Part D | `ldr d1,[x4,x1]` | 50.60% | 23/17/6/3/0 | 99.57% | `pivco_fp8::decode_impl::<lambda>` 777/154/159/20 |
+
+- BF16 AdaCode 的 `ldr d1` 是 `kExpandTable` 的数据相关表载入。E4M3 AdaCode 的 `ldrb` 是 `kPopcnt8[mask]` 标量 popcount 查表；token 的下一条热点是 `ldr d19` 7.54%。
+- BF16 PivCo 的 `ldr q3` 是 `merge_bf16_range` 读取 `exp_buf`。E4M3 PivCo 的 `ldr d1` 是 `join_e4m3_range` 读取 packed payload；token 的下一条热点是 `mov d3,v1.d[0]` 14.48%。
+- 六组热点内层循环的栈访问均为 0。函数整体的栈计数来自 prologue / epilogue / setup，不是内层循环 spill。六组热点循环都以 NEON 为主。
+
+同机 `00fd45e` node0 绑定轮次的 online decode Part A 计数：
+
+| 实验组 | 配置说明 | online 解码 (MB/s) | 解码 cycles/byte | 解码 instr/byte | 解码 IPC | L1d miss | LLC miss | branch miss |
+|---|---|---|---|---|---|---|---|---|
+| BF16 AdaCode online decode | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 gaussian BF16，8 MiB，online，1T | 2,128.0 | 1.372 | 1.903 | 1.39 | 1.30% | 7.22% | 0.21% |
+| BF16 PivCo online decode | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 gaussian BF16，8 MiB，online，1T | 2,814.1 | 1.081 | 1.867 | 1.73 | 3.64% | 8.72% | 0.90% |
+| E4M3 AdaCode online decode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，8 MiB，online，1T | 1,304.9 | 2.135 | 3.308 | 1.55 | 2.32% | 5.54% | 2.56% |
+| E4M3 PivCo online decode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，8 MiB，online，1T | 1,235.3 | 2.268 | 4.148 | 1.83 | 3.37% | 7.69% | 1.22% |
+| E4M3 AdaCode online decode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，8 MiB，online，1T | 1,204.2 | 2.296 | 3.289 | 1.43 | 2.30% | 5.36% | 2.55% |
+| E4M3 PivCo online decode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，8 MiB，online，1T | 1,180.3 | 2.359 | 4.595 | 1.95 | 3.14% | 7.02% | 1.29% |
+
+六组 L1d miss 为 1.30–3.64%，LLC miss 为 5.36–8.72%。load 附近的停顿更符合 load-use 延迟，而不是 cache miss。
+
+**微架构归因**
+
+- **perf 采样 skid**：本轮没有 ARM SPE。cycles 采样记录的是中断被取到时的 PC，可能落在停顿指令本身、其后若干条，或最老未退休指令，方向和距离不确定。因此 BF16 PivCo 的 `ldr q3`（74.38%）和 E4M3 PivCo 的 `ldr d1`（50.87% / 50.60%）占比高，不能据此断定该 load 在等待前一条指令。这两条 load 的地址都来自循环归纳变量，没有地址依赖停顿。E4M3 token PivCo 中 `ldr d1` 的下一条 `mov d3,v1.d[0]` 只占 14.48%，也不支持采样系统性落到下一条消费者。
+- **BF16 AdaCode**：`kExpandTable` 链为 `cmeq → addp×3 → umov → ldr → tbl`，只在迭代内串行。循环携带状态只有 `exc_cursor`，`kExpandTable` 的结果只进入本迭代的 `tbl` / `bsl` / `st2`，OoO 可以跨迭代重叠这条链。45.71% 说明该 load 附近有停顿，但不能推出它位于循环携带关键路径。同机 `00fd45e` 上，BF16 AdaCode 与 BF16 PivCo 的解码 instr/byte 为 1.903 与 1.867，IPC 为 1.39 与 1.73，cycles/byte 为 1.372 与 1.081。指令数接近，差距来自 IPC。IPC 差距是事实，把它归到这条链上仍是推断。
+- **E4M3 AdaCode**：4 次 `kPopcnt8` 的 `ldrb` 只依赖本迭代 mask，彼此独立，可以并行发出。真正串行、并进入循环携带 `exc_pos` 的，是随后 4 条 `add`。这些 popcount 结果还用于本迭代的异常数据 load，因此也在迭代内链上，但不是 4 次串行 load。branch miss 为 2.56%（tensor）/ 2.55%（token），是六组最高；同数据域 PivCo 为 1.22% / 1.29%。
+- **PivCo BF16**：`pivco_decode` 先写完整块 32,768 个元素并返回，之后 `merge_bf16_range` 才从 `i=0` 开始读 `exp_buf`。这段间隔远超 store buffer，读到的是 L1 或 L2 中的数据，不是刚写入就读回。`exp_buf` 为 32 KiB，merge 同时流式读 `sign_mass` 并写输出，工作集可超过 64 KiB L1d，部分行可能落到 L2；L1d miss 3.64% 表明多数仍命中。无论命中 L1 还是 L2，成本都是整块 `exp_buf` 多一次写入再读取的往返。融合的动机是消去这次整块往返。E4M3 的 `ldr d1` 读的是 `payload_packed`，来自压缩流、在编码期写入，同样与写后立即读回无关。
+
+**解码优化空间**（按优先级，均要求 100% bit-exact；收益为指令与依赖链推断，需鲲鹏 A/B 确认）
+
+| 实验组 | 配置说明 | 优先级 | 改动 | 规模 | 预估解码收益 | 风险 |
+|---|---|---|---|---|---|---|
+| E4M3 AdaCode decode | 鲲鹏-920 ARM64-NEON，解码优化候选，真实 E4M3，100% bit-exact | 1 | 用 NEON `cnt` 加向量前缀，替代 4×`kPopcnt8` `ldrb` 与串行 `add` | 本仓 `adacode_fp8.cpp`，约 20–40 行 | +3–8% | 低；先做小原型，确认 `cnt` 结果取到 GPR 的代价 |
+| PivCo BF16 decode | 鲲鹏-920 ARM64-NEON，解码优化候选，离线 gaussian BF16，100% bit-exact | 2 | 融合 PH 根 merge 与 `merge_bf16_range`，消去整块 `exp_buf` 读写往返 | vendored `neon.h` 或本仓，约 150–300 行 | +5–12% | 需覆盖全部根节点形态，并保持尾部语义 |
+| PivCo E4M3 decode | 鲲鹏-920 ARM64-NEON，解码优化候选，真实 E4M3，100% bit-exact | 3 | 先将 `join_e4m3_range` 展开到每次 16B payload / 32 元素，后续再做 join 与 PH 解码融合 | 展开在本仓 `fp8_bitops.hpp`，约 30 行 | 展开 +2–5%；融合 +4–10% | 展开为低风险，适合先做；`adacode_fp8` 尾部也调用 `join_e4m3_range` |
+
+不建议投入：
+
+- BF16 AdaCode 无异常快路径：`adacode.cpp:1427–1438` 已有该路径。
+- `exp_buf` 预取：顺序访问已由硬件预取覆盖，预估收益约 0。
+- 把 `kExpandTable` 并入 `vqtbl`：该表为 256×8 = 2 KiB，单条 `vqtbl` 只能查 16–64 B，不能直接替代。
+- BF16 mask 软件流水：mask 与 `exc_cursor` 无关，OoO 已可跨迭代重叠，收益不确定，并增加寄存器压力。
+
+BF16 AdaCode 的 IPC 差距真实，但上述 BF16 AdaCode 方向的预期收益低或不确定。宜先用 PMU 事件或热点前后指令的样本分布确认停顿来源，再决定是否投入。
+
+
 > 以下 `1c9d25e` 表格仅作历史 4T 参考。`00fd45e` 本轮鲲鹏只采集 1T 8 MiB，不与下表混在同一张表。
 > 节点 61.47.17.66（Kunpeng-920，aarch64，4 socket × 48 = 192 核，最高 2600 MHz，1005 GiB，8 NUMA，未绑核）；cmake 3.22.1，g++ 11.4.0，Release 构建于 native/build-kunpeng。
 > 历史数字均转录自 2026-12-25 15:17–15:21 CST 内网对 `1c9d25e` 的回传正文，原始 CSV 未带回本地复算。
