@@ -1,31 +1,31 @@
 # BF16 与 FP8 激活压缩评测报告（AdaCode vs PivCo-Huffman）
 
 > 口径：压缩率 = (1 - 压后大小 / 压前大小) × 100%，压后大小含完整线格式开销（header、码表、块表、payload、padding、raw fallback 头）；吞吐为 原始字节 / 中位数耗时（MB/s，按 10^6 B/s），× 只用于吞吐加速比。各平台与真实/合成数据域分节隔离。鲲鹏-920 与 Apple M5 分表展示。
-> 版本：分支 feat/codec-bf16-fp8-pivco，HEAD `00fd45e`。鲲鹏-920 最新数字为 `00fd45e` 的 1T、8 MiB 回传；Apple M5 数字为 2026-12-30 09:40（UTC+8）`00fd45e` 同批次 432 组实测。
+> 版本：分支 feat/codec-bf16-fp8-pivco，HEAD `00fd45e`。鲲鹏-920 最新数字为 `00fd45e` 绑定 node0（`numactl --cpunodebind=0 --membind=0`）的 1T、8 MiB 回传；Apple M5 数字为 2026-12-30 09:40（UTC+8）`00fd45e` 同批次 432 组实测。
 
 ## 核心结论与选型建议
 
 1. **核心权衡：PivCo 压缩率更高，AdaCode 在多数代表档吞吐更高。** M5 合成 gaussian 上，PivCo 压缩率领先 BF16 +3.85～+3.91、E4M3FN +5.43～+5.45、E5M2 +6.94～+6.96 个百分点。M5 的 1 MiB / 8 MiB 代表档（gaussian 与 zero_heavy）上，AdaCode 编码均高于 PivCo；解码仅 gaussian 1 MiB E5M2 reuse 4T 例外（AdaCode 15,882.5 vs PivCo 16,267.5 MB/s）。
-2. **鲲鹏-920（`00fd45e`，1T，8 MiB）**：离线 BF16 上，PivCo online 编码 1,142.5 / 1,145.2 MB/s，高于 AdaCode 的 1,030.2 MB/s；PivCo 解码 2,814.7 MB/s，高于 AdaCode 的 2,156.8 MB/s。真实 E4M3 上，AdaCode online 编码 1,002.1 / 1,019.8 MB/s，高于 PivCo 的 802.3 / 817.9 MB/s。相对同会话 `0dc1efe`，PivCo 编码变化为：E4M3 +12.5%（online）/ +20.9%（reuse），BF16 +11.2% / +0.0%，E5M2 +3.5% / +4.8%。上述鲲鹏数字均转录自内网回传正文，原始 CSV 未带回本地复算，回传标明 100% 逐字节一致。
+2. **鲲鹏-920（`00fd45e`，node0 绑定，1T，8 MiB）**：离线 BF16 上，PivCo online 编码 1,146.4 MB/s，AdaCode online 编码 1,162.8 MB/s，基本持平；此前“BF16 PivCo online 超过 AdaCode”是未绑核时跨会话波动把 AdaCode 拉低到 1,030.2 MB/s 造成的。PivCo online 解码 2,814.1 MB/s，高于 AdaCode 的 2,128.0 MB/s。真实 E4M3 上，AdaCode online 编码 1,008.6 / 998.2 MB/s（tensor / token），高于 PivCo 的 848.6 / 820.8 MB/s。相对同会话 `0dc1efe`（双方均绑定 node0，10 轮中位数），PivCo 编码变化为：E4M3 +12.8%（online）/ +19.7%（reuse），BF16 +10.2% / +0.3%，E5M2 +3.3% / +5.2%。上述鲲鹏数字均转录自内网回传正文，原始 CSV 未带回本地复算。
 3. **Apple M5（2026-12-30 09:40 UTC+8，`00fd45e` 同批次 432 组）**：432/432 `roundtrip_ok=true`，`failed=0`；432/432 `comp_bytes` 与更新前归档（2026-12-26 15:13）一致。相对该归档，1 MiB / 8 MiB 非 uniform 代表档的 1T 编码中位变化：AdaCode 0.988×，PivCo 1.174×；同范围 4T 编码中位变化：AdaCode 0.778×，PivCo 0.873×。4T 下降在随后一次完整复跑中仍然存在。8 KiB 4T 上，BF16 AdaCode gaussian online 解码由 929.6 升至 12,281.9 MB/s，与同档 1T 的 11,570.6 MB/s 接近。
 4. **选型建议**：
    - 编码/解码耗时敏感、频繁重编码、以 reuse 复用先验为主，或真实 FP8 激活：选 **AdaCode**。鲲鹏 `00fd45e` 真实 E4M3 的 online 编码仍是 AdaCode 更高。
-   - 存储或传输容量优先、编码只做一次且可离线、能接受更低编码吞吐：选 **PivCo**，尤其是 BF16 高零值分布（M5 zero_heavy 上 PivCo 压缩率高约 20.3 个百分点）。鲲鹏离线 BF16 的 `00fd45e` 1T 编码与解码则是 PivCo 更高，选型需按平台和数据域分开看。
+   - 存储或传输容量优先、编码只做一次且可离线、能接受更低编码吞吐：选 **PivCo**，尤其是 BF16 高零值分布（M5 zero_heavy 上 PivCo 压缩率高约 20.3 个百分点）。鲲鹏离线 BF16 的 `00fd45e` node0 绑定 1T 上，online 编码 PivCo 1,146.4 与 AdaCode 1,162.8 MB/s 基本持平，解码仍是 PivCo 更高（2,814.1 vs 2,128.0 MB/s），选型需按平台和数据域分开看。
    - 8 KiB 级小输入 4T（M5 合成 gaussian）：BF16、E4M3FN、E5M2 的 AdaCode 编码与解码均高于同档 PivCo。BF16 gaussian online 4T 编码 4,273.3 vs 2,069.2 MB/s，解码 12,281.9 vs 7,281.8 MB/s。
 
-**鲲鹏-920 核心结论表**（`00fd45e`，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算）
+**鲲鹏-920 核心结论表**（`00fd45e`，node0 绑定，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算）
 
 | 实验组 | 配置说明 | online 编码 (MB/s) | online 解码 (MB/s) | reuse 编码 (MB/s) | reuse 解码 (MB/s) |
 |---|---|---|---|---|---|
-| BF16 AdaCode | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T | 1,030.2 | 2,156.8 | 2,045.4 | 2,159.7 |
-| BF16 PivCo（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T，tensor 轮 | 1,142.5 | 2,814.7 | 1,222.4 | 2,659.2 |
-| BF16 PivCo（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，1T，token 轮 | 1,145.2 | 2,814.7 | 1,368.3 | 2,659.2 |
-| E4M3 AdaCode（tensor） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-tensor scale，8 MiB，1T | 1,002.1 | 1,234.3 | 1,736.2 | 1,077.3 |
-| E4M3 AdaCode（token） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-token scale，8 MiB，1T | 1,019.8 | 1,290.7 | 1,776.7 | 1,230.9 |
-| E4M3 PivCo（tensor） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-tensor scale，8 MiB，1T | 802.3 | 1,194.1 | 1,219.6 | 1,188.9 |
-| E4M3 PivCo（token） | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3 激活，per-token scale，8 MiB，1T | 817.9 | 1,071.7 | 1,241.7 | 1,164.8 |
-| E5M2 PivCo（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，tensor 轮 | 697.1 | — | 894.1 | — |
-| E5M2 PivCo（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，token 轮 | 713.9 | — | 942.8 | — |
+| BF16 AdaCode | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，1T | 1,162.8 | 2,128.0 | 2,067.3 | 2,177.3 |
+| BF16 PivCo（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，1T，tensor 轮 | 1,146.4 | 2,814.1 | 1,405.0 | 2,817.3 |
+| BF16 PivCo（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，1T，token 轮；本轮只给出 PivCo 编码 | 1,115.4 | — | 1,371.3 | — |
+| E4M3 AdaCode（tensor） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3 激活，per-tensor scale，8 MiB，1T | 1,008.6 | 1,304.9 | 1,779.3 | 1,268.2 |
+| E4M3 AdaCode（token） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3 激活，per-token scale，8 MiB，1T | 998.2 | 1,204.2 | 1,783.6 | 1,309.8 |
+| E4M3 PivCo（tensor） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3 激活，per-tensor scale，8 MiB，1T | 848.6 | 1,235.3 | 1,311.2 | 1,144.4 |
+| E4M3 PivCo（token） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3 激活，per-token scale，8 MiB，1T | 820.8 | 1,180.3 | 1,237.7 | 1,175.7 |
+| E5M2 PivCo（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 gaussian E5M2，8 MiB，1T，tensor 轮 | 712.1 | — | 945.5 | — |
+| E5M2 PivCo（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 gaussian E5M2，8 MiB，1T，token 轮 | 717.4 | — | 941.8 | — |
 
 **Apple M5 核心结论表**（`00fd45e`，合成 gaussian，8 MiB，online，1T）
 
@@ -43,27 +43,27 @@
 
 ---
 
-## 1. 鲲鹏-920 ARM64-NEON 实测（`00fd45e`，1T，8 MiB）
+## 1. 鲲鹏-920 ARM64-NEON 实测（`00fd45e`，node0 绑定，1T，8 MiB）
 
-> 本节 `00fd45e` 数字均转录自内网回传正文，原始 CSV 未带回本地复算。回传标明各组 100% 逐字节一致。本轮只采集 1T、8 MiB。BF16 为离线 BF16，E4M3 为真实激活，E5M2 为离线 gaussian；三者数据域分开，不跨数据域比较。回传未给出本轮压缩率，本节不补写压缩率。
+> 本节 `00fd45e` 数字均绑定 node0（`numactl --cpunodebind=0 --membind=0`），转录自内网回传正文，原始 CSV 未带回本地复算。本轮只采集 1T、8 MiB。BF16 为离线 BF16，E4M3 为真实激活，E5M2 为离线 gaussian；三者数据域分开，不跨数据域比较。回传未给出本轮压缩率，本节不补写压缩率。
 
 ### 1.1 离线 BF16（8 MiB，1T）
 
 | 实验组 | 配置说明 | 编码 (MB/s) | 解码 (MB/s) | 编码 cycles/byte | 编码 instr/byte | 编码 IPC | 解码 cycles/byte |
 |---|---|---|---|---|---|---|---|
-| BF16 AdaCode online | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T | 1,030.2 | 2,156.8 | 2.566 | 4.546 | 1.77 | 1.351 |
-| BF16 AdaCode reuse | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T | 2,045.4 | 2,159.7 | 1.375 | — | — | 1.344 |
-| BF16 PivCo online（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T，tensor 轮 | 1,142.5 | 2,814.7 | 2.375 | 4.016 | 1.69 | 1.078 |
-| BF16 PivCo online（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T，token 轮 | 1,145.2 | 2,814.7 | 2.375 | 4.016 | 1.69 | 1.078 |
-| BF16 PivCo reuse（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T，tensor 轮 | 1,222.4 | 2,659.2 | 2.220 | 3.318 | — | 1.146 |
-| BF16 PivCo reuse（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T，token 轮 | 1,368.3 | 2,659.2 | 2.220 | 3.318 | — | 1.146 |
+| BF16 AdaCode online | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，online，1T | 1,162.8 | 2,128.0 | 2.313 | 4.545 | 1.96 | 1.372 |
+| BF16 AdaCode reuse | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，reuse，1T | 2,067.3 | 2,177.3 | 1.358 | 1.938 | 1.43 | 1.331 |
+| BF16 PivCo online（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，online，1T，tensor 轮 | 1,146.4 | 2,814.1 | 2.361 | 4.016 | 1.70 | 1.081 |
+| BF16 PivCo online（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，online，1T，token 轮；本轮只给出编码 | 1,115.4 | — | 2.406 | 4.026 | — | — |
+| BF16 PivCo reuse（tensor 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，reuse，1T，tensor 轮 | 1,405.0 | 2,817.3 | 1.951 | 3.316 | 1.70 | 1.081 |
+| BF16 PivCo reuse（token 轮） | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，reuse，1T，token 轮；本轮只给出编码 | 1,371.3 | — | — | — | — | — |
 
 PivCo 编码热点（Part C self 采样占比）：
 
 | 实验组 | 配置说明 | 热点 1 | 热点 2 | 热点 3 | 热点 4 | 热点 5 |
 |---|---|---|---|---|---|---|
-| BF16 PivCo online encode | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，online，1T | `compute_exponent_histogram` 29.54% | `slot_enc_init_neon` 21.50% | `part_full_neon` 11.65% | `lambda#2` 11.23% | `partition_right` 10.39% |
-| BF16 PivCo reuse encode | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 BF16，8 MiB，reuse，1T | `slot_enc_init_neon` 25.32% | `lambda#2` 21.39% | `prior_covers_slice` 14.48% | — | — |
+| BF16 PivCo online encode | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，online，1T | `compute_exponent_histogram` 30.17% | `slot_enc_init_neon` 22.86% | `part_full_neon` 12.16% | `encode_impl lambda#2` 11.74% | `slot_enc_partition_right_neon` 9.64% |
+| BF16 PivCo reuse encode | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 BF16，8 MiB，reuse，1T | `slot_enc_init_neon` 28.89% | `prior_covers_slice` 15.36% | `lambda#2` 13.36% | `part_full_neon` 13.13% | `partition_right` 12.76% |
 
 ### 1.2 真实 FP8 E4M3 激活（8 MiB，1T）
 
@@ -71,21 +71,21 @@ PivCo 编码热点（Part C self 采样占比）：
 
 | 实验组 | 配置说明 | 编码 (MB/s) | 解码 (MB/s) | 编码 cycles/byte | 编码 instr/byte | 编码 IPC |
 |---|---|---|---|---|---|---|
-| E4M3 AdaCode online tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，online，1T，8 MiB | 1,002.1 | 1,234.3 | 2.671 | 5.929 | — |
-| E4M3 AdaCode online token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，online，1T，8 MiB | 1,019.8 | 1,290.7 | 2.633 | 5.899 | — |
-| E4M3 AdaCode reuse tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，reuse，1T，8 MiB | 1,736.2 | 1,077.3 | 1.598 | — | — |
-| E4M3 AdaCode reuse token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，reuse，1T，8 MiB | 1,776.7 | 1,230.9 | 1.570 | — | — |
-| E4M3 PivCo online tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，online，1T，8 MiB | 802.3 | 1,194.1 | 3.328 | 7.288 | 2.19 |
-| E4M3 PivCo online token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，online，1T，8 MiB | 817.9 | 1,071.7 | 3.265 | 7.524 | 2.30 |
-| E4M3 PivCo reuse tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，reuse，1T，8 MiB | 1,219.6 | 1,188.9 | 2.241 | 4.586 | — |
-| E4M3 PivCo reuse token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，reuse，1T，8 MiB | 1,241.7 | 1,164.8 | 2.201 | 4.822 | — |
+| E4M3 AdaCode online tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，online，1T，8 MiB | 1,008.6 | 1,304.9 | 2.658 | 5.928 | 2.23 |
+| E4M3 AdaCode online token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，online，1T，8 MiB | 998.2 | 1,204.2 | 2.687 | 5.903 | 2.20 |
+| E4M3 AdaCode reuse tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，reuse，1T，8 MiB | 1,779.3 | 1,268.2 | 1.561 | 3.229 | 2.07 |
+| E4M3 AdaCode reuse token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，reuse，1T，8 MiB | 1,783.6 | 1,309.8 | 1.552 | 3.199 | 2.06 |
+| E4M3 PivCo online tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，online，1T，8 MiB | 848.6 | 1,235.3 | 3.137 | 7.286 | 2.32 |
+| E4M3 PivCo online token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，online，1T，8 MiB | 820.8 | 1,180.3 | 3.247 | 7.523 | 2.32 |
+| E4M3 PivCo reuse tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，reuse，1T，8 MiB | 1,311.2 | 1,144.4 | 2.079 | 4.586 | 2.21 |
+| E4M3 PivCo reuse token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，reuse，1T，8 MiB | 1,237.7 | 1,175.7 | 2.197 | 4.821 | 2.19 |
 
 | 实验组 | 配置说明 | 热点 1 | 热点 2 | 热点 3 | 热点 4 | 热点 5 |
 |---|---|---|---|---|---|---|
-| E4M3 PivCo online encode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，online encode，1T，8 MiB | `compute_exponent_histogram` 33.58% | `part_full_neon` 19.79% | `partition_right` 13.45% | `lambda#2` 9.78% | `slot_enc_init_neon` 4.21% |
-| E4M3 PivCo online encode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，online encode，1T，8 MiB | `compute_exponent_histogram` 33.58% | `part_full_neon` 22.45% | `lambda#2` 11.65% | `partition_right` 8.73% | `slot_enc_init_neon` 4.41% |
-| E4M3 PivCo reuse encode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-tensor scale，reuse encode，1T，8 MiB | `part_full_neon` 27.97% | `lambda#2` 19.14% | `partition_right` 19.07% | `slot_enc_init_neon` 5.84% | — |
-| E4M3 PivCo reuse encode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，真实 E4M3，per-token scale，reuse encode，1T，8 MiB | `part_full_neon` 36.93% | `lambda#2` 16.15% | `partition_right` 13.01% | `slot_enc_init_neon` 6.11% | — |
+| E4M3 PivCo online encode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，online encode，1T，8 MiB | `compute_exponent_histogram` 34.49% | `part_full_neon` 19.65% | `partition_right` 13.28% | `lambda#2` 11.70% | `slot_enc_init_neon` 4.46% |
+| E4M3 PivCo online encode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，online encode，1T，8 MiB | `compute_exponent_histogram` 33.19% | `part_full_neon` 23.05% | `lambda#2` 11.79% | `partition_right` 9.28% | `partition_none` 4.75% |
+| E4M3 PivCo reuse encode tensor | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-tensor scale，reuse encode，1T，8 MiB | `part_full_neon` 30.65% | `partition_right` 19.18% | `lambda#2` 17.14% | `slot_enc_init_neon` 6.04% | libc 4.57% |
+| E4M3 PivCo reuse encode token | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，真实 E4M3，per-token scale，reuse encode，1T，8 MiB | `part_full_neon` 38.18% | `lambda#2` 15.44% | `partition_right` 13.68% | `partition_none` 8.12% | `slot_enc_init_neon` 5.35% |
 
 ### 1.3 离线 gaussian E5M2（8 MiB，1T）
 
@@ -93,16 +93,26 @@ PivCo 编码热点（Part C self 采样占比）：
 
 | 实验组 | 配置说明 | online 编码 (MB/s) | reuse 编码 (MB/s) |
 |---|---|---|---|
-| E5M2 PivCo tensor 轮 | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，tensor 轮 | 697.1 | 894.1 |
-| E5M2 PivCo token 轮 | 鲲鹏-920 ARM64-NEON，`00fd45e`，离线 gaussian E5M2，8 MiB，1T，token 轮 | 713.9 | 942.8 |
+| E5M2 PivCo tensor 轮 | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 gaussian E5M2，8 MiB，1T，tensor 轮 | 712.1 | 945.5 |
+| E5M2 PivCo token 轮 | 鲲鹏-920 ARM64-NEON，`00fd45e`，node0 绑定，离线 gaussian E5M2，8 MiB，1T，token 轮 | 717.4 | 941.8 |
 
-### 1.4 同会话 A/B（`00fd45e` vs `0dc1efe`，8 MiB，1T）
+### 1.4 同会话 A/B（`00fd45e` vs `0dc1efe`，node0 绑定，1T）
 
-| 实验组 | 配置说明 | online 编码变化 | reuse 编码变化 |
-|---|---|---|---|
-| E4M3 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，8 MiB，1T，`00fd45e` 相对 `0dc1efe` | +12.5% | +20.9% |
-| BF16 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，8 MiB，1T，`00fd45e` 相对 `0dc1efe` | +11.2% | +0.0% |
-| E5M2 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，离线 gaussian，8 MiB，1T，`00fd45e` 相对 `0dc1efe` | +3.5% | +4.8% |
+| 实验组 | 配置说明 | 8 MiB online 编码变化 | 8 MiB reuse 编码变化 | 1 MiB online 编码变化 | 1 MiB reuse 编码变化 |
+|---|---|---|---|---|---|
+| E4M3 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，node0 绑定，10 轮中位数，1T，`00fd45e` 相对 `0dc1efe` | +12.8% | +19.7% | +13.3% | +16.5% |
+| BF16 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，node0 绑定，10 轮中位数，离线 BF16，1T，`00fd45e` 相对 `0dc1efe` | +10.2% | +0.3% | +8.9% | +0.3% |
+| E5M2 PivCo | 鲲鹏-920 ARM64-NEON，同会话 A/B，node0 绑定，10 轮中位数，离线 gaussian，1T，`00fd45e` 相对 `0dc1efe` | +3.3% | +5.2% | +3.8% | +4.7% |
+
+### NUMA 影响（8 MiB，1T，10 轮中位数）
+
+| 实验组 | 配置说明 | 相对 node0 绑定的变化 |
+|---|---|---|
+| 不绑定 | 鲲鹏-920 ARM64-NEON，`00fd45e`，8 MiB，1T，不绑定相对 `numactl --cpunodebind=0 --membind=0` | −0.6…0.0% |
+| 跨节点 | 鲲鹏-920 ARM64-NEON，`00fd45e`，8 MiB，1T，CPU 在 node0、内存在 node4，相对 node0 绑定 | encode −0.7…−2.6%；decode −6.1% |
+
+- 绑定 node0 后：L1d miss 1.27–4.11%，LLC miss 2.82–8.72%（未绑定轮次的 LLC 18–21% 离群值消失），branch miss 0.18–2.56%；cpu-migrations 为 0；context-switch 大多为 0–14，最大 109。
+- BF16 12 桶阈值仍是原型默认值。BF16 token 轮：PivCo online 编码 1,115.4 MB/s（instr/byte 4.026，cycles/byte 2.406，`compute_exponent_histogram` 30.48%）；PivCo reuse 编码 1,371.3 MB/s（`prior_covers_slice` 15.81%）。
 
 > 以下 `1c9d25e` 表格仅作历史 4T 参考。`00fd45e` 本轮鲲鹏只采集 1T 8 MiB，不与下表混在同一张表。
 > 节点 61.47.17.66（Kunpeng-920，aarch64，4 socket × 48 = 192 核，最高 2600 MHz，1005 GiB，8 NUMA，未绑核）；cmake 3.22.1，g++ 11.4.0，Release 构建于 native/build-kunpeng。
@@ -282,10 +292,10 @@ PivCo 编码热点（Part C self 采样占比）：
 
 | 实验组 | 配置说明 | 路径 |
 |---|---|---|
-| 鲲鹏 `00fd45e` 回传 | 鲲鹏-920 ARM64-NEON，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算 | 本文第 1.1–1.4 节 |
+| 鲲鹏 `00fd45e` 回传 | 鲲鹏-920 ARM64-NEON，node0 绑定，1T，8 MiB；转录自内网回传正文，原始 CSV 未带回本地复算 | 本文第 1.1–1.4 节及 NUMA 影响小节 |
 | 鲲鹏 `1c9d25e` 历史回传 | 鲲鹏-920 ARM64-NEON，真实 E4M3 与合成代表档；转录自 2026-12-25 15:17–15:21 CST 内网对 `1c9d25e` 的回传正文，原始 CSV 未带回本地复算。历史 `1c9d25e` 4T 参考（`00fd45e` 本轮仅采集 1T 8 MiB） | 本文第 1.5 节 |
 | 鲲鹏 Python FP8 历史档案 | 真实 E4M3FN，Python 参考实现 | docs/reports/fp8_adacode_intranet_results.md |
-| 鲲鹏复测交接 | 鲲鹏-920 单核纯编解码微架构采集与精简纯文本回传步骤，对照基线为 `00fd45e` | docs/reports/bf16_fp8_adacode_pivco_kunpeng_handoff.md |
+| 鲲鹏复测交接 | 鲲鹏-920 单核纯编解码微架构采集与精简纯文本回传步骤，对照基线为 `00fd45e` node0 绑定 | docs/reports/bf16_fp8_adacode_pivco_kunpeng_handoff.md |
 
 **x86-AVX2 产物**
 

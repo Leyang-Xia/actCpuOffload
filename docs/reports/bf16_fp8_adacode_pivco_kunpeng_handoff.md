@@ -199,7 +199,7 @@ done
 先做快速冒烟，确认脚本能跑通并生成产物：
 
 ```bash
-bash scripts/profile_kunpeng_microarch.sh --quick --include-fse
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --quick --include-fse
 ```
 
 `--quick` 设置 `warmup=1`、`repeats=5`，Part A 只跑 1 MiB，并跳过 Part C 的 `perf record`（Part C 改走静态反汇编）。冒烟结果只用于确认流程，不用于瓶颈判断。
@@ -208,13 +208,13 @@ bash scripts/profile_kunpeng_microarch.sh --quick --include-fse
 
 ```bash
 FP8_ROOT="<内网数据根目录>"
-bash scripts/profile_kunpeng_microarch.sh \
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh \
   --build-dir native/build-kunpeng \
   --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor \
   --include-fse \
   --out-dir benchmarks/kunpeng_microarch_out_tensor
 
-bash scripts/profile_kunpeng_microarch.sh \
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh \
   --build-dir native/build-kunpeng \
   --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/token \
   --include-fse \
@@ -226,7 +226,7 @@ bash scripts/profile_kunpeng_microarch.sh \
 ```bash
 FP8_ROOT="<内网数据根目录>"
 BF16_FILE="<离线 BF16 文件路径>"
-bash scripts/profile_kunpeng_microarch.sh \
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh \
   --build-dir native/build-kunpeng \
   --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor \
   --bf16-input "$BF16_FILE" \
@@ -239,13 +239,15 @@ bash scripts/profile_kunpeng_microarch.sh \
 
 不传 `--fp8-input` 时脚本会离线生成 E4M3 合成输入，只适合冒烟，不作为真实激活结论。脚本结束时在终端打印 `SUMMARY.txt`。
 
+采集命令统一在脚本前加 `numactl --cpunodebind=0 --membind=0`。脚本没有单独的 node0 绑定参数：`--include-numa` 只打开 Part B 的 4T 绑核对照，不能代替这次 1T 采集的 node0 绑定。外层已经绑定 node0 时，Part B 的默认调度一侧也会继承该绑定，因此不要用这次外层绑定下的 Part B 判断未绑定与绑定的差异。
+
 可选扩展参数（不影响 1T 主线）：
 
 ```bash
 FP8_ROOT="<内网数据根目录>"
-bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-e5m2
-bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-4t
-bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-numa
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-e5m2
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-4t
+numactl --cpunodebind=0 --membind=0 bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/act_dump_fp8/tensor --include-fse --include-numa
 ```
 
 参数一览：
@@ -402,7 +404,7 @@ bash scripts/profile_kunpeng_microarch.sh --fp8-input "$FP8_ROOT"/act_dump_fp8/a
 
 - 压缩率一律按 `压缩率 = (1 - 压后大小 / 压前大小) × 100%`，压后大小含全部开销；压缩率差用百分点表示，不用倍率。吞吐比只用于 MB/s。
 - FSE 默认 `tableLog` 为 E4M3=9、E5M2=9、BF16=10，reuse 模式默认仍内联 NCount 描述符；同一实验组 online 与 reuse 的压缩率应一致，不一致时在异常中写明。
-- 参考：上一轮 `00fd45e` 鲲鹏 1T、8 MiB 回传中，E4M3 PivCo online encode 为 802.3 / 817.9 MB/s（tensor / token），BF16 PivCo online encode 为 1,142.5 MB/s；这些是 AdaCode / PivCo 的历史对照，FSE 没有鲲鹏历史基线，以本次同次采集的三方结果为准。
+- 参考：对照基线为 `00fd45e` 鲲鹏 node0 绑定（`numactl --cpunodebind=0 --membind=0`）1T、8 MiB 回传。E4M3 PivCo online encode 为 848.6 / 820.8 MB/s（tensor / token），BF16 PivCo online encode 为 1,146.4 MB/s，BF16 AdaCode online encode 为 1,162.8 MB/s（两者基本持平）；这些是 AdaCode / PivCo 的对照基线，FSE 没有鲲鹏历史基线，以本次同次采集的三方结果为准。
 
 ### 七、热点汇编中的向量化与寄存器溢出（Part C）
 
@@ -520,6 +522,7 @@ if [ -f "$K/SUMMARY.txt" ]; then top5 "$K" e4m3; else echo "N/A（未采集）";
 2. 正确性自检：ctest <PASS | FAIL，通过数/4，含 test_fse_codecs>；FP8 interop <PASS | FAIL>；逐字节 roundtrip <PASS | FAIL>
 3. 环境：<同上轮 | 差异：...>
 4. 采集状态：perf mode=<full | user | none>；分支事件=<branches / branch-misses | br_retired / br_mis_pred | unavailable>；Part C=<perf record | 静态反汇编>；bf16_input=<原文>；fp8_input tensor=<原文>；fp8_input token=<原文>
+NUMA 绑定：<numactl --cpunodebind=0 --membind=0 | 未绑定 | 其他>
 
 5. 核心结果（8 MiB，1T）
 
